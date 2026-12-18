@@ -15,6 +15,11 @@ val duration: Int, val kind: String, val fileId: Int,
 var localPath: String = "", var downloaded: Long = 0, var downloading: Boolean = false
 )
 
+data class ContactEntry(
+val chatId: Long, val name: String, val photoFileId: Int,
+var photoPath: String = "", val username: String = ""
+)
+
 data class Folder(
 val msgId: Long, val title: String, val tags: List<String>, val desc: String,
 val coverFileId: Int, var coverPath: String = "",
@@ -34,6 +39,7 @@ fun onFile(fileId: Int, path: String, downloaded: Long, size: Long, completed: B
 fun onError(msg: String)
 fun onConnection(state: String)
 fun onSync(state: String)
+fun onContacts(groups: List<ContactEntry>, channels: List<ContactEntry>, bots: List<ContactEntry>)
 }
 
 companion object {
@@ -382,6 +388,69 @@ else {
 send(TdApi.DisableProxy(), { log("代理已停用") }, {})
 cb.onSync("代理已停用，走直连/VPN")
 }
+}
+
+// ---- 联系人归档：群组 / 频道 / Bot（TDLib 聊天列表分类）----
+@Volatile private var contactsLoading = false
+fun loadContacts() {
+if (authState != "READY" || contactsLoading) return
+contactsLoading = true
+send(TdApi.LoadChats(TdApi.ChatListMain(), 200), { fetchChatList() },
+{ fetchChatList() }, quietError = true)
+}
+
+private fun fetchChatList() {
+send(TdApi.GetChats(TdApi.ChatListMain(), 200), { obj ->
+val ids = (obj as? TdApi.Chats)?.chatIds?.toList() ?: emptyList()
+val groups = mutableListOf<ContactEntry>()
+val channels = mutableListOf<ContactEntry>()
+val bots = mutableListOf<ContactEntry>()
+if (ids.isEmpty()) {
+contactsLoading = false
+cb.onContacts(groups, channels, bots)
+return@send
+}
+var remaining = ids.size
+fun done() {
+if (--remaining == 0) {
+contactsLoading = false
+log("联系人归档：群组 ${groups.size} 频道 ${channels.size} Bot ${bots.size}")
+cb.onContacts(groups, channels, bots)
+}
+}
+for (id in ids) {
+send(TdApi.GetChat(id), { chatObj ->
+val chat = chatObj as? TdApi.Chat
+if (chat == null) { done(); return@send }
+val photoId = chat.photo?.small?.id ?: 0
+val photoPath = chat.photo?.small?.local?.path ?: ""
+when (val type = chat.type) {
+is TdApi.ChatTypeSupergroup -> {
+val entry = ContactEntry(chat.id, chat.title ?: "", photoId, photoPath)
+if (type.isChannel) channels.add(entry) else groups.add(entry)
+done()
+}
+is TdApi.ChatTypeBasicGroup -> {
+groups.add(ContactEntry(chat.id, chat.title ?: "", photoId, photoPath)); done()
+}
+is TdApi.ChatTypePrivate -> {
+send(TdApi.GetUser(type.userId), { userObj ->
+val user = userObj as? TdApi.User
+if (user?.type is TdApi.UserTypeBot) {
+val username = user.usernames?.activeUsernames?.firstOrNull() ?: ""
+bots.add(ContactEntry(chat.id, chat.title ?: "", photoId, photoPath, username))
+}
+done()
+}, { done() }, quietError = true)
+}
+else -> done()
+}
+}, { done() }, quietError = true)
+}
+}, { e ->
+contactsLoading = false
+log("联系人列表失败 ${e.code} ${e.message}")
+}, quietError = true)
 }
 
 // ---- 频道 = 文件夹 ----

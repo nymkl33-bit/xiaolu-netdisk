@@ -44,6 +44,10 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
     private lateinit var headerTitle: TextView
     private lateinit var searchBar: TextInputLayout
     private var searchQuery = ""
+    private var contactGroups: List<ContactEntry> = emptyList()
+    private var contactChannels: List<ContactEntry> = emptyList()
+    private var contactBots: List<ContactEntry> = emptyList()
+    private var contactsSection: String? = null
     private var suppressNav = false
     private var folders: List<Folder> = emptyList()
     private var tab = 0
@@ -203,6 +207,7 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
                         else -> 0
                     }
                     openFolderId = null
+                    contactsSection = null
                     if (tab == 0) filterTag = null
                     render()
                 }
@@ -262,7 +267,7 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
     override fun onAuth(state: String, hint: String) {
         ui.post {
             authState = state
-            if (state == "READY") meName = hint else authHint = hint
+            if (state == "READY") { meName = hint; tg.loadContacts() } else authHint = hint
             updateStatus()
             if (state == "CLOSED") {
                 folders = emptyList(); openFolderId = null
@@ -277,6 +282,15 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
             this.folders = folders
             updateStatus()
             render()
+        }
+    }
+
+    override fun onContacts(
+        groups: List<ContactEntry>, channels: List<ContactEntry>, bots: List<ContactEntry>
+    ) {
+        ui.post {
+            contactGroups = groups; contactChannels = channels; contactBots = bots
+            if (tab == 1) render()
         }
     }
 
@@ -295,6 +309,11 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
     override fun onFile(fileId: Int, path: String, downloaded: Long, size: Long, completed: Boolean) {
         ui.post {
             var changed = false
+            for (e in contactGroups + contactChannels + contactBots) {
+                if (e.photoFileId == fileId && completed && path.isNotEmpty()) {
+                    e.photoPath = path; changed = true
+                }
+            }
             for (f in folders) {
                 if (f.coverFileId == fileId && completed && path.isNotEmpty()) {
                     f.coverPath = path; changed = true
@@ -470,7 +489,7 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
         when {
             open != null && tab != 3 -> renderFolderDetail(open)
             tab == 0 -> renderFolders()
-            tab == 1 -> renderTags()
+            tab == 1 -> renderContacts()
             tab == 2 -> renderDiscover()
             else -> renderSettings()
         }
@@ -785,41 +804,134 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
         }
     }
 
-    private fun renderTags() {
-        val counts = linkedMapOf<String, Int>()
-        for (f in folders) for (t in f.tags) counts[t] = (counts[t] ?: 0) + 1
-        if (counts.isEmpty()) {
-            content.addView(emptyState(R.drawable.ic_label, "还没有分类标签"))
+    // 联系人：群组 / 频道 / Bot 三卡片归档，方形小圆角头像 + 名称
+    private fun squareAvatar(photoPath: String, fallbackIcon: Int, sizeDp: Int = 52): View {
+        val box = MaterialCardView(this).apply {
+            radius = dp(12).toFloat()
+            cardElevation = 0f
+            strokeWidth = 0
+            setCardBackgroundColor(cPrimaryContainer)
+            layoutParams = LinearLayout.LayoutParams(dp(sizeDp), dp(sizeDp))
+        }
+        val img = ImageView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(-1, -1)
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            setImageResource(fallbackIcon)
+            imageTintList = ColorStateList.valueOf(cOnPrimaryContainer)
+            val pad = dp(sizeDp / 4)
+            setPadding(pad, pad, pad, pad)
+        }
+        if (photoPath.isNotEmpty()) {
+            decodeCover(photoPath)?.let {
+                img.setImageBitmap(it)
+                img.imageTintList = null
+                img.setPadding(0, 0, 0, 0)
+            }
+        }
+        box.addView(img)
+        return box
+    }
+
+    private fun contactRow(
+        name: String, sub: String, photoPath: String, icon: Int, onClick: () -> Unit
+    ): View {
+        val cardView = card(onClick)
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+        }
+        row.addView(squareAvatar(photoPath, icon))
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), 0, 0, 0)
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+        }
+        col.addView(text(
+            name, com.google.android.material.R.style.TextAppearance_Material3_TitleMedium
+        ))
+        if (sub.isNotEmpty()) col.addView(text(
+            sub, com.google.android.material.R.style.TextAppearance_Material3_BodySmall, cOnSurfaceVariant
+        ).apply { setPadding(0, dp(2), 0, 0) })
+        row.addView(col)
+        row.addView(text(
+            "›", com.google.android.material.R.style.TextAppearance_Material3_TitleLarge, cOnSurfaceVariant
+        ))
+        cardView.addView(row)
+        return cardView
+    }
+
+    private fun renderContacts() {
+        val section = contactsSection
+        if (section == null) {
+            if (contactGroups.isEmpty() && contactChannels.isEmpty() && contactBots.isEmpty()) {
+                tg.loadContacts()
+            }
+            content.addView(contactRow("群组", "${contactGroups.size} 个群组", "", R.drawable.ic_contacts) {
+                contactsSection = "groups"; render()
+            })
+            content.addView(contactRow("频道", "${contactChannels.size} 个频道", "", R.drawable.ic_discover) {
+                contactsSection = "channels"; render()
+            })
+            content.addView(contactRow("Bot", "${contactBots.size} 个 Bot", "", R.drawable.ic_chat) {
+                contactsSection = "bots"; render()
+            })
+            // 分类标签保留在联系人页下方
+            val counts = linkedMapOf<String, Int>()
+            for (f in folders) for (t in f.tags) counts[t] = (counts[t] ?: 0) + 1
+            if (counts.isNotEmpty()) {
+                content.addView(sectionTitle("分类"))
+                for ((tag, n) in counts) {
+                    content.addView(contactRow("#$tag", "$n 个文件夹", "", R.drawable.ic_label) {
+                        filterTag = tag; tab = 0; openFolderId = null; render()
+                    })
+                }
+            }
             return
         }
-        for ((tag, n) in counts) {
-            val cardView = card {
-                filterTag = tag; tab = 0; openFolderId = null; render()
+        content.addView(MaterialButton(buttonContext(BtnKind.TEXT)).apply {
+            text = "返回联系人"
+            setIconResource(R.drawable.ic_back)
+            iconGravity = MaterialButton.ICON_GRAVITY_TEXT_START
+            layoutParams = LinearLayout.LayoutParams(-2, -2).apply { bottomMargin = dp(4) }
+            setOnClickListener { contactsSection = null; render() }
+        })
+        val (title, list, icon) = when (section) {
+            "groups" -> Triple("群组", contactGroups, R.drawable.ic_contacts)
+            "channels" -> Triple("频道", contactChannels, R.drawable.ic_discover)
+            else -> Triple("Bot", contactBots, R.drawable.ic_chat)
+        }
+        content.addView(text(
+            title, com.google.android.material.R.style.TextAppearance_Material3_HeadlineSmall
+        ).apply { setPadding(dp(4), 0, dp(4), dp(14)) })
+        val shown = if (searchQuery.isEmpty()) list else list.filter {
+            it.name.contains(searchQuery, true) || it.username.contains(searchQuery, true)
+        }
+        if (shown.isEmpty()) {
+            content.addView(emptyState(icon, "暂无$title\n同步聊天列表后会出现"))
+            content.addView(bigButton("重新同步", BtnKind.FILLED, R.drawable.ic_refresh) {
+                tg.loadContacts()
+            })
+            return
+        }
+        for (e in shown) {
+            if (e.photoPath.isEmpty() && e.photoFileId != 0) tg.download(e.photoFileId, 8)
+            val sub = when {
+                e.username.isNotEmpty() -> "@${e.username}"
+                e.chatId == TgClient.CHANNEL_ID -> "小鹿网盘 · 点开看文件夹"
+                e.chatId == TgClient.DISCUSSION_ID -> "小鹿网盘讨论群"
+                else -> ""
             }
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(16), dp(16), dp(16), dp(16))
-            }
-            row.addView(ImageView(this).apply {
-                setImageResource(R.drawable.ic_label)
-                imageTintList = ColorStateList.valueOf(cPrimary)
-                layoutParams = LinearLayout.LayoutParams(dp(24), dp(24))
+            content.addView(contactRow(e.name.ifBlank { "未命名" }, sub, e.photoPath, icon) {
+                when {
+                    e.chatId == TgClient.CHANNEL_ID -> {
+                        tab = 0; contactsSection = null; openFolderId = null; render()
+                    }
+                    e.username.isNotEmpty() -> openLink("https://t.me/${e.username}")
+                    e.chatId < -1000000000000L ->
+                        openLink("https://t.me/c/${-e.chatId - 1000000000000}")
+                    else -> toast("在 Telegram 里打开")
+                }
             })
-            row.addView(text(
-                "#$tag", com.google.android.material.R.style.TextAppearance_Material3_TitleMedium
-            ).apply {
-                setPadding(dp(14), 0, 0, 0)
-                layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
-            })
-            row.addView(Chip(this).apply {
-                text = "$n 个文件夹"
-                isCheckable = false; isClickable = false
-                chipStrokeWidth = 0f
-                chipBackgroundColor = ColorStateList.valueOf(cSecondaryContainer)
-                setTextColor(cOnSecondaryContainer)
-            })
-            cardView.addView(row)
-            content.addView(cardView)
         }
     }
 

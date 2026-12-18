@@ -40,7 +40,8 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
     private lateinit var content: LinearLayout
     private lateinit var status: TextView
     private lateinit var syncProgress: LinearProgressIndicator
-    private lateinit var nav: BottomNavigationView
+    private lateinit var nav: LinearLayout
+    private val navItems = mutableListOf<LinearLayout>()
     private lateinit var headerTitle: TextView
     private lateinit var searchBar: TextInputLayout
     private var searchQuery = ""
@@ -231,31 +232,88 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
         }
         scroll.addView(content)
         root.addView(scroll)
-        // 底部导航（Material 3 NavigationBar）
-        nav = BottomNavigationView(this).apply {
-            inflateMenu(R.menu.bottom_nav)
-            labelVisibilityMode = NavigationBarView.LABEL_VISIBILITY_UNLABELED
-            setBackgroundColor(cSurface)
-            elevation = dp(1).toFloat()
-            itemActiveIndicatorColor = ColorStateList.valueOf(cPrimaryContainer)
-            setOnItemSelectedListener { item ->
-                if (!suppressNav) {
-                    tab = when (item.itemId) {
-                        R.id.nav_tags -> 1
-                        R.id.nav_discover -> 2
-                        R.id.nav_settings -> 3
-                        else -> 0
-                    }
+        // 底部导航：Muse 悬浮胶囊白底，图标+文字，选中项灰色胶囊底
+        val navWrap = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(dp(18), dp(6), dp(18), dp(16))
+            setBackgroundColor(color(android.R.attr.colorBackground, Color.WHITE))
+        }
+        nav = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            background = android.graphics.drawable.GradientDrawable().apply {
+                cornerRadius = dp(32).toFloat()
+                setColor(cSurface)
+            }
+            elevation = dp(6).toFloat()
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+        }
+        val navDefs = listOf(
+            Triple(R.drawable.ic_chat, "聊天", 0),
+            Triple(R.drawable.ic_contacts, "联系人", 1),
+            Triple(R.drawable.ic_settings, "设置", 3)
+        )
+        for ((iconRes, label, idx) in navDefs) {
+            val item = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                setPadding(dp(4), dp(7), dp(4), dp(6))
+                layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+                isClickable = true; isFocusable = true
+                setOnClickListener {
+                    tab = idx
                     openFolderId = null
                     contactsSection = null
                     folderLimit = 30; contactLimit = 40; fileLimit = 60
                     if (tab == 0) filterTag = null
                     render()
                 }
-                true
+            }
+            item.addView(ImageView(this).apply {
+                setImageResource(iconRes)
+                layoutParams = LinearLayout.LayoutParams(dp(24), dp(24))
+            })
+            item.addView(TextView(this).apply {
+                text = label
+                gravity = Gravity.CENTER
+                setTextAppearance(com.google.android.material.R.style.TextAppearance_Material3_LabelMedium)
+                setPadding(0, dp(2), 0, 0)
+            })
+            navItems.add(item)
+            nav.addView(item)
+        }
+        navWrap.addView(nav)
+        // 右侧独立圆形按钮：发现（像 Muse 灵感圆钮）
+        val discoverBtn = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(dp(64), dp(64)).apply {
+                leftMargin = dp(12)
+            }
+            elevation = dp(6).toFloat()
+            isClickable = true; isFocusable = true
+            setOnClickListener {
+                tab = 2
+                openFolderId = null
+                contactsSection = null
+                folderLimit = 30; contactLimit = 40; fileLimit = 60
+                render()
             }
         }
-        root.addView(nav)
+        discoverBtn.addView(ImageView(this).apply {
+            setImageResource(R.drawable.ic_discover)
+            layoutParams = LinearLayout.LayoutParams(dp(24), dp(24))
+        })
+        discoverBtn.addView(TextView(this).apply {
+            text = "发现"
+            gravity = Gravity.CENTER
+            setTextAppearance(com.google.android.material.R.style.TextAppearance_Material3_LabelMedium)
+            setPadding(0, dp(2), 0, 0)
+        })
+        navItems.add(discoverBtn)
+        navWrap.addView(discoverBtn)
+        root.addView(navWrap)
         setContentView(root)
         render()
         try { tg.start() } catch (e: Throwable) {
@@ -570,11 +628,24 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
 
     private fun renderInternal() {
         suppressNav = true
-        nav.selectedItemId = when (tab) {
-            1 -> R.id.nav_tags
-            2 -> R.id.nav_discover
-            3 -> R.id.nav_settings
-            else -> R.id.nav_folders
+        val navTabOf = listOf(0, 1, 3, 2)
+        navItems.forEachIndexed { i, item ->
+            val selected = navTabOf.getOrElse(i) { i } == tab
+            item.background = when {
+                i == 3 -> android.graphics.drawable.GradientDrawable().apply {
+                    shape = android.graphics.drawable.GradientDrawable.OVAL
+                    setColor(if (selected) cPrimaryContainer else cSurface)
+                }
+                selected -> android.graphics.drawable.GradientDrawable().apply {
+                    cornerRadius = dp(24).toFloat()
+                    setColor(cPrimaryContainer)
+                }
+                else -> null
+            }
+            (item.getChildAt(0) as? ImageView)?.imageTintList =
+                ColorStateList.valueOf(if (selected) cOnSurface else cOnSurfaceVariant)
+            (item.getChildAt(1) as? TextView)?.setTextColor(
+                if (selected) cOnSurface else cOnSurfaceVariant)
         }
         if (::headerTitle.isInitialized) headerTitle.text = when {
             openFolderId != null -> "小鹿网盘"

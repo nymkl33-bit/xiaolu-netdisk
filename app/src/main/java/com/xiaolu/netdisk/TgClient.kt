@@ -1,6 +1,9 @@
 package com.xiaolu.netdisk
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.os.Build
 import org.drinkless.tdlib.Client
 import org.drinkless.tdlib.TdApi
@@ -30,6 +33,7 @@ fun onFiles(folder: Folder)
 fun onFile(fileId: Int, path: String, downloaded: Long, size: Long, completed: Boolean)
 fun onError(msg: String)
 fun onConnection(state: String)
+fun onSync(state: String)
 }
 
 companion object {
@@ -42,6 +46,12 @@ private const val API_ID = 2040
 private set
 @Volatile var meName: String = ""
 private set
+@Volatile var connState: String = "未连接"
+private set
+@Volatile var syncState: String = ""
+private set
+@Volatile private var syncGen = 0
+@Volatile private var syncDoneGen = 0
 
 private var client: Client? = null
 private val foldersById = linkedMapOf<Long, Folder>()
@@ -56,31 +66,109 @@ cb.onError("TDLib 原生库加载失败：${e.message}")
 return
 }
 client = Client.create({ obj -> onUpdate(obj)}, null, null)
+log("TDLib 启动")
+registerNetworkCallback()
 }
 
-private fun send(query: TdApi.Function<*>, handler: ((Any?) -> Unit)? = null) {
-val c = client?: return
+private fun send(query: TdApi.Function<*>, handler: ((Any?) -> Unit)? = null) =
+send(query, handler, null)
+
+private fun send(
+query: TdApi.Function<*>,
+handler: ((Any?) -> Unit)?,
+errHandler: ((TdApi.Error) -> Unit)?
+) {
+val c = client ?: run {
+errHandler?.invoke(TdApi.Error(0, "TDLib 未启动")); return
+}
 c.send(query) { obj ->
 if (obj is TdApi.Error) {
-cb.onError(obj.message?: "Telegram 请求失败 (${obj.code})")
+log("${query.javaClass.simpleName} 失败 ${obj.code}: ${obj.message}")
+if (errHandler != null) errHandler(obj)
+else cb.onError(obj.message ?: "Telegram 请求失败 (${obj.code})")
 } else {
 handler?.invoke(obj)
 }
 }
 }
 
+fun log(msg: String) {
+try {
+val f = File(ctx.filesDir, "net.log")
+val line = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.CHINA)
+.format(java.util.Date()) + " " + msg + "\n"
+f.appendText(line)
+if (f.length() > 60000) f.writeText(f.readText().takeLast(30000))
+} catch (_: Throwable) {}
+}
+
+fun netLogText(): String = try {
+File(ctx.filesDir, "net.log").takeIf { it.exists() }
+?.readText()?.takeLast(1500) ?: "暂无连接日志"
+} catch (_: Throwable) { "暂无连接日志" }
+
+// ---- 网络类型：不告诉 TDLib，它可能一直等网络（VPN 开关时尤其）----
+fun networkDesc(): String {
+return try {
+val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+val net = cm.activeNetwork ?: return "无网络"
+val caps = cm.getNetworkCapabilities(net) ?: return "未知"
+val parts = mutableListOf<String>()
+if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) parts.add("VPN")
+if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) parts.add("WiFi")
+if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) parts.add("移动数据")
+if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) parts.add("有线")
+if (parts.isEmpty()) "其他网络" else parts.joinToString("+")
+} catch (_: Throwable) { "未知" }
+}
+
+fun pushNetworkType() {
+if (client == null) return
+val type: TdApi.NetworkType = try {
+val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+val net = cm.activeNetwork
+val caps = net?.let { cm.getNetworkCapabilities(it) }
+when {
+net == null || caps == null -> TdApi.NetworkTypeNone()
+caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> TdApi.NetworkTypeWiFi()
+caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> TdApi.NetworkTypeMobile()
+else -> TdApi.NetworkTypeOther()
+}
+} catch (_: Throwable) { TdApi.NetworkTypeOther() }
+log("网络类型 ${networkDesc()} -> ${type.javaClass.simpleName}")
+send(TdApi.SetNetworkType(type), {}, {})
+}
+
+private fun registerNetworkCallback() {
+try {
+val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+cm.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
+override fun onAvailable(network: Network) { pushNetworkType() }
+override fun onLost(network: Network) { pushNetworkType() }
+override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+pushNetworkType()
+}
+})
+} catch (e: Throwable) { log("网络监听注册失败 ${e.message}") }
+}
+
 private fun onUpdate(obj: Any?) {
 when (obj) {
 is TdApi.UpdateAuthorizationState -> onAuthState(obj.authorizationState)
-is TdApi.UpdateConnectionState -> cb.onConnection(
-when (obj.state) {
+is TdApi.UpdateConnectionState -> {
+connState = when (obj.state) {
 is TdApi.ConnectionStateReady -> "已连接"
 is TdApi.ConnectionStateConnecting -> "连接中…"
 is TdApi.ConnectionStateConnectingToProxy -> "连接代理中…"
 is TdApi.ConnectionStateWaitingForNetwork -> "等网络…"
 else -> "连接更新中…"
 }
-)
+log("连接状态 $connState（手机网络 ${networkDesc()}）")
+cb.onConnection(connState)
+if (obj.state is TdApi.ConnectionStateReady && authState == "READY") {
+scheduleReload()
+}
+}
 is TdApi.UpdateNewMessage -> {
 val chatId = obj.message.chatId
 if ((chatId == CHANNEL_ID || chatId == DISCUSSION_ID) && authState == "READY") {
@@ -88,7 +176,7 @@ scheduleReload()
 }
 }
 is TdApi.UpdateMessageContent, is TdApi.UpdateMessageEdited,
-is TdApi.UpdateDeleteMessages -> {
+is TdApi.UpdateDeleteMessages, is TdApi.UpdateChatLastMessage -> {
 if (authState == "READY") scheduleReload()
 }
 is TdApi.UpdateFile -> {
@@ -113,6 +201,7 @@ if (authState == "READY") loadFolders()
 }
 
 private fun onAuthState(state: TdApi.AuthorizationState) {
+log("登录状态 ${state.javaClass.simpleName}")
 when (state) {
 is TdApi.AuthorizationStateWaitTdlibParameters -> {
 val dir = File(ctx.filesDir, "tdlib").apply { mkdirs()}
@@ -125,6 +214,8 @@ Build.MODEL?: "Android", Build.VERSION.RELEASE?: "",
 BuildConfig.VERSION_NAME
 )
 )
+pushNetworkType()
+applySavedProxy()
 }
 is TdApi.AuthorizationStateWaitPhoneNumber -> {
 authState = "WAIT_PHONE"; applySavedProxy(); cb.onAuth(authState, "")
@@ -156,6 +247,7 @@ cb.onAuth(authState, "这个账号需要额外验证，先在官方 Telegram 里
 }
 is TdApi.AuthorizationStateReady -> {
 authState = "READY"
+pushNetworkType()
 applySavedProxy()
 send(TdApi.GetMe()) { obj ->
 val u = obj as? TdApi.User
@@ -199,19 +291,63 @@ fun resendCode() = send(TdApi.ResendAuthenticationCode(null))
 fun logOut() = send(TdApi.LogOut())
 
 // ---- 代理（SOCKS5，存在手机本地）----
+fun proxyDesc(): String {
+val p = ctx.getSharedPreferences("proxy", Context.MODE_PRIVATE)
+if (!p.getBoolean("enabled", false)) return "未启用（直连/VPN）"
+return "已启用 ${p.getString("host", "")}:${p.getInt("port", 0)}"
+}
+
 fun applySavedProxy() {
 val p = ctx.getSharedPreferences("proxy", Context.MODE_PRIVATE)
 if (!p.getBoolean("enabled", false)) return
-val host = p.getString("host", "")?: ""
+val host = p.getString("host", "") ?: ""
 val port = p.getInt("port", 0)
 if (host.isBlank() || port <= 0) return
-val user = p.getString("user", "")?: ""
-val pass = p.getString("pass", "")?: ""
+val user = p.getString("user", "") ?: ""
+val pass = p.getString("pass", "") ?: ""
+val proxy = TdApi.Proxy(host, port, TdApi.ProxyTypeSocks5(user, pass))
+// 先查已有代理，避免每次启动重复添加；已有同地址就直接启用
+send(TdApi.GetProxies(), { obj ->
+val list = (obj as? TdApi.AddedProxies)?.proxies?.toList() ?: emptyList()
+val exist = list.firstOrNull {
+it.proxy?.server == host && it.proxy?.port == port
+}
+if (exist != null) {
+send(TdApi.EnableProxy(exist.id), {
+log("代理已启用 $host:$port")
+cb.onConnection(connState)
+}, { e -> cb.onError("代理启用失败：${e.message}") })
+} else {
+send(TdApi.AddProxy(proxy, true, "xiaolu"), {
+log("代理已添加并启用 $host:$port")
+}, { e -> cb.onError("代理添加失败：${e.message}") })
+}
+}, {
+send(TdApi.AddProxy(proxy, true, "xiaolu"), {
+log("代理已添加并启用 $host:$port")
+}, { e -> cb.onError("代理添加失败：${e.message}") })
+})
+}
+
+fun testProxy() {
+val p = ctx.getSharedPreferences("proxy", Context.MODE_PRIVATE)
+val host = p.getString("host", "") ?: ""
+val port = p.getInt("port", 0)
+if (host.isBlank() || port <= 0) { cb.onError("先填代理地址和端口再测试"); return }
+val user = p.getString("user", "") ?: ""
+val pass = p.getString("pass", "") ?: ""
+cb.onSync("正在测试代理 $host:$port …")
 send(
-TdApi.AddProxy(
-TdApi.Proxy(host, port, TdApi.ProxyTypeSocks5(user, pass)),
-true, "xiaolu"
-)
+TdApi.PingProxy(TdApi.Proxy(host, port, TdApi.ProxyTypeSocks5(user, pass))),
+{ obj ->
+val sec = (obj as? TdApi.Seconds)?.seconds ?: -1.0
+log("代理测速 $host:$port ${sec}s")
+cb.onSync("代理通，延迟 ${String.format("%.2f", sec)} 秒")
+},
+{ e ->
+log("代理测速失败 $host:$port ${e.message}")
+cb.onSync("代理不通：${e.message}。检查代理软件开没开、端口对不对")
+}
 )
 }
 
@@ -220,30 +356,93 @@ ctx.getSharedPreferences("proxy", Context.MODE_PRIVATE).edit()
 .putBoolean("enabled", enabled).putString("host", host)
 .putInt("port", port).putString("user", user).putString("pass", pass)
 .apply()
-if (enabled) applySavedProxy() else send(TdApi.DisableProxy())
+if (enabled) { applySavedProxy(); testProxy() }
+else {
+send(TdApi.DisableProxy(), { log("代理已停用") }, {})
+cb.onSync("代理已停用，走直连/VPN")
+}
 }
 
 // ---- 频道 = 文件夹 ----
 fun loadFolders() {
-if (authState!= "READY") return
-// 先把聊天列表拉进来，确保频道在本地库里
-send(TdApi.GetChats(TdApi.ChatListMain(), 200)) {
-send(TdApi.GetChat(CHANNEL_ID)) {
-fetchHistory(0, mutableListOf())
+if (authState != "READY") {
+cb.onSync("还没登录 Telegram（$authState），连接状态：$connState")
+return
 }
+val gen = ++syncGen
+syncState = "正在同步频道…（连接：$connState，网络：${networkDesc()}）"
+cb.onSync(syncState)
+log("开始同步频道 gen=$gen 连接=$connState 网络=${networkDesc()} 代理=${proxyDesc()}")
+// 超时看门狗：20 秒没回来就明说卡在哪，不再无限转
+Thread {
+Thread.sleep(20000)
+if (syncDoneGen < gen && syncGen == gen) {
+syncState = "同步超时（已等20秒）：连接状态「$connState」，手机网络 ${networkDesc()}，" +
+"代理 ${proxyDesc()}。VPN 要开全局或把本 App 加进分应用代理；" +
+"或在设置填 SOCKS5 代理（127.0.0.1 + 代理软件的 SOCKS5 端口）。点刷新重试"
+log("同步超时 gen=$gen 连接=$connState")
+cb.onSync(syncState)
+}
+}.start()
+loadFoldersAttempt(gen, 1)
+}
+
+private fun loadFoldersAttempt(gen: Int, attempt: Int) {
+// 旧版死等 GetChats/GetChat 成功，任一报错链就断了、界面永远同步中。
+// 现在每一步报错都继续往下走，最后以 GetChatHistory 为准，失败自动重试。
+send(TdApi.LoadChats(TdApi.ChatListMain(), 100), {
+send(TdApi.GetChat(CHANNEL_ID), {
+fetchHistory(gen, attempt, 0, mutableListOf())
+}, {
+log("GetChat 频道失败（继续拉历史）：${it.message}")
+fetchHistory(gen, attempt, 0, mutableListOf())
+})
+}, {
+log("LoadChats 失败（继续）：${it.message}")
+fetchHistory(gen, attempt, 0, mutableListOf())
+})
+}
+
+private fun retryOrFail(gen: Int, attempt: Int, why: String) {
+if (gen != syncGen) return
+if (attempt < 3) {
+syncState = "同步第 $attempt 次没成功（$why），自动重试…连接：$connState"
+cb.onSync(syncState)
+Thread {
+Thread.sleep(2000L * attempt)
+if (gen == syncGen && authState == "READY") loadFoldersAttempt(gen, attempt + 1)
+}.start()
+} else {
+syncDoneGen = gen
+syncState = "同步失败：$why。连接状态「$connState」，手机网络 ${networkDesc()}，" +
+"代理 ${proxyDesc()}。检查 VPN 是否覆盖本 App，或设置里填 SOCKS5 代理后点刷新"
+log("同步失败 gen=$gen $why")
+cb.onSync(syncState)
 }
 }
 
-private fun fetchHistory(fromId: Long, acc: MutableList<TdApi.Message>) {
-send(TdApi.GetChatHistory(CHANNEL_ID, fromId, 0, 100, false)) { obj ->
-val msgs = (obj as? TdApi.Messages)?.messages?.toList()?: emptyList()
+private fun fetchHistory(
+gen: Int, attempt: Int, fromId: Long, acc: MutableList<TdApi.Message>
+) {
+send(TdApi.GetChatHistory(CHANNEL_ID, fromId, 0, 100, false), { obj ->
+val msgs = (obj as? TdApi.Messages)?.messages?.toList() ?: emptyList()
 if (msgs.isEmpty()) {
-finishFolders(acc); return@send
+// 频道明明有消息却拉到空，多半是聊天还没加载完，重试而不是当成空频道
+if (acc.isEmpty() && attempt < 3) retryOrFail(gen, attempt, "频道历史为空，聊天可能还没加载")
+else {
+syncDoneGen = gen
+finishFolders(acc)
+}
+return@send
 }
 acc.addAll(msgs)
-if (msgs.size < 100 || acc.size >= 500) finishFolders(acc)
-else fetchHistory(msgs.last().id, acc)
-}
+if (msgs.size < 100 || acc.size >= 500) {
+syncDoneGen = gen
+finishFolders(acc)
+} else fetchHistory(gen, attempt, msgs.last().id, acc)
+}, { e ->
+retryOrFail(gen, attempt, "拉频道历史失败 ${e.code} ${e.message}")
+})
 }
 
 private fun finishFolders(msgs: List<TdApi.Message>) {
@@ -264,6 +463,9 @@ out.add(folder)
 out.sortByDescending { it.msgId}
 foldersById.clear()
 out.forEach { foldersById[it.msgId] = it}
+syncState = "同步完成 · ${out.size} 个文件夹 · 连接：$connState"
+log(syncState)
+cb.onSync(syncState)
 cb.onFolders(out)
 // 封面下载 + 每个文件夹的留言文件数
 for (f in out) {
@@ -281,7 +483,7 @@ private fun fetchThread(
 folder: Folder, fromId: Long,
 acc: MutableList<TdApi.Message>, quiet: Boolean
 ) {
-send(TdApi.GetMessageThreadHistory(CHANNEL_ID, folder.msgId, fromId, 0, 100)) { obj ->
+send(TdApi.GetMessageThreadHistory(CHANNEL_ID, folder.msgId, fromId, 0, 100), { obj ->
 val msgs = (obj as? TdApi.Messages)?.messages?.toList()?: emptyList()
 if (msgs.isEmpty()) {
 finishFiles(folder, acc, quiet); return@send
@@ -289,7 +491,12 @@ finishFiles(folder, acc, quiet); return@send
 acc.addAll(msgs)
 if (msgs.size < 100 || acc.size >= 1000) finishFiles(folder, acc, quiet)
 else fetchThread(folder, msgs.last().id, acc, quiet)
-}
+}, { e ->
+log("拉留言失败 folder=${folder.msgId} ${e.code} ${e.message}")
+folder.filesLoaded = true
+if (!quiet) cb.onError("留言读取失败：${e.message}，连接状态 $connState，点文件夹重试")
+cb.onFiles(folder)
+})
 }
 
 private fun finishFiles(folder: Folder, msgs: List<TdApi.Message>, quiet: Boolean) {

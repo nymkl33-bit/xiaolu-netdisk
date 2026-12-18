@@ -33,7 +33,8 @@ class MainActivity : Activity(), TgClient.Callback {
     private lateinit var tg: TgClient
     private var authState = "STARTING"
     private var authHint = ""
-    private var connState = ""
+    private var connState = "未连接"
+    private var syncState = ""
     private var meName = ""
 
     private val bg = Color.parseColor("#F4F5F7")
@@ -61,7 +62,7 @@ class MainActivity : Activity(), TgClient.Callback {
         refreshBtn = Button(this).apply {
             text = "刷新"; setTextColor(accent); background = pill(Color.parseColor("#E3F3FD"))
             setOnClickListener {
-                if (authState == "READY") { status.text = "正在同步频道…"; tg.loadFolders() }
+                if (authState == "READY") { tg.pushNetworkType(); tg.loadFolders() }
                 else toast("先登录 Telegram")
             }
         }
@@ -130,18 +131,24 @@ class MainActivity : Activity(), TgClient.Callback {
     private fun lastCrash(): String? =
         crashLogText()?.lines()?.getOrNull(1)?.take(80)
 
+    private fun updateStatus() {
+        status.text = when {
+            syncState.isNotBlank() -> syncState
+            authState == "READY" ->
+                "已登录${if (meName.isNotBlank()) " $meName" else ""} · 连接：$connState · 网络：${tg.networkDesc()}"
+            authState == "WAIT_PHONE" -> "登录 Telegram 后直连频道 · 连接：$connState · 网络：${tg.networkDesc()}"
+            authState == "WAIT_CODE" -> authHint.ifBlank { "请输入验证码" } + " · 连接：$connState"
+            authState == "WAIT_PASSWORD" -> "请输入两步验证密码 · 连接：$connState"
+            else -> "Telegram $authState · 连接：$connState · 网络：${tg.networkDesc()}"
+        }
+    }
+
     // ---------- TgClient.Callback ----------
     override fun onAuth(state: String, hint: String) {
         ui.post {
             authState = state
             if (state == "READY") meName = hint else authHint = hint
-            status.text = when (state) {
-                "READY" -> "已登录${if (meName.isNotBlank()) " $meName" else ""} · 直连频道同步中…"
-                "WAIT_PHONE" -> "登录 Telegram 后直连小鹿网盘频道"
-                "WAIT_CODE" -> hint.ifBlank { "请输入验证码" }
-                "WAIT_PASSWORD" -> "请输入两步验证密码"
-                else -> connState.ifBlank { "Telegram 状态：$state" }
-            }
+            updateStatus()
             if (state == "CLOSED") {
                 folders = emptyList(); openFolderId = null
                 tg.start()
@@ -153,15 +160,20 @@ class MainActivity : Activity(), TgClient.Callback {
     override fun onFolders(folders: List<Folder>) {
         ui.post {
             this.folders = folders
-            status.text = "小鹿网盘频道 · ${folders.size} 个文件夹 · 实时同步"
+            updateStatus()
             render()
         }
     }
 
     override fun onFiles(folder: Folder) {
+        ui.post { render() }
+    }
+
+    override fun onSync(state: String) {
         ui.post {
-            status.text = "小鹿网盘频道 · ${folders.size} 个文件夹 · 实时同步"
-            render()
+            syncState = state
+            updateStatus()
+            if (tab == 2 || folders.isEmpty()) render()
         }
     }
 
@@ -196,7 +208,9 @@ class MainActivity : Activity(), TgClient.Callback {
     override fun onConnection(state: String) {
         ui.post {
             connState = state
-            if (authState != "READY") status.text = "Telegram $state"
+            // 登录后也要显示连接状态，旧版这里藏了，一直同步中看不出是等网络还是断了
+            updateStatus()
+            if (tab == 2) render()
         }
     }
 
@@ -313,7 +327,14 @@ class MainActivity : Activity(), TgClient.Callback {
             setPadding(dp(4), dp(2), 0, dp(10))
         })
         if (list.isEmpty()) {
-            content.addView(emptyText("还没有文件夹\n去频道发一条封面+标题+标签，这里实时出现"))
+            content.addView(emptyText(
+                if (syncState.isNotBlank()) syncState
+                else "还没有文件夹\n去频道发一条封面+标题+标签，这里实时出现"
+            ))
+            content.addView(bigButton("重新同步") { tg.pushNetworkType(); tg.loadFolders() })
+            content.addView(bigButton("连不上？去设置填代理", false) {
+                tab = 2; openFolderId = null; render()
+            })
             return
         }
         for (f in list) content.addView(folderCard(f))
@@ -488,10 +509,19 @@ class MainActivity : Activity(), TgClient.Callback {
             else "未登录（$authState）"
         ))
         content.addView(infoCard("频道", "小鹿网盘 · 频道消息=文件夹，留言=文件，标签=分类"))
+        content.addView(infoCard(
+            "连接状态",
+            "Telegram：$connState\n手机网络：${tg.networkDesc()}\n代理：${tg.proxyDesc()}" +
+                if (syncState.isNotBlank()) "\n同步：$syncState" else ""
+        ))
+        content.addView(bigButton("重新同步频道") {
+            tg.pushNetworkType()
+            if (authState == "READY") tg.loadFolders() else toast("先登录 Telegram")
+        })
         // 代理
         val p = getSharedPreferences("proxy", MODE_PRIVATE)
         content.addView(TextView(this).apply {
-            text = "SOCKS5 代理（连不上 Telegram 时填）"
+            text = "SOCKS5 代理（连不上时填：地址 127.0.0.1，端口填代理软件的 SOCKS5 端口；或开 VPN 全局模式）"
             textSize = 15f; setTextColor(sub); setPadding(dp(4), dp(6), 0, dp(10))
         })
         val host = input("代理地址，如 127.0.0.1").apply {
@@ -515,11 +545,26 @@ class MainActivity : Activity(), TgClient.Callback {
                 toast("代理已启用")
             }
         })
+        content.addView(bigButton("测试代理通不通", false) {
+            val h = host.text.toString().trim()
+            val pt = port.text.toString().trim().toIntOrNull() ?: 0
+            if (h.isBlank() || pt <= 0) toast("先填代理地址和端口")
+            else {
+                tg.saveProxy(true, h, pt, user.text.toString().trim(), pass.text.toString())
+                toast("正在测试代理…")
+            }
+        })
         content.addView(bigButton("停用代理", false) {
             tg.saveProxy(false, host.text.toString().trim(),
                 port.text.toString().trim().toIntOrNull() ?: 0,
                 user.text.toString().trim(), pass.text.toString())
             toast("代理已停用")
+        })
+        content.addView(infoCard("连接日志（卡同步时看这里）", tg.netLogText()))
+        content.addView(bigButton("复制连接日志", false) {
+            val cm = getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager
+            cm.setPrimaryClip(android.content.ClipData.newPlainText("netlog", tg.netLogText()))
+            toast("日志已复制")
         })
         content.addView(bigButton("检查更新（GitHub）") { checkUpdate(true) })
         if (authState == "READY") {

@@ -38,6 +38,17 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
     private val repo = "nymkl33-bit/xiaolu-netdisk"
     private val ui = Handler(Looper.getMainLooper())
     private lateinit var content: LinearLayout
+    private lateinit var pager: FrameLayout
+    private lateinit var pageScroll: ScrollView
+    private var snapshotView: ImageView? = null
+    private var snapshotBmp: android.graphics.Bitmap? = null
+    private var pushAnimating = false
+    private var swipeDir = 0
+    private var swipeToTab = -1
+    private var savedTab = 0
+    private var savedOpenFolderId: Long? = null
+    private var savedContactsSection: String? = null
+    private var savedFilterTag: String? = null
     private lateinit var status: TextView
     private lateinit var syncProgress: LinearProgressIndicator
     private lateinit var nav: LinearLayout
@@ -241,16 +252,24 @@ contactGroups = cg; contactChannels = cc; contactBots = cbots
             }
         }
         root.addView(syncProgress)
-        val scroll = ScrollView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(-1, 0, 1f)
+        pageScroll = ScrollView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(-1, -1)
             isFillViewport = true
+            setBackgroundColor(color(android.R.attr.colorBackground, Color.WHITE))
         }
         content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(18), dp(8), dp(18), dp(24))
+            // 微信列表：行直接贴底色，左右边距由行自己控制（头像距左 16dp）
+            setPadding(0, dp(4), 0, dp(24))
         }
-        scroll.addView(content)
-        root.addView(scroll)
+        pageScroll.addView(content)
+        // pager 承载推挤翻页：旧页截图在上层跟手推出，新页在下层推入
+        pager = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(-1, 0, 1f)
+            setBackgroundColor(color(android.R.attr.colorBackground, Color.WHITE))
+        }
+        pager.addView(pageScroll)
+        root.addView(pager)
         // 底部导航：Muse 悬浮胶囊白底，图标+文字，选中项灰色胶囊底
         val navWrap = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -286,12 +305,8 @@ contactGroups = cg; contactChannels = cc; contactBots = cbots
                 layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
                 isClickable = true; isFocusable = true
                 setOnClickListener {
-                    tab = idx
-                    openFolderId = null
-                    contactsSection = null
-                    folderLimit = 30; contactLimit = 40; fileLimit = 60
-                    if (tab == 0) filterTag = null
-                    render()
+                    val dir = tabOrder.indexOf(idx).compareTo(tabOrder.indexOf(tab))
+                    switchTab(idx, dir)
                 }
             }
             item.addView(ImageView(this).apply {
@@ -318,11 +333,8 @@ contactGroups = cg; contactChannels = cc; contactBots = cbots
             elevation = dp(6).toFloat()
             isClickable = true; isFocusable = true
             setOnClickListener {
-                tab = 2
-                openFolderId = null
-                contactsSection = null
-                folderLimit = 30; contactLimit = 40; fileLimit = 60
-                render()
+                val dir = tabOrder.indexOf(2).compareTo(tabOrder.indexOf(tab))
+                switchTab(2, dir)
             }
         }
         discoverBtn.addView(ImageView(this).apply {
@@ -513,23 +525,31 @@ contactGroups = cg; contactChannels = cc; contactBots = cbots
             strokeWidth = dp(1)
             setStrokeColor(cOutlineVariant)
             setCardBackgroundColor(cSurface)
-            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(14) }
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply {
+                leftMargin = dp(16); rightMargin = dp(16); bottomMargin = dp(14)
+            }
             if (onClick != null) {
                 isClickable = true; isFocusable = true
                 setOnClickListener { onClick() }
             }
         }
 
-    // Muse App 行式卡片：无边框、白底大圆角、大留白，左图标右标题副标题、右端竖三点
-    private fun rowCard(onClick: (() -> Unit)? = null): MaterialCardView =
-        MaterialCardView(this).apply {
-            radius = dp(20).toFloat()
-            cardElevation = 0f
-            strokeWidth = 0
-            setCardBackgroundColor(cSurface)
-            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) }
+    // 微信列表行：无白色卡片背景，行直接在底色上；行间一条很细的白线分隔，
+    // 分隔线从标题处开始（左缩进 = 16 边距 + 48 头像 + 12 间距）
+    private fun divider(): View = View(this).apply {
+        setBackgroundColor(Color.WHITE)
+        layoutParams = LinearLayout.LayoutParams(-1, maxOf(1, dp(1) / 2)).apply {
+            leftMargin = dp(76)
+        }
+    }
+
+    private fun rowCard(onClick: (() -> Unit)? = null): LinearLayout =
+        LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(-1, -2)
             if (onClick != null) {
                 isClickable = true; isFocusable = true
+                setBackgroundResource(android.R.drawable.list_selector_background)
                 setOnClickListener { onClick() }
             }
         }
@@ -540,7 +560,7 @@ contactGroups = cg; contactChannels = cc; contactBots = cbots
             contentDescription = "更多"
             setBackgroundResource(android.R.drawable.list_selector_background)
             imageTintList = ColorStateList.valueOf(cOnSurfaceVariant)
-            layoutParams = LinearLayout.LayoutParams(dp(40), dp(48))
+            layoutParams = LinearLayout.LayoutParams(dp(32), dp(48))
             setOnClickListener { anchor ->
                 val menu = android.widget.PopupMenu(this@MainActivity, anchor)
                 items.forEachIndexed { i, (label, _) -> menu.menu.add(0, i, i, label) }
@@ -552,6 +572,7 @@ contactGroups = cg; contactChannels = cc; contactBots = cbots
         }
 
     private fun tagChips(tags: List<String>): ChipGroup = ChipGroup(this).apply {
+        setPadding(dp(16), 0, dp(16), 0)
         chipSpacingHorizontal = dp(8)
         chipSpacingVertical = dp(4)
         for (t in tags) addView(Chip(this@MainActivity).apply {
@@ -578,7 +599,9 @@ contactGroups = cg; contactChannels = cc; contactBots = cbots
             if (type and InputType.TYPE_TEXT_VARIATION_PASSWORD != 0) {
                 endIconMode = TextInputLayout.END_ICON_PASSWORD_TOGGLE
             }
-            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(14) }
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply {
+                leftMargin = dp(16); rightMargin = dp(16); bottomMargin = dp(14)
+            }
             addView(edit)
         }
         return layout to edit
@@ -610,14 +633,16 @@ contactGroups = cg; contactChannels = cc; contactBots = cbots
                 setIconResource(iconRes)
                 iconGravity = MaterialButton.ICON_GRAVITY_TEXT_START
             }
-            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) }
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply {
+                leftMargin = dp(16); rightMargin = dp(16); bottomMargin = dp(12)
+            }
             setOnClickListener { onClick() }
         }
     }
 
     private fun sectionTitle(s: String): TextView =
         text(s, com.google.android.material.R.style.TextAppearance_Material3_TitleMedium, cOnSurface).apply {
-            setPadding(dp(4), dp(18), 0, dp(10))
+            setPadding(dp(16), dp(18), dp(16), dp(10))
         }
 
     private fun emptyState(iconRes: Int, s: String): View {
@@ -685,38 +710,94 @@ contactGroups = cg; contactChannels = cc; contactBots = cbots
         }
     }
 
-    // 切标签（胶囊点击与左右滑共用）：重置子页面状态，render 里胶囊选中项跳动联动
-    private fun switchTab(newTab: Int, slideDir: Int = 0) {
-        if (newTab == tab && openFolderId == null && contactsSection == null) return
+    // ---------- 推挤翻页：一页推着一页走 ----------
+    // 旧页截成图放上层，新页在下层；滑动时两页一起跟手，
+    // 旧页被推出屏幕、新页被推入（不是淡入淡出）
+    private fun takeSnapshot(): Boolean {
+        if (!::pager.isInitialized) return false
+        val w = pager.width; val h = pager.height
+        if (w <= 0 || h <= 0) return false
+        return try {
+            val bmp = android.graphics.Bitmap.createBitmap(
+                w, h, android.graphics.Bitmap.Config.RGB_565)
+            val canvas = android.graphics.Canvas(bmp)
+            canvas.drawColor(color(android.R.attr.colorBackground, Color.WHITE))
+            pageScroll.draw(canvas)
+            val img = ImageView(this).apply {
+                layoutParams = FrameLayout.LayoutParams(-1, -1)
+                scaleType = ImageView.ScaleType.FIT_XY
+                setImageBitmap(bmp)
+            }
+            pager.addView(img)
+            snapshotView = img; snapshotBmp = bmp
+            true
+        } catch (_: Throwable) { false }
+    }
+
+    private fun clearSnapshot() {
+        snapshotView?.let { pager.removeView(it) }
+        snapshotView = null
+        try { snapshotBmp?.recycle() } catch (_: Throwable) {}
+        snapshotBmp = null
+        if (::pageScroll.isInitialized) {
+            pageScroll.translationX = 0f; pageScroll.alpha = 1f
+        }
+        pushAnimating = false
+    }
+
+    private fun applyTabState(newTab: Int) {
         tab = newTab
         openFolderId = null
         contactsSection = null
         folderLimit = 30; contactLimit = 40; fileLimit = 60
         if (tab == 0) filterTag = null
-        render()
-        if (slideDir != 0 && ::content.isInitialized) {
-            content.animate().cancel()
-            content.translationX = slideDir * dp(48).toFloat()
-            content.alpha = 0.35f
-            content.animate().translationX(0f).alpha(1f).setDuration(260)
-                .setInterpolator(android.view.animation.DecelerateInterpolator()).start()
-        }
     }
 
-    // 左右滑切换标签页：横向位移明显大于纵向才判定，判定后给子视图发 CANCEL
-    // 并吞掉后续事件，避免滑的同时误点行/误滚列表；纵向滚动不受影响
+    // dir>0 新页从右推入、旧页向左推出；dir<0 相反
+    private fun animatePush(dir: Int, complete: Boolean, onDone: () -> Unit) {
+        val w = pager.width.toFloat()
+        pushAnimating = true
+        val snapTarget = if (complete) -dir * w else 0f
+        val pageTarget = if (complete) 0f else dir * w
+        snapshotView?.animate()?.cancel()
+        pageScroll.animate().cancel()
+        snapshotView?.animate()?.translationX(snapTarget)?.setDuration(260)
+            ?.setInterpolator(android.view.animation.DecelerateInterpolator())?.start()
+        pageScroll.animate().translationX(pageTarget).setDuration(260)
+            .setInterpolator(android.view.animation.DecelerateInterpolator())
+            .withEndAction { onDone() }.start()
+    }
+
+    // 切标签（胶囊点击）：推挤过渡
+    private fun switchTab(newTab: Int, slideDir: Int = 0) {
+        if (pushAnimating) return
+        if (newTab == tab && openFolderId == null && contactsSection == null) return
+        if (slideDir == 0 || !takeSnapshot()) {
+            applyTabState(newTab); render(); return
+        }
+        val dir = if (slideDir > 0) 1 else -1
+        applyTabState(newTab)
+        render()
+        pageScroll.translationX = dir * pager.width.toFloat()
+        animatePush(dir, true) { clearSnapshot() }
+    }
+
+    // 左右滑切换标签页：横向位移明显大于纵向才判定，判定后旧页截图+新页一起跟手推挤；
+    // 松手过阈值完成推挤，否则两页一起滑回、恢复原标签。纵向滚动不受影响
     override fun dispatchTouchEvent(ev: android.view.MotionEvent): Boolean {
+        if (pushAnimating) return true
         when (ev.actionMasked) {
             android.view.MotionEvent.ACTION_DOWN -> {
                 touchDownX = ev.x; touchDownY = ev.y
                 touchDownMs = ev.eventTime
                 swipeConsuming = false
+                swipeToTab = -1
             }
             android.view.MotionEvent.ACTION_MOVE -> {
                 if (!swipeConsuming) {
                     val dx = ev.x - touchDownX
                     val dy = ev.y - touchDownY
-                    if (kotlin.math.abs(dx) > dp(28) &&
+                    if (kotlin.math.abs(dx) > dp(24) &&
                         kotlin.math.abs(dx) > kotlin.math.abs(dy) * 1.8f) {
                         swipeConsuming = true
                         val cancel = android.view.MotionEvent.obtain(ev).apply {
@@ -724,31 +805,86 @@ contactGroups = cg; contactChannels = cc; contactBots = cbots
                         }
                         super.dispatchTouchEvent(cancel)
                         cancel.recycle()
+                        // 左滑去下一个（新页从右推入），右滑回上一个；到头停住不循环
+                        swipeDir = if (dx < 0) 1 else -1
+                        val idx = tabOrder.indexOf(tab)
+                        val next = idx + swipeDir
+                        if (next in tabOrder.indices && takeSnapshot()) {
+                            savedTab = tab
+                            savedOpenFolderId = openFolderId
+                            savedContactsSection = contactsSection
+                            savedFilterTag = filterTag
+                            swipeToTab = tabOrder[next]
+                            applyTabState(swipeToTab)
+                            render()
+                        }
+                        updatePushDrag(dx)
                         return true
                     }
-                } else return true
+                } else {
+                    updatePushDrag(ev.x - touchDownX)
+                    return true
+                }
             }
             android.view.MotionEvent.ACTION_UP -> {
                 if (swipeConsuming) {
                     swipeConsuming = false
                     val dx = ev.x - touchDownX
                     val dy = ev.y - touchDownY
-                    if (kotlin.math.abs(dx) > dp(64) &&
-                        kotlin.math.abs(dx) > kotlin.math.abs(dy) * 1.5f &&
-                        ev.eventTime - touchDownMs < 800) {
-                        val idx = tabOrder.indexOf(tab)
-                        // 左滑去下一个，右滑回上一个；到头停住不循环
-                        val next = if (dx < 0) idx + 1 else idx - 1
-                        if (next in tabOrder.indices) {
-                            switchTab(tabOrder[next], if (dx < 0) 1 else -1)
+                    val dt = ev.eventTime - touchDownMs
+                    val fling = dt < 300 && kotlin.math.abs(dx) > dp(36)
+                    val complete = swipeToTab != -1 &&
+                        (kotlin.math.abs(dx) > dp(64) || fling) &&
+                        kotlin.math.abs(dx) > kotlin.math.abs(dy) * 1.5f
+                    if (swipeToTab != -1) {
+                        val dir = swipeDir
+                        animatePush(dir, complete) {
+                            if (!complete) {
+                                tab = savedTab
+                                openFolderId = savedOpenFolderId
+                                contactsSection = savedContactsSection
+                                filterTag = savedFilterTag
+                                render()
+                            }
+                            swipeToTab = -1
+                            clearSnapshot()
                         }
+                    } else {
+                        pageScroll.animate().translationX(0f).setDuration(180).start()
                     }
                     return true
                 }
             }
-            android.view.MotionEvent.ACTION_CANCEL -> swipeConsuming = false
+            android.view.MotionEvent.ACTION_CANCEL -> {
+                if (swipeConsuming && swipeToTab != -1) {
+                    val dir = swipeDir
+                    animatePush(dir, false) {
+                        tab = savedTab
+                        openFolderId = savedOpenFolderId
+                        contactsSection = savedContactsSection
+                        filterTag = savedFilterTag
+                        render()
+                        swipeToTab = -1
+                        clearSnapshot()
+                    }
+                }
+                swipeConsuming = false
+            }
         }
         return super.dispatchTouchEvent(ev)
+    }
+
+    // 跟手推挤：旧页截图与新页同速同向移动，边缘夹住不露底
+    private fun updatePushDrag(dx: Float) {
+        if (swipeToTab == -1) {
+            // 到头了：整页橡皮筋式跟一点，松手弹回
+            pageScroll.translationX = dx * 0.3f
+            return
+        }
+        val w = pager.width.toFloat()
+        val clamped = if (swipeDir > 0) dx.coerceIn(-w, 0f) else dx.coerceIn(0f, w)
+        snapshotView?.translationX = clamped
+        pageScroll.translationX = clamped + swipeDir * w
     }
 
     private fun renderInternal() {
@@ -852,7 +988,7 @@ contactGroups = cg; contactChannels = cc; contactBots = cbots
         content.addView(text(
             "连不上？点下面「设置」填 SOCKS5 代理，或者先开手机上的代理软件 VPN 模式。",
             com.google.android.material.R.style.TextAppearance_Material3_BodySmall, cOnSurfaceVariant
-        ).apply { setPadding(dp(4), dp(8), dp(4), 0) })
+        ).apply { setPadding(dp(16), dp(8), dp(16), 0) })
     }
 
     private fun renderFolders() {
@@ -872,7 +1008,9 @@ contactGroups = cg; contactChannels = cc; contactBots = cbots
                     setOnCloseIconClickListener { filterTag = null; render() }
                     setOnClickListener { filterTag = null; render() }
                 })
-                layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) }
+                layoutParams = LinearLayout.LayoutParams(-1, -2).apply {
+                    leftMargin = dp(16); rightMargin = dp(16); bottomMargin = dp(12)
+                }
             })
         }
         if (list.isEmpty()) {
@@ -905,21 +1043,23 @@ contactGroups = cg; contactChannels = cc; contactBots = cbots
         val cardView = rowCard(open)
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(18), dp(16), dp(8), dp(16))
+            // 微信列表边距：左 16、上下 10、右 8
+            setPadding(dp(16), dp(10), dp(8), dp(10))
         }
         val coverCard = MaterialCardView(this).apply {
-            radius = dp(14).toFloat()
+            // 方形头像，一点点圆角
+            radius = dp(6).toFloat()
             cardElevation = 0f
             strokeWidth = 0
             setCardBackgroundColor(cPrimaryContainer)
-            layoutParams = LinearLayout.LayoutParams(dp(56), dp(56))
+            layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
         }
         val img = ImageView(this).apply {
             layoutParams = FrameLayout.LayoutParams(-1, -1)
             scaleType = ImageView.ScaleType.CENTER_CROP
             setImageResource(R.drawable.ic_folder)
             imageTintList = ColorStateList.valueOf(cOnPrimaryContainer)
-            setPadding(dp(15), dp(15), dp(15), dp(15))
+            setPadding(dp(12), dp(12), dp(12), dp(12))
         }
         if (f.coverPath.isNotEmpty()) {
             decodeCover(f.coverPath, 112, 112)?.let {
@@ -932,12 +1072,15 @@ contactGroups = cg; contactChannels = cc; contactBots = cbots
         row.addView(coverCard)
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), 0, dp(4), 0)
+            setPadding(dp(12), 0, dp(4), 0)
             layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
         }
         col.addView(text(
             f.title, com.google.android.material.R.style.TextAppearance_Material3_TitleMedium
-        ).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END })
+        ).apply {
+            textSize = 17f
+            maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
+        })
         val sub = listOf(
             f.tags.joinToString(" ") { "#$it" },
             if (f.filesLoaded) "${f.files.size} 个文件" else "读取留言中…"
@@ -946,7 +1089,8 @@ contactGroups = cg; contactChannels = cc; contactBots = cbots
             sub, com.google.android.material.R.style.TextAppearance_Material3_BodyMedium,
             cOnSurfaceVariant
         ).apply {
-            setPadding(0, dp(3), 0, 0); maxLines = 1
+            textSize = 14f
+            setPadding(0, dp(2), 0, 0); maxLines = 1
             ellipsize = android.text.TextUtils.TruncateAt.END
         })
         row.addView(col)
@@ -958,6 +1102,7 @@ contactGroups = cg; contactChannels = cc; contactBots = cbots
             "重新同步" to { tg.pushNetworkType(); tg.loadFolders() }
         )))
         cardView.addView(row)
+        cardView.addView(divider())
         return cardView
     }
 
@@ -966,17 +1111,17 @@ contactGroups = cg; contactChannels = cc; contactBots = cbots
             text = "返回文件夹"
             setIconResource(R.drawable.ic_back)
             iconGravity = MaterialButton.ICON_GRAVITY_TEXT_START
-            layoutParams = LinearLayout.LayoutParams(-2, -2).apply { bottomMargin = dp(4) }
+            layoutParams = LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dp(8); bottomMargin = dp(4) }
             setOnClickListener { openFolderId = null; render() }
         })
         content.addView(text(
             f.title, com.google.android.material.R.style.TextAppearance_Material3_HeadlineSmall
-        ).apply { setPadding(dp(4), 0, dp(4), dp(8)) })
+        ).apply { setPadding(dp(16), 0, dp(16), dp(8)) })
         if (f.tags.isNotEmpty()) content.addView(tagChips(f.tags))
         content.addView(text(
             if (f.filesLoaded) "${f.files.size} 个文件" else "读取留言中…",
             com.google.android.material.R.style.TextAppearance_Material3_BodyMedium, cOnSurfaceVariant
-        ).apply { setPadding(dp(4), dp(8), 0, dp(14)) })
+        ).apply { setPadding(dp(16), dp(8), dp(16), dp(14)) })
         if (f.filesLoaded && f.files.isEmpty()) {
             content.addView(emptyState(R.drawable.ic_doc, "留言区还没有文件"))
             return
@@ -991,16 +1136,16 @@ contactGroups = cg; contactChannels = cc; contactBots = cbots
     }
 
     private fun fileCard(idx: Int, file: TgFile): View {
-        val cardView = card { onFileTap(file) }
+        val cardView = rowCard { onFileTap(file) }
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(14), dp(12), dp(14), dp(12))
+            setPadding(dp(16), dp(10), dp(12), dp(10))
         }
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
         }
         val iconCard = MaterialCardView(this).apply {
-            radius = dp(24).toFloat()
+            radius = dp(6).toFloat()
             cardElevation = 0f
             strokeWidth = 0
             setCardBackgroundColor(
@@ -1026,12 +1171,15 @@ contactGroups = cg; contactChannels = cc; contactBots = cbots
         row.addView(iconCard)
         val texts = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(14), 0, dp(8), 0)
+            setPadding(dp(12), 0, dp(8), 0)
             layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
         }
         texts.addView(text(
             file.name, com.google.android.material.R.style.TextAppearance_Material3_BodyLarge
-        ))
+        ).apply {
+            textSize = 17f
+            maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
+        })
         val subText = when {
             file.localPath.isNotEmpty() -> "已下载 · 点开播放"
             file.downloading && file.size > 0 ->
@@ -1042,7 +1190,7 @@ contactGroups = cg; contactChannels = cc; contactBots = cbots
         }
         texts.addView(text(
             subText, com.google.android.material.R.style.TextAppearance_Material3_BodySmall, cOnSurfaceVariant
-        ).apply { setPadding(0, dp(2), 0, 0) })
+        ).apply { textSize = 14f; setPadding(0, dp(2), 0, 0) })
         row.addView(texts)
         row.addView(text(
             "${idx + 1}", com.google.android.material.R.style.TextAppearance_Material3_LabelLarge, cOnSurfaceVariant
@@ -1062,10 +1210,11 @@ contactGroups = cg; contactChannels = cc; contactBots = cbots
                 max = 100
                 setProgressCompat((file.downloaded * 100 / file.size).toInt(), true)
                 trackThickness = dp(4)
-                layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) }
+                layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10); leftMargin = dp(60) }
             })
         }
         cardView.addView(col)
+        cardView.addView(divider())
         return cardView
     }
 
@@ -1132,9 +1281,9 @@ contactGroups = cg; contactChannels = cc; contactBots = cbots
     }
 
     // 联系人：群组 / 频道 / Bot 三卡片归档，方形小圆角头像 + 名称
-    private fun squareAvatar(photoPath: String, fallbackIcon: Int, sizeDp: Int = 52): View {
+    private fun squareAvatar(photoPath: String, fallbackIcon: Int, sizeDp: Int = 48): View {
         val box = MaterialCardView(this).apply {
-            radius = dp(12).toFloat()
+            radius = dp(6).toFloat()
             cardElevation = 0f
             strokeWidth = 0
             setCardBackgroundColor(cPrimaryContainer)
@@ -1165,27 +1314,32 @@ contactGroups = cg; contactChannels = cc; contactBots = cbots
         val cardView = rowCard(onClick)
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(18), dp(16), dp(8), dp(16))
+            setPadding(dp(16), dp(10), dp(8), dp(10))
         }
         row.addView(squareAvatar(photoPath, icon))
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), 0, dp(4), 0)
+            setPadding(dp(12), 0, dp(4), 0)
             layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
         }
         col.addView(text(
             name, com.google.android.material.R.style.TextAppearance_Material3_TitleMedium
-        ).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END })
+        ).apply {
+            textSize = 17f
+            maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
+        })
         if (sub.isNotEmpty()) col.addView(text(
             sub, com.google.android.material.R.style.TextAppearance_Material3_BodyMedium,
             cOnSurfaceVariant
         ).apply {
-            setPadding(0, dp(3), 0, 0); maxLines = 1
+            textSize = 14f
+            setPadding(0, dp(2), 0, 0); maxLines = 1
             ellipsize = android.text.TextUtils.TruncateAt.END
         })
         row.addView(col)
         row.addView(moreButton(listOf("打开" to onClick)))
         cardView.addView(row)
+        cardView.addView(divider())
         return cardView
     }
 
@@ -1220,7 +1374,7 @@ contactGroups = cg; contactChannels = cc; contactBots = cbots
             text = "返回联系人"
             setIconResource(R.drawable.ic_back)
             iconGravity = MaterialButton.ICON_GRAVITY_TEXT_START
-            layoutParams = LinearLayout.LayoutParams(-2, -2).apply { bottomMargin = dp(4) }
+            layoutParams = LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dp(8); bottomMargin = dp(4) }
             setOnClickListener { contactsSection = null; render() }
         })
         val (title, list, icon) = when (section) {
@@ -1230,7 +1384,7 @@ contactGroups = cg; contactChannels = cc; contactBots = cbots
         }
         content.addView(text(
             title, com.google.android.material.R.style.TextAppearance_Material3_HeadlineSmall
-        ).apply { setPadding(dp(4), 0, dp(4), dp(14)) })
+        ).apply { setPadding(dp(16), 0, dp(16), dp(14)) })
         val shown = if (searchQuery.isEmpty()) list else list.filter {
             it.name.contains(searchQuery, true) || it.username.contains(searchQuery, true)
         }
@@ -1297,7 +1451,7 @@ contactGroups = cg; contactChannels = cc; contactBots = cbots
         content.addView(text(
             "连不上时填：地址 127.0.0.1，端口填代理软件的 SOCKS5 端口；或开 VPN 全局模式",
             com.google.android.material.R.style.TextAppearance_Material3_BodyMedium, cOnSurfaceVariant
-        ).apply { setPadding(dp(4), 0, dp(4), dp(12)) })
+        ).apply { setPadding(dp(16), 0, dp(16), dp(12)) })
         val p = getSharedPreferences("proxy", MODE_PRIVATE)
         val (hostLayout, host) = input("代理地址，如 127.0.0.1")
         host.setText(p.getString("host", ""))
@@ -1354,10 +1508,10 @@ contactGroups = cg; contactChannels = cc; contactBots = cbots
     }
 
     private fun infoCard(title: String, body: String): View {
-        val cardView = card()
+        val cardView = rowCard()
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(14), dp(16), dp(14))
+            setPadding(dp(16), dp(10), dp(16), dp(10))
         }
         col.addView(text(
             title, com.google.android.material.R.style.TextAppearance_Material3_LabelLarge, cOnSurfaceVariant
@@ -1366,6 +1520,7 @@ contactGroups = cg; contactChannels = cc; contactBots = cbots
             body, com.google.android.material.R.style.TextAppearance_Material3_BodyLarge
         ).apply { setPadding(0, dp(4), 0, 0) })
         cardView.addView(col)
+        cardView.addView(divider())
         return cardView
     }
 

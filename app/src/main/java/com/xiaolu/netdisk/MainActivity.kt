@@ -48,6 +48,7 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
     private var savedTab = 0
     private var savedOpenFolderId: Long? = null
     private var savedContactsSection: String? = null
+    private var savedShowFolders = false
     private var savedOpenChatId: Long? = null
     private var savedOpenChatName: String = ""
     private var savedFilterTag: String? = null
@@ -66,6 +67,8 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
     private var contactBots: List<ContactEntry> = emptyList()
     private var contactPrivates: List<ContactEntry> = emptyList()
     private var contactsSection: String? = null
+    // 聊天页顶部「小鹿网盘」入口点开的文件夹子层级
+    private var showFolders = false
     private var openChatId: Long? = null
     private var openChatName: String = ""
     private var chatMsgs: List<ChatMsg> = emptyList()
@@ -465,13 +468,13 @@ contactPrivates = tg.currentPrivates()
             contactGroups = groups; contactChannels = channels
             contactBots = bots; contactPrivates = privates
             logMem("contacts")
-            if (tab == 1) scheduleRender()
+            if (tab == 0 || tab == 1) scheduleRender()
         }
     }
 
     // 新消息实时更新：联系人页未读数/最后消息预览刷新（打开的历史页走 onChatHistory）
     override fun onChatUpdated(chatId: Long) {
-        ui.post { if (tab == 1 && openChatId == null) scheduleRender(300) }
+        ui.post { if ((tab == 0 || tab == 1) && openChatId == null) scheduleRender(300) }
     }
 
     override fun onChatHistory(chatId: Long, msgs: List<ChatMsg>) {
@@ -530,8 +533,7 @@ contactPrivates = tg.currentPrivates()
             if (changed) {
                 // 只在相关页面可见时重建：联系人头像只刷联系人页，封面只刷聊天/发现，
                 // 下载进度只刷打开的文件夹。旧版不管在哪页每个文件回调都全量重建。
-                val relevant = (tab == 1 && contactsSection != null) ||
-                    ((tab == 0 || tab == 2) && openFolderId == null) ||
+                val relevant = tab == 0 || tab == 1 || tab == 2 ||
                     openFolderId != null
                 if (relevant) {
                     val now = System.currentTimeMillis()
@@ -604,119 +606,6 @@ contactPrivates = tg.currentPrivates()
                 setOnClickListener { onClick() }
             }
         }
-
-    private fun moreButton(items: List<Pair<String, () -> Unit>>): ImageButton =
-        ImageButton(this).apply {
-            setImageResource(R.drawable.ic_more)
-            contentDescription = "更多"
-            setBackgroundResource(android.R.drawable.list_selector_background)
-            imageTintList = ColorStateList.valueOf(cOnSurfaceVariant)
-            layoutParams = LinearLayout.LayoutParams(dp(32), dp(48))
-            setOnClickListener { anchor -> showMoreMenu(anchor, items) }
-        }
-
-    // 三点菜单（Guo 给的样式截图）：大圆角白卡弹窗，线条图标 + 文字行，
-    // 危险项（删除/移除/清空）红色，前面一条分隔线隔开。
-    private fun menuIcon(label: String): Int = when {
-        label.contains("删除") || label.contains("移除") || label.contains("清空") ->
-            R.drawable.ic_menu_delete
-        label.contains("Telegram") -> R.drawable.ic_menu_send
-        label.contains("同步") || label.contains("刷新") -> R.drawable.ic_menu_refresh
-        label.contains("文件夹") -> R.drawable.ic_menu_folder
-        else -> R.drawable.ic_menu_open
-    }
-
-    private fun isDanger(label: String): Boolean =
-        label.contains("删除") || label.contains("移除") || label.contains("清空")
-
-    private fun showMoreMenu(anchor: View, items: List<Pair<String, () -> Unit>>) {
-        val col = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(0, dp(14), 0, dp(14))
-        }
-        val popupRef = arrayOfNulls<PopupWindow>(1)
-        items.forEachIndexed { i, (label, action) ->
-            val danger = isDanger(label)
-            if (danger && i > 0 && !isDanger(items[i - 1].first)) {
-                col.addView(View(this).apply {
-                    setBackgroundColor(cOutlineVariant)
-                    layoutParams = LinearLayout.LayoutParams(-1, maxOf(1, dp(1))).apply {
-                        leftMargin = dp(24); rightMargin = dp(24)
-                        topMargin = dp(6); bottomMargin = dp(6)
-                    }
-                })
-            }
-            val tint = if (danger) cError else cOnSurface
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(28), 0, dp(24), 0)
-                layoutParams = LinearLayout.LayoutParams(-1, dp(60))
-                isClickable = true; isFocusable = true
-                setBackgroundResource(android.R.drawable.list_selector_background)
-                setOnClickListener {
-                    popupRef[0]?.dismiss()
-                    action()
-                }
-            }
-            row.addView(ImageView(this).apply {
-                setImageResource(menuIcon(label))
-                imageTintList = ColorStateList.valueOf(tint)
-                layoutParams = LinearLayout.LayoutParams(dp(26), dp(26))
-            })
-            row.addView(text(
-                label,
-                com.google.android.material.R.style.TextAppearance_Material3_TitleMedium,
-                tint
-            ).apply {
-                textSize = 17f
-                setPadding(dp(20), 0, 0, 0)
-                maxLines = 1
-                ellipsize = android.text.TextUtils.TruncateAt.END
-            })
-            col.addView(row)
-        }
-        val cardView = MaterialCardView(this).apply {
-            radius = dp(28).toFloat()
-            cardElevation = dp(10).toFloat()
-            strokeWidth = maxOf(1, dp(1))
-            setStrokeColor(Color.argb(90, 255, 255, 255))
-            // 磨砂玻璃：卡片半透明，透出背后模糊的页面
-            setCardBackgroundColor(Color.argb(
-                205, Color.red(cSurface), Color.green(cSurface), Color.blue(cSurface)))
-            addView(col)
-        }
-        val screenW = resources.displayMetrics.widthPixels
-        val width = minOf(dp(272), screenW - dp(32))
-        val popup = PopupWindow(cardView, width, LinearLayout.LayoutParams.WRAP_CONTENT, true).apply {
-            setBackgroundDrawable(
-                android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
-            isOutsideTouchable = true
-            elevation = dp(10).toFloat()
-        }
-        popupRef[0] = popup
-        // Android 12+ 给整个页面加 RenderEffect 模糊，菜单关掉就恢复；
-        // 低版本没有 RenderEffect，只靠卡片半透明兜底
-        if (android.os.Build.VERSION.SDK_INT >= 31 && ::rootView.isInitialized) {
-            rootView.setRenderEffect(
-                android.graphics.RenderEffect.createBlurEffect(
-                    28f, 28f, android.graphics.Shader.TileMode.CLAMP))
-            popup.setOnDismissListener { rootView.setRenderEffect(null) }
-        }
-        // 右对齐三点按钮下方弹出；下方放不下时 PopupWindow 会自己翻到上方
-        popup.showAsDropDown(anchor, anchor.width - width, dp(4))
-        // 从右上角轻轻放大淡入
-        cardView.post {
-            cardView.pivotX = cardView.width.toFloat()
-            cardView.pivotY = 0f
-            cardView.alpha = 0f
-            cardView.scaleX = 0.92f; cardView.scaleY = 0.92f
-            cardView.animate().alpha(1f).scaleX(1f).scaleY(1f)
-                .setDuration(160)
-                .setInterpolator(android.view.animation.DecelerateInterpolator())
-                .start()
-        }
-    }
 
     private fun tagChips(tags: List<String>): ChipGroup = ChipGroup(this).apply {
         setPadding(dp(16), 0, dp(16), 0)
@@ -895,13 +784,14 @@ contactPrivates = tg.currentPrivates()
     // 子层级（联系人子列表/消息历史/文件夹详情）：顶栏左返回箭头+中间标题，
     // 右滑屏幕也可返回；页面内不再放黑色返回按钮和大标题
     private fun inSublevel(): Boolean =
-        openChatId != null || contactsSection != null || openFolderId != null
+        openChatId != null || contactsSection != null || openFolderId != null || showFolders
 
     private fun goBackStateOnly(): Boolean {
         return when {
             openChatId != null -> { openChatId = null; true }
-            contactsSection != null -> { contactsSection = null; true }
             openFolderId != null -> { openFolderId = null; true }
+            contactsSection != null -> { contactsSection = null; true }
+            showFolders -> { showFolders = false; filterTag = null; true }
             else -> false
         }
     }
@@ -920,6 +810,7 @@ contactPrivates = tg.currentPrivates()
     private fun applyTabState(newTab: Int) {
         tab = newTab
         openFolderId = null
+        showFolders = false
         openChatId?.let { tg.closeChatHistory(it) }
         openChatId = null
         contactsSection = null
@@ -945,7 +836,7 @@ contactPrivates = tg.currentPrivates()
     // 切标签（胶囊点击）：推挤过渡
     private fun switchTab(newTab: Int, slideDir: Int = 0) {
         if (pushAnimating) return
-        if (newTab == tab && openFolderId == null && contactsSection == null && openChatId == null) return
+        if (newTab == tab && openFolderId == null && contactsSection == null && openChatId == null && !showFolders) return
         if (slideDir == 0 || !takeSnapshot()) {
             applyTabState(newTab); render(); return
         }
@@ -989,6 +880,7 @@ contactPrivates = tg.currentPrivates()
                             savedTab = tab
                             savedOpenFolderId = openFolderId
                             savedContactsSection = contactsSection
+                            savedShowFolders = showFolders
                             savedOpenChatId = openChatId
                             savedOpenChatName = openChatName
                             savedFilterTag = filterTag
@@ -999,6 +891,7 @@ contactPrivates = tg.currentPrivates()
                             savedTab = tab
                             savedOpenFolderId = openFolderId
                             savedContactsSection = contactsSection
+                            savedShowFolders = showFolders
                             savedOpenChatId = openChatId
                             savedOpenChatName = openChatName
                             savedFilterTag = filterTag
@@ -1032,6 +925,7 @@ contactPrivates = tg.currentPrivates()
                                 tab = savedTab
                                 openFolderId = savedOpenFolderId
                                 contactsSection = savedContactsSection
+                                showFolders = savedShowFolders
                                 openChatId = savedOpenChatId
                                 openChatName = savedOpenChatName
                                 filterTag = savedFilterTag
@@ -1057,6 +951,7 @@ contactPrivates = tg.currentPrivates()
                         tab = savedTab
                         openFolderId = savedOpenFolderId
                         contactsSection = savedContactsSection
+                        showFolders = savedShowFolders
                         openChatId = savedOpenChatId
                         openChatName = savedOpenChatName
                         filterTag = savedFilterTag
@@ -1122,6 +1017,7 @@ contactPrivates = tg.currentPrivates()
             }
             openFolderId != null ->
                 folders.firstOrNull { it.msgId == openFolderId }?.title ?: "文件夹"
+            showFolders -> "小鹿网盘"
             tab == 1 -> "联系人"
             tab == 2 -> "发现"
             tab == 3 -> "设置"
@@ -1135,9 +1031,10 @@ contactPrivates = tg.currentPrivates()
         }
         val open = folders.firstOrNull { it.msgId == openFolderId }
         when {
-            openChatId != null && tab == 1 -> renderChatHistory()
+            openChatId != null && (tab == 0 || tab == 1) -> renderChatHistory()
             open != null && tab != 3 -> renderFolderDetail(open)
-            tab == 0 -> renderFolders()
+            tab == 0 && showFolders -> renderFolders()
+            tab == 0 -> renderChatList()
             tab == 1 -> renderContacts()
             tab == 2 -> renderDiscover()
             else -> renderSettings()
@@ -1253,8 +1150,8 @@ contactPrivates = tg.currentPrivates()
         val cardView = rowCard(open)
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-            // 微信列表边距：左 16、上下 10、右 8
-            setPadding(dp(16), dp(10), dp(8), dp(10))
+            // 微信列表边距：左 16、上下 10、右 16
+            setPadding(dp(16), dp(10), dp(16), dp(10))
         }
         val coverCard = MaterialCardView(this).apply {
             // 方形头像，一点点圆角
@@ -1304,13 +1201,6 @@ contactPrivates = tg.currentPrivates()
             ellipsize = android.text.TextUtils.TruncateAt.END
         })
         row.addView(col)
-        row.addView(moreButton(listOf(
-            "打开文件夹" to open,
-            "在 Telegram 打开频道" to {
-                openLink("https://t.me/c/${-TgClient.CHANNEL_ID - 1000000000000}")
-            },
-            "重新同步" to { tg.pushNetworkType(); tg.loadFolders() }
-        )))
         cardView.addView(row)
         cardView.addView(divider())
         return cardView
@@ -1511,13 +1401,19 @@ contactPrivates = tg.currentPrivates()
     private fun contactRow(
         name: String, sub: String, photoPath: String, icon: Int,
         unread: Int = 0,
-        menuItems: List<Pair<String, () -> Unit>>? = null,
+        muted: Boolean = false,
+        timeText: String = "",
+        onLongClick: (() -> Unit)? = null,
         onClick: () -> Unit
     ): View {
         val cardView = rowCard(onClick)
+        if (onLongClick != null) {
+            cardView.isLongClickable = true
+            cardView.setOnLongClickListener { onLongClick(); true }
+        }
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(16), dp(10), dp(8), dp(10))
+            setPadding(dp(16), dp(10), dp(16), dp(10))
         }
         row.addView(squareAvatar(photoPath, icon))
         val col = LinearLayout(this).apply {
@@ -1540,26 +1436,140 @@ contactPrivates = tg.currentPrivates()
             ellipsize = android.text.TextUtils.TruncateAt.END
         })
         row.addView(col)
-        if (unread > 0) {
-            row.addView(TextView(this).apply {
-                text = if (unread > 99) "99+" else unread.toString()
-                setTextColor(Color.WHITE)
-                textSize = 12f
-                gravity = Gravity.CENTER
-                setPadding(dp(7), dp(2), dp(7), dp(2))
-                background = android.graphics.drawable.GradientDrawable().apply {
-                    cornerRadius = dp(10).toFloat()
-                    setColor(Color.rgb(250, 81, 81))
-                }
-                layoutParams = LinearLayout.LayoutParams(-2, -2).apply {
-                    rightMargin = dp(2)
-                }
-            })
+        if (timeText.isNotEmpty() || unread > 0) {
+            val right = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.END
+            }
+            if (timeText.isNotEmpty()) right.addView(text(
+                timeText,
+                com.google.android.material.R.style.TextAppearance_Material3_LabelMedium,
+                cOnSurfaceVariant
+            ).apply { textSize = 12f })
+            if (unread > 0) {
+                // 静音的未读角标灰色，没静音的红色
+                right.addView(TextView(this).apply {
+                    text = if (unread > 99) "99+" else unread.toString()
+                    setTextColor(Color.WHITE)
+                    textSize = 12f
+                    gravity = Gravity.CENTER
+                    setPadding(dp(7), dp(2), dp(7), dp(2))
+                    background = android.graphics.drawable.GradientDrawable().apply {
+                        cornerRadius = dp(10).toFloat()
+                        setColor(if (muted) Color.rgb(168, 168, 168)
+                                 else Color.rgb(250, 81, 81))
+                    }
+                    layoutParams = LinearLayout.LayoutParams(-2, -2).apply {
+                        topMargin = if (timeText.isNotEmpty()) dp(5) else 0
+                    }
+                })
+            }
+            row.addView(right)
         }
-        row.addView(moreButton(menuItems ?: listOf("打开" to onClick)))
         cardView.addView(row)
         cardView.addView(divider())
         return cardView
+    }
+
+    private fun fmtChatTime(dateSec: Int): String {
+        if (dateSec <= 0) return ""
+        val cal = java.util.Calendar.getInstance()
+        val msgCal = java.util.Calendar.getInstance().apply {
+            timeInMillis = dateSec * 1000L
+        }
+        val sameDay = cal.get(java.util.Calendar.YEAR) == msgCal.get(java.util.Calendar.YEAR) &&
+            cal.get(java.util.Calendar.DAY_OF_YEAR) == msgCal.get(java.util.Calendar.DAY_OF_YEAR)
+        cal.add(java.util.Calendar.DAY_OF_YEAR, -1)
+        val yesterday = cal.get(java.util.Calendar.YEAR) == msgCal.get(java.util.Calendar.YEAR) &&
+            cal.get(java.util.Calendar.DAY_OF_YEAR) == msgCal.get(java.util.Calendar.DAY_OF_YEAR)
+        val pattern = when {
+            sameDay -> "HH:mm"
+            yesterday -> return "昨天"
+            msgCal.get(java.util.Calendar.YEAR) ==
+                java.util.Calendar.getInstance().get(java.util.Calendar.YEAR) -> "MM-dd"
+            else -> "yyyy-MM-dd"
+        }
+        return java.text.SimpleDateFormat(pattern, java.util.Locale.CHINA)
+            .format(java.util.Date(dateSec * 1000L))
+    }
+
+    // 聊天页：顶部固定「小鹿网盘」文件夹入口，下面是有新消息/主动发起的会话，
+    // 按最后消息时间倒序（新消息在上面），长按手动删除（只移出列表）
+    private fun renderChatList() {
+        val chats = tg.currentChatList()
+        val q = searchQuery
+        if (q.isEmpty() || "小鹿网盘".contains(q, true)) {
+            content.addView(contactRow(
+                "小鹿网盘",
+                if (folders.isEmpty()) "频道文件夹 · 点开看"
+                else "${folders.size} 个文件夹 · 点开看",
+                "", R.drawable.ic_folder
+            ) {
+                showFolders = true; render()
+            })
+        }
+        val shown = if (q.isEmpty()) chats else chats.filter {
+            it.name.contains(q, true) || it.lastMsgText.contains(q, true) ||
+                it.username.contains(q, true)
+        }
+        if (shown.isEmpty()) {
+            content.addView(emptyState(
+                R.drawable.ic_chat,
+                if (q.isNotEmpty()) "没找到相关会话"
+                else "暂无会话\n有新消息的会话会出现在这里，一直留到长按删除"
+            ))
+            return
+        }
+        var avatarRequests = 0
+        for (e in shown.take(contactLimit)) {
+            if (e.photoPath.isEmpty() && e.photoFileId != 0 &&
+                requestedPhotos.add(e.photoFileId) && avatarRequests < 20) {
+                avatarRequests++
+                tg.download(e.photoFileId, 8)
+            }
+            val icon = when (e.scopeKind) {
+                "channel" -> R.drawable.ic_discover
+                "group" -> R.drawable.ic_contacts
+                else -> R.drawable.ic_chat
+            }
+            val openChat: () -> Unit = {
+                if (e.chatId == TgClient.CHANNEL_ID) {
+                    showFolders = true; render()
+                } else {
+                    openChatId = e.chatId
+                    openChatName = e.name.ifBlank { "未命名" }
+                    chatMsgs = emptyList(); chatLoading = true
+                    render()
+                    tg.openChatHistory(e.chatId)
+                }
+            }
+            content.addView(contactRow(
+                e.name.ifBlank { "未命名" },
+                e.lastMsgText.ifBlank {
+                    if (e.username.isNotEmpty()) "@${e.username}" else ""
+                },
+                e.photoPath, icon,
+                unread = e.unreadCount, muted = e.muted,
+                timeText = fmtChatTime(e.lastMsgDate),
+                onLongClick = {
+                    androidx.appcompat.app.AlertDialog.Builder(this)
+                        .setTitle(e.name.ifBlank { "未命名" })
+                        .setMessage("从聊天列表删除？只从这里移除，不删 Telegram 里的聊天；对方再发新消息会重新出现。")
+                        .setPositiveButton("删除") { _, _ ->
+                            tg.removeFromChatList(e.chatId)
+                            toast("已从聊天列表删除")
+                            render()
+                        }
+                        .setNegativeButton("取消", null)
+                        .show()
+                },
+                onClick = openChat
+            ))
+        }
+        if (shown.size > contactLimit) content.addView(
+            bigButton("显示更多（还有 ${shown.size - contactLimit} 个）", BtnKind.OUTLINED) {
+                contactLimit += 40; render()
+            })
     }
 
     // 点联系人看消息历史：气泡列表，新消息实时追加，打开即标已读（只收不发）
@@ -1624,28 +1634,32 @@ contactPrivates = tg.currentPrivates()
             content.addView(contactRow(
                 "私聊", sectionSub(contactPrivates.size, "个私聊", contactPrivates),
                 "", R.drawable.ic_contacts,
-                unread = contactPrivates.sumOf { it.unreadCount }
+                unread = contactPrivates.sumOf { it.unreadCount },
+                muted = contactPrivates.none { !it.muted && it.unreadCount > 0 }
             ) {
                 contactsSection = "privates"; render()
             })
             content.addView(contactRow(
                 "群组", sectionSub(contactGroups.size, "个群组", contactGroups),
                 "", R.drawable.ic_contacts,
-                unread = contactGroups.sumOf { it.unreadCount }
+                unread = contactGroups.sumOf { it.unreadCount },
+                muted = contactGroups.none { !it.muted && it.unreadCount > 0 }
             ) {
                 contactsSection = "groups"; render()
             })
             content.addView(contactRow(
                 "频道", sectionSub(contactChannels.size, "个频道", contactChannels),
                 "", R.drawable.ic_discover,
-                unread = contactChannels.sumOf { it.unreadCount }
+                unread = contactChannels.sumOf { it.unreadCount },
+                muted = contactChannels.none { !it.muted && it.unreadCount > 0 }
             ) {
                 contactsSection = "channels"; render()
             })
             content.addView(contactRow(
                 "Bot", sectionSub(contactBots.size, "个 Bot", contactBots),
                 "", R.drawable.ic_chat,
-                unread = contactBots.sumOf { it.unreadCount }
+                unread = contactBots.sumOf { it.unreadCount },
+                muted = contactBots.none { !it.muted && it.unreadCount > 0 }
             ) {
                 contactsSection = "bots"; render()
             })
@@ -1656,7 +1670,7 @@ contactPrivates = tg.currentPrivates()
                 content.addView(sectionTitle("分类"))
                 for ((tag, n) in counts) {
                     content.addView(contactRow("#$tag", "$n 个文件夹", "", R.drawable.ic_label) {
-                        filterTag = tag; tab = 0; openFolderId = null; render()
+                        filterTag = tag; tab = 0; openFolderId = null; showFolders = true; render()
                     })
                 }
             }
@@ -1695,7 +1709,7 @@ contactPrivates = tg.currentPrivates()
             }
             val openChat: () -> Unit = {
                 if (e.chatId == TgClient.CHANNEL_ID) {
-                    tab = 0; contactsSection = null; openFolderId = null; render()
+                    tab = 0; contactsSection = null; openFolderId = null; showFolders = true; render()
                 } else {
                     openChatId = e.chatId
                     openChatName = e.name.ifBlank { "未命名" }
@@ -1704,19 +1718,10 @@ contactPrivates = tg.currentPrivates()
                     tg.openChatHistory(e.chatId)
                 }
             }
-            val tgLink = when {
-                e.username.isNotEmpty() -> "https://t.me/${e.username}"
-                e.chatId < -1000000000000L ->
-                    "https://t.me/c/${-e.chatId - 1000000000000}"
-                else -> ""
-            }
-            val menu = mutableListOf("打开" to openChat)
-            if (tgLink.isNotEmpty()) {
-                menu.add("在 Telegram 打开" to { openLink(tgLink) })
-            }
             content.addView(contactRow(
                 e.name.ifBlank { "未命名" }, sub, e.photoPath, icon,
-                unread = e.unreadCount, menuItems = menu, onClick = openChat
+                unread = e.unreadCount, muted = e.muted,
+                timeText = fmtChatTime(e.lastMsgDate), onClick = openChat
             ))
         }
         if (shown.size > contactLimit) content.addView(

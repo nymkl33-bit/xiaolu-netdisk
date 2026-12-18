@@ -18,7 +18,13 @@ var localPath: String = "", var downloaded: Long = 0, var downloading: Boolean =
 data class ContactEntry(
 val chatId: Long, val name: String, val photoFileId: Int,
 var photoPath: String = "", val username: String = "",
-var unreadCount: Int = 0, var lastMsgText: String = "", var lastMsgDate: Int = 0
+var unreadCount: Int = 0, var lastMsgText: String = "", var lastMsgDate: Int = 0,
+// 静音：muted 为最终结果（单聊设置优先，未单独设置时看分类默认）
+var muted: Boolean = false,
+var muteUseDefault: Boolean = true, var muteFor: Int = 0,
+// private / group / channel，决定看哪类默认通知设置；bot 属 private
+var scopeKind: String = "private",
+var lastOutgoing: Boolean = false
 )
 
 data class ChatMsg(
@@ -99,6 +105,97 @@ private val senderNames = mutableMapOf<Long, String>()
 private val historyMsgs = mutableListOf<ChatMsg>()
 @Volatile private var lastUnknownChatReloadMs = 0L
 fun currentPrivates(): List<ContactEntry> = cachedPrivates
+
+// ---- 聊天页会话列表：有新消息进来或自己主动发过消息的会话进列表，
+// 一直保留到手动删除；删掉后对方再发新消息会重新出现。成员存本地 prefs。
+private val chatListPrefs get() =
+ctx.getSharedPreferences("chatlist", Context.MODE_PRIVATE)
+private fun inChatIds(): MutableSet<Long> =
+(chatListPrefs.getStringSet("in", emptySet()) ?: emptySet())
+.mapNotNull { it.toLongOrNull() }.toMutableSet()
+private fun removedChatDates(): MutableMap<Long, Int> {
+val out = mutableMapOf<Long, Int>()
+for (item in chatListPrefs.getStringSet("removed", emptySet()) ?: emptySet()) {
+val parts = item.split(":")
+val id = parts.getOrNull(0)?.toLongOrNull() ?: continue
+out[id] = parts.getOrNull(1)?.toIntOrNull() ?: 0
+}
+return out
+}
+private fun saveChatList(inIds: Set<Long>, removed: Map<Long, Int>) {
+chatListPrefs.edit()
+.putStringSet("in", inIds.map { it.toString() }.toSet())
+.putStringSet("removed", removed.map { "${it.key}:${it.value}" }.toSet())
+.apply()
+}
+fun markInChatList(chatId: Long) {
+val inIds = inChatIds(); val removed = removedChatDates()
+if (inIds.add(chatId) or (removed.remove(chatId) != null)) saveChatList(inIds, removed)
+}
+// 手动删除：只从聊天列表移除，不删 Telegram 里的聊天
+fun removeFromChatList(chatId: Long) {
+val inIds = inChatIds(); val removed = removedChatDates()
+inIds.remove(chatId)
+removed[chatId] = entryOf(chatId)?.lastMsgDate ?: 0
+saveChatList(inIds, removed)
+cb.onChatUpdated(chatId)
+}
+// 首次/重拉列表时播种：有未读（新消息）或最后一条是自己发的（主动发起）进聊天列表；
+// 手动删过的，只有出现比删除时更新的消息才回来
+private fun seedChatList(entries: List<ContactEntry>) {
+val inIds = inChatIds(); val removed = removedChatDates()
+var changed = false
+for (e in entries) {
+if (e.chatId in inIds) continue
+if (e.unreadCount <= 0 && !e.lastOutgoing) continue
+val removedDate = removed[e.chatId]
+if (removedDate != null && e.lastMsgDate <= removedDate) continue
+inIds.add(e.chatId); removed.remove(e.chatId); changed = true
+}
+if (changed) saveChatList(inIds, removed)
+}
+// 聊天页会话：按最后消息时间倒序，新消息在上面
+fun currentChatList(): List<ContactEntry> {
+val inIds = inChatIds()
+return allEntries().filter { it.chatId in inIds }
+.sortedWith(compareByDescending<ContactEntry> { it.lastMsgDate }
+.thenBy { it.name })
+}
+
+// ---- 静音判定：单聊单独设置优先，否则看分类（私聊/群组/频道）默认 ----
+@Volatile private var scopeMutePrivate = 0
+@Volatile private var scopeMuteGroup = 0
+@Volatile private var scopeMuteChannel = 0
+private fun computeMuted(e: ContactEntry): Boolean {
+val muteFor = if (!e.muteUseDefault) e.muteFor else when (e.scopeKind) {
+"group" -> scopeMuteGroup
+"channel" -> scopeMuteChannel
+else -> scopeMutePrivate
+}
+return muteFor > 0
+}
+private fun refreshMuted() {
+for (e in allEntries()) e.muted = computeMuted(e)
+}
+private fun loadScopeMute() {
+val scopes = listOf(
+TdApi.NotificationSettingsScopePrivateChats() to "private",
+TdApi.NotificationSettingsScopeGroupChats() to "group",
+TdApi.NotificationSettingsScopeChannelChats() to "channel"
+)
+for ((scope, kind) in scopes) {
+send(TdApi.GetScopeNotificationSettings(scope), { obj ->
+val muteFor = (obj as? TdApi.ScopeNotificationSettings)?.muteFor ?: 0
+when (kind) {
+"private" -> scopeMutePrivate = muteFor
+"group" -> scopeMuteGroup = muteFor
+else -> scopeMuteChannel = muteFor
+}
+refreshMuted()
+cb.onChatUpdated(0)
+}, {}, quietError = true)
+}
+}
 private fun allEntries(): List<ContactEntry> =
 cachedPrivates + cachedGroups + cachedChannels + cachedBots
 private fun entryOf(chatId: Long): ContactEntry? = allEntries().firstOrNull { it.chatId == chatId }
@@ -262,8 +359,27 @@ val e = entryOf(obj.chatId)
 if (e != null && obj.lastMessage != null) {
 e.lastMsgText = messagePreview(obj.lastMessage.content)
 e.lastMsgDate = obj.lastMessage.date
+e.lastOutgoing = obj.lastMessage.isOutgoing
 cb.onChatUpdated(obj.chatId)
 }
+}
+is TdApi.UpdateChatNotificationSettings -> {
+entryOf(obj.chatId)?.let {
+it.muteUseDefault = obj.notificationSettings?.useDefaultMuteFor ?: true
+it.muteFor = obj.notificationSettings?.muteFor ?: 0
+it.muted = computeMuted(it)
+cb.onChatUpdated(obj.chatId)
+}
+}
+is TdApi.UpdateScopeNotificationSettings -> {
+val muteFor = obj.notificationSettings?.muteFor ?: 0
+when (obj.scope) {
+is TdApi.NotificationSettingsScopePrivateChats -> scopeMutePrivate = muteFor
+is TdApi.NotificationSettingsScopeGroupChats -> scopeMuteGroup = muteFor
+is TdApi.NotificationSettingsScopeChannelChats -> scopeMuteChannel = muteFor
+}
+refreshMuted()
+cb.onChatUpdated(0)
 }
 is TdApi.UpdateChatReadInbox -> {
 entryOf(obj.chatId)?.let {
@@ -370,6 +486,7 @@ meName += " @${u.usernames.activeUsernames[0]}"
 }
 notifyAuth("READY", meName)
 }
+loadScopeMute()
 send(TdApi.SetOption("ignore_inline_thumbnails", TdApi.OptionValueBoolean(true)), {}, {}, quietError = true)
 send(TdApi.SetOption("disable_animated_emoji", TdApi.OptionValueBoolean(true)), {}, {}, quietError = true)
 loadFolders()
@@ -511,6 +628,7 @@ log("联系人归档：私聊 ${privates.size} 群组 ${groups.size} 频道 ${ch
 val byDate = compareByDescending<ContactEntry> { it.lastMsgDate }
 cachedGroups = groups.sortedWith(byDate); cachedChannels = channels.sortedWith(byDate)
 cachedBots = bots.sortedWith(byDate); cachedPrivates = privates.sortedWith(byDate)
+seedChatList(allEntries())
 cb.onContacts(cachedGroups, cachedChannels, cachedBots, cachedPrivates)
 }
 }
@@ -520,19 +638,28 @@ val chat = chatObj as? TdApi.Chat
 if (chat == null) { done(); return@send }
 val photoId = chat.photo?.small?.id ?: 0
 val photoPath = chat.photo?.small?.local?.path ?: ""
-fun entry(username: String = "") = ContactEntry(
+fun entry(username: String = "", scopeKind: String = "private"): ContactEntry {
+val e = ContactEntry(
 chat.id, chat.title ?: "", photoId, photoPath, username,
 chat.unreadCount,
 chat.lastMessage?.let { messagePreview(it.content) } ?: "",
 chat.lastMessage?.date ?: 0
 )
+e.muteUseDefault = chat.notificationSettings?.useDefaultMuteFor ?: true
+e.muteFor = chat.notificationSettings?.muteFor ?: 0
+e.scopeKind = scopeKind
+e.lastOutgoing = chat.lastMessage?.isOutgoing ?: false
+e.muted = computeMuted(e)
+return e
+}
 when (val type = chat.type) {
 is TdApi.ChatTypeSupergroup -> {
-if (type.isChannel) channels.add(entry()) else groups.add(entry())
+if (type.isChannel) channels.add(entry(scopeKind = "channel"))
+else groups.add(entry(scopeKind = "group"))
 done()
 }
 is TdApi.ChatTypeBasicGroup -> {
-groups.add(entry()); done()
+groups.add(entry(scopeKind = "group")); done()
 }
 is TdApi.ChatTypePrivate -> {
 send(TdApi.GetUser(type.userId), { userObj ->
@@ -757,10 +884,13 @@ loadContacts(force = true)
 }
 
 private fun onIncomingMessage(m: TdApi.Message) {
+// 有新消息（或自己主动发消息）的会话进聊天页，一直留到手动删除
+markInChatList(m.chatId)
 val e = entryOf(m.chatId)
 if (e == null) { reloadContactsThrottled(); return }
 e.lastMsgText = messagePreview(m.content)
 e.lastMsgDate = m.date
+e.lastOutgoing = m.isOutgoing
 if (!m.isOutgoing && m.chatId != openHistoryChatId) e.unreadCount++
 cb.onChatUpdated(m.chatId)
 if (m.chatId == openHistoryChatId) {

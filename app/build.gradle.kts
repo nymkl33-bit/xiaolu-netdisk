@@ -11,8 +11,8 @@ android {
         applicationId = "com.xiaolu.netdisk"
         minSdk = 24
         targetSdk = 34
-        versionCode = 7
-        versionName = "2.0.5"
+        versionCode = 8
+        versionName = "2.1.0"
     }
 
     buildFeatures { buildConfig = true }
@@ -43,5 +43,7 @@ android {
 }
 
 dependencies {
-    // 无第三方依赖：TDLib 原生库在 jniLibs，Java 接口在源码 org.drinkless.tdlib
+    // Material 3 界面；手动打包走 tools/fetch_deps.py 下载 AAR（Gradle daemon 在沙箱起不来）
+    implementation("com.google.android.material:material:1.12.0")
+    // TDLib 原生库在 jniLibs，Java 接口在源码 org.drinkless.tdlib
 }

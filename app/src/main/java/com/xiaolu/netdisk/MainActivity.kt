@@ -1,11 +1,11 @@
 package com.xiaolu.netdisk
 
-import android.app.Activity
+import android.content.Context
 import android.content.Intent
+import androidx.appcompat.view.ContextThemeWrapper
+import android.content.res.ColorStateList
 import android.graphics.BitmapFactory
 import android.graphics.Color
-import android.graphics.Typeface
-import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
@@ -14,22 +14,38 @@ import android.text.InputType
 import android.view.Gravity
 import android.view.View
 import android.widget.*
+import androidx.appcompat.app.AppCompatActivity
+import com.google.android.material.bottomnavigation.BottomNavigationView
+import com.google.android.material.button.MaterialButton
+import com.google.android.material.card.MaterialCardView
+import com.google.android.material.chip.Chip
+import com.google.android.material.chip.ChipGroup
+import com.google.android.material.color.MaterialColors
+import com.google.android.material.navigation.NavigationBarView
+import com.google.android.material.progressindicator.LinearProgressIndicator
+import com.google.android.material.textfield.TextInputEditText
+import com.google.android.material.textfield.TextInputLayout
 import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 
-class MainActivity : Activity(), TgClient.Callback {
+// Material 3 界面（Material Components for Android）：
+// 底部导航 NavigationBar、MaterialCardView 卡片、Chip 标签、
+// TextInputLayout 输入框、MaterialButton、LinearProgressIndicator。
+// 业务逻辑（TDLib 同步/下载/代理/更新）与 v2.0.5 一致。
+class MainActivity : AppCompatActivity(), TgClient.Callback {
     private val repo = "nymkl33-bit/xiaolu-netdisk"
     private val ui = Handler(Looper.getMainLooper())
     private lateinit var content: LinearLayout
     private lateinit var status: TextView
-    private lateinit var refreshBtn: Button
+    private lateinit var syncProgress: LinearProgressIndicator
+    private lateinit var nav: BottomNavigationView
+    private var suppressNav = false
     private var folders: List<Folder> = emptyList()
     private var tab = 0
     private var filterTag: String? = null
     private var openFolderId: Long? = null
-    private lateinit var navBtns: List<Button>
     private lateinit var tg: TgClient
     private var authState = "STARTING"
     private var authHint = ""
@@ -37,64 +53,94 @@ class MainActivity : Activity(), TgClient.Callback {
     private var syncState = ""
     private var meName = ""
 
-    private val bg = Color.parseColor("#F4F5F7")
-    private val card = Color.WHITE
-    private val ink = Color.parseColor("#16181D")
-    private val sub = Color.parseColor("#6B7280")
-    private val accent = Color.parseColor("#2AABEE")
+    private fun color(attr: Int, fallback: Int = Color.BLACK): Int =
+        MaterialColors.getColor(this, attr, fallback)
+    private val cPrimary get() = color(com.google.android.material.R.attr.colorPrimary)
+    private val cOnPrimaryContainer get() = color(com.google.android.material.R.attr.colorOnPrimaryContainer)
+    private val cPrimaryContainer get() = color(com.google.android.material.R.attr.colorPrimaryContainer)
+    private val cSecondaryContainer get() = color(com.google.android.material.R.attr.colorSecondaryContainer)
+    private val cOnSecondaryContainer get() = color(com.google.android.material.R.attr.colorOnSecondaryContainer)
+    private val cSurface get() = color(com.google.android.material.R.attr.colorSurface, Color.WHITE)
+    private val cOnSurface get() = color(com.google.android.material.R.attr.colorOnSurface)
+    private val cOnSurfaceVariant get() = color(com.google.android.material.R.attr.colorOnSurfaceVariant, Color.GRAY)
+    private val cOutlineVariant get() = color(com.google.android.material.R.attr.colorOutlineVariant, Color.LTGRAY)
+    private val cSurfaceContainerLow get() = color(com.google.android.material.R.attr.colorSurfaceContainerLow, Color.WHITE)
+    private val cSurfaceContainer get() = color(com.google.android.material.R.attr.colorSurfaceContainer, Color.WHITE)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         installCrashLogger()
         tg = TgClient(this, this)
         val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL; setBackgroundColor(bg)
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(color(android.R.attr.colorBackground, Color.WHITE))
         }
+        // 顶栏：标题 + 刷新（tonal 按钮）
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(18), dp(16), dp(18), dp(6))
+            setPadding(dp(20), dp(18), dp(16), dp(2))
         }
         header.addView(TextView(this).apply {
-            text = "小鹿网盘"; textSize = 24f; setTextColor(ink)
-            typeface = Typeface.DEFAULT_BOLD
+            text = "小鹿网盘"
+            setTextAppearance(com.google.android.material.R.style.TextAppearance_Material3_HeadlineMedium)
+            setTextColor(cOnSurface)
             layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
         })
-        refreshBtn = Button(this).apply {
-            text = "刷新"; setTextColor(accent); background = pill(Color.parseColor("#E3F3FD"))
+        header.addView(MaterialButton(buttonContext(BtnKind.TONAL)).apply {
+            text = "刷新"
+            setIconResource(R.drawable.ic_refresh)
+            iconGravity = MaterialButton.ICON_GRAVITY_TEXT_START
             setOnClickListener {
                 if (authState == "READY") { tg.pushNetworkType(); tg.loadFolders() }
                 else toast("先登录 Telegram")
             }
-        }
-        header.addView(refreshBtn)
+        })
         root.addView(header)
         status = TextView(this).apply {
-            textSize = 13f; setTextColor(sub); setPadding(dp(18), 0, dp(18), dp(8))
+            setTextAppearance(com.google.android.material.R.style.TextAppearance_Material3_BodyMedium)
+            setTextColor(cOnSurfaceVariant)
+            setPadding(dp(20), dp(2), dp(20), dp(10))
             text = "正在连接 Telegram…"
         }
         root.addView(status)
+        syncProgress = LinearProgressIndicator(this).apply {
+            isIndeterminate = true
+            trackThickness = dp(3)
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply {
+                leftMargin = dp(20); rightMargin = dp(20); bottomMargin = dp(6)
+            }
+        }
+        root.addView(syncProgress)
         val scroll = ScrollView(this).apply {
             layoutParams = LinearLayout.LayoutParams(-1, 0, 1f)
+            isFillViewport = true
         }
         content = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL; setPadding(dp(14), dp(4), dp(14), dp(18))
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(6), dp(16), dp(20))
         }
         scroll.addView(content)
         root.addView(scroll)
-        val nav = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL; setBackgroundColor(card)
-            setPadding(dp(8), dp(8), dp(8), dp(12))
-        }
-        navBtns = listOf("文件夹", "分类", "设置").mapIndexed { i, label ->
-            Button(this).apply {
-                text = label; textSize = 16f
-                layoutParams = LinearLayout.LayoutParams(0, dp(52), 1f)
-                setOnClickListener {
-                    tab = i; openFolderId = null
-                    if (i == 0) filterTag = null
+        // 底部导航（Material 3 NavigationBar）
+        nav = BottomNavigationView(this).apply {
+            inflateMenu(R.menu.bottom_nav)
+            labelVisibilityMode = NavigationBarView.LABEL_VISIBILITY_LABELED
+            setBackgroundColor(cSurfaceContainer)
+            elevation = dp(3).toFloat()
+            setOnItemSelectedListener { item ->
+                if (!suppressNav) {
+                    tab = when (item.itemId) {
+                        R.id.nav_tags -> 1
+                        R.id.nav_settings -> 2
+                        else -> 0
+                    }
+                    openFolderId = null
+                    if (tab == 0) filterTag = null
                     render()
                 }
-            }.also { nav.addView(it) }
+                true
+            }
         }
         root.addView(nav)
         setContentView(root)
@@ -106,7 +152,6 @@ class MainActivity : Activity(), TgClient.Callback {
         lastCrash()?.let { status.text = "上次闪退：$it（详情在设置里）" }
         checkUpdate(false)
     }
-
 
     // ---------- 崩溃日志：写 filesDir/crash.log，下次打开在设置里可见 ----------
     private fun installCrashLogger() {
@@ -141,6 +186,9 @@ class MainActivity : Activity(), TgClient.Callback {
             authState == "WAIT_PASSWORD" -> "请输入两步验证密码 · 连接：$connState"
             else -> "Telegram $authState · 连接：$connState · 网络：${tg.networkDesc()}"
         }
+        val busy = syncState.contains("同步") || syncState.contains("读取") ||
+            (authState != "READY" && connState != "已连接")
+        syncProgress.visibility = if (busy) View.VISIBLE else View.GONE
     }
 
     // ---------- TgClient.Callback ----------
@@ -208,27 +256,129 @@ class MainActivity : Activity(), TgClient.Callback {
     override fun onConnection(state: String) {
         ui.post {
             connState = state
-            // 登录后也要显示连接状态，旧版这里藏了，一直同步中看不出是等网络还是断了
             updateStatus()
             if (tab == 2) render()
         }
     }
 
-    // ---------- UI ----------
+    // ---------- Material 3 组件小工厂 ----------
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
-    private fun pill(c: Int) = GradientDrawable().apply {
-        setColor(c); cornerRadius = dp(16).toFloat()
-    }
-    private fun cardBg() = GradientDrawable().apply {
-        setColor(card); cornerRadius = dp(14).toFloat()
+
+    private fun text(s: String, style: Int, colorInt: Int = cOnSurface): TextView =
+        TextView(this).apply {
+            text = s
+            setTextAppearance(style)
+            setTextColor(colorInt)
+        }
+
+    private fun card(onClick: (() -> Unit)? = null): MaterialCardView =
+        MaterialCardView(this).apply {
+            radius = dp(16).toFloat()
+            cardElevation = 0f
+            strokeWidth = dp(1)
+            setStrokeColor(cOutlineVariant)
+            setCardBackgroundColor(cSurfaceContainerLow)
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) }
+            if (onClick != null) {
+                isClickable = true; isFocusable = true
+                setOnClickListener { onClick() }
+            }
+        }
+
+    private fun tagChips(tags: List<String>): ChipGroup = ChipGroup(this).apply {
+        chipSpacingHorizontal = dp(8)
+        chipSpacingVertical = dp(4)
+        for (t in tags) addView(Chip(this@MainActivity).apply {
+            text = "#$t"
+            isCheckable = false; isClickable = false
+            chipStrokeWidth = 0f
+            chipBackgroundColor = ColorStateList.valueOf(cSecondaryContainer)
+            setTextColor(cOnSecondaryContainer)
+            setTextAppearance(com.google.android.material.R.style.TextAppearance_Material3_LabelLarge)
+        })
     }
 
+    private fun input(
+        hint: String,
+        type: Int = InputType.TYPE_CLASS_TEXT
+    ): Pair<TextInputLayout, TextInputEditText> {
+        val edit = TextInputEditText(this).apply { inputType = type }
+        val layout = TextInputLayout(this).apply {
+            this.hint = hint
+            boxBackgroundMode = TextInputLayout.BOX_BACKGROUND_OUTLINE
+            val r = dp(12).toFloat()
+            setBoxCornerRadii(r, r, r, r)
+            if (type and InputType.TYPE_TEXT_VARIATION_PASSWORD != 0) {
+                endIconMode = TextInputLayout.END_ICON_PASSWORD_TOGGLE
+            }
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(14) }
+            addView(edit)
+        }
+        return layout to edit
+    }
+
+    private enum class BtnKind { FILLED, TONAL, OUTLINED, TEXT }
+
+    private fun buttonContext(kind: BtnKind): Context = when (kind) {
+        BtnKind.FILLED -> this
+        BtnKind.TONAL -> ContextThemeWrapper(
+            this, com.google.android.material.R.style.Widget_Material3_Button_TonalButton)
+        BtnKind.OUTLINED -> ContextThemeWrapper(
+            this, com.google.android.material.R.style.Widget_Material3_Button_OutlinedButton)
+        BtnKind.TEXT -> ContextThemeWrapper(
+            this, com.google.android.material.R.style.Widget_Material3_Button_TextButton)
+    }
+
+    private fun bigButton(
+        label: String,
+        kind: BtnKind = BtnKind.FILLED,
+        iconRes: Int = 0,
+        onClick: () -> Unit
+    ): MaterialButton {
+        return MaterialButton(buttonContext(kind)).apply {
+            text = label
+            minHeight = dp(52)
+            cornerRadius = dp(26)
+            if (iconRes != 0) {
+                setIconResource(iconRes)
+                iconGravity = MaterialButton.ICON_GRAVITY_TEXT_START
+            }
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) }
+            setOnClickListener { onClick() }
+        }
+    }
+
+    private fun sectionTitle(s: String): TextView =
+        text(s, com.google.android.material.R.style.TextAppearance_Material3_TitleMedium, cPrimary).apply {
+            setPadding(dp(4), dp(14), 0, dp(10))
+        }
+
+    private fun emptyState(iconRes: Int, s: String): View {
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(24), dp(48), dp(24), dp(24))
+        }
+        col.addView(ImageView(this).apply {
+            setImageResource(iconRes)
+            imageTintList = ColorStateList.valueOf(cOnSurfaceVariant)
+            layoutParams = LinearLayout.LayoutParams(dp(56), dp(56)).apply { bottomMargin = dp(16) }
+        })
+        col.addView(text(
+            s, com.google.android.material.R.style.TextAppearance_Material3_BodyLarge, cOnSurfaceVariant
+        ).apply { gravity = Gravity.CENTER })
+        return col
+    }
+
+    // ---------- 页面 ----------
     private fun render() {
         if (!::content.isInitialized) return
-        navBtns.forEachIndexed { i, b ->
-            b.setTextColor(if (i == tab) Color.WHITE else sub)
-            b.background = pill(if (i == tab) accent else Color.parseColor("#EEF0F3"))
+        suppressNav = true
+        nav.selectedItemId = when (tab) {
+            1 -> R.id.nav_tags
+            2 -> R.id.nav_settings
+            else -> R.id.nav_folders
         }
+        suppressNav = false
         content.removeAllViews()
         if (authState != "READY" && tab != 2) {
             renderLogin()
@@ -243,36 +393,15 @@ class MainActivity : Activity(), TgClient.Callback {
         }
     }
 
-    private fun input(hint: String, type: Int = InputType.TYPE_CLASS_TEXT): EditText =
-        EditText(this).apply {
-            this.hint = hint; textSize = 17f; setTextColor(ink)
-            inputType = type; background = cardBg()
-            setPadding(dp(16), dp(14), dp(16), dp(14))
-            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) }
-        }
-
-    private fun bigButton(text: String, primary: Boolean = true, onClick: () -> Unit) =
-        Button(this).apply {
-            this.text = text; textSize = 17f
-            setTextColor(if (primary) Color.WHITE else ink)
-            background = pill(if (primary) accent else Color.parseColor("#EEF0F3"))
-            layoutParams = LinearLayout.LayoutParams(-1, dp(56)).apply { bottomMargin = dp(12) }
-            setOnClickListener { onClick() }
-        }
-
     private fun renderLogin() {
-        content.addView(TextView(this).apply {
-            text = "登录 Telegram"; textSize = 22f; setTextColor(ink)
-            typeface = Typeface.DEFAULT_BOLD; setPadding(dp(4), dp(8), 0, dp(6))
-        })
-        content.addView(TextView(this).apply {
-            text = "登录后直连「小鹿网盘」频道，频道发新文件夹这里实时出现。账号凭证只存在这台手机里。"
-            textSize = 14f; setTextColor(sub); setPadding(dp(4), 0, dp(4), dp(16))
-        })
+        content.addView(emptyState(
+            R.drawable.ic_cloud,
+            "登录 Telegram\n登录后直连「小鹿网盘」频道，频道发新文件夹这里实时出现。账号凭证只存在这台手机里。"
+        ))
         when (authState) {
             "WAIT_PHONE" -> {
-                val phone = input("手机号，带区号如 +8613800000000", InputType.TYPE_CLASS_PHONE)
-                content.addView(phone)
+                val (layout, phone) = input("手机号，带区号如 +8613800000000", InputType.TYPE_CLASS_PHONE)
+                content.addView(layout)
                 content.addView(bigButton("发送验证码") {
                     val p = phone.text.toString().trim().replace(" ", "")
                     if (p.length < 8) toast("手机号不对，带上 +86")
@@ -280,59 +409,74 @@ class MainActivity : Activity(), TgClient.Callback {
                 })
             }
             "WAIT_CODE" -> {
-                if (authHint.isNotBlank()) content.addView(TextView(this).apply {
-                    text = authHint; textSize = 14f; setTextColor(accent)
-                    setPadding(dp(4), 0, 0, dp(12))
-                })
-                val code = input("验证码", InputType.TYPE_CLASS_NUMBER)
-                content.addView(code)
+                if (authHint.isNotBlank()) content.addView(text(
+                    authHint,
+                    com.google.android.material.R.style.TextAppearance_Material3_BodyMedium, cPrimary
+                ).apply { setPadding(dp(4), 0, 0, dp(12)) })
+                val (layout, code) = input("验证码", InputType.TYPE_CLASS_NUMBER)
+                content.addView(layout)
                 content.addView(bigButton("登录") {
                     val c = code.text.toString().trim()
                     if (c.isBlank()) toast("填验证码") else tg.checkCode(c)
                 })
-                content.addView(bigButton("重新发送验证码", false) { tg.resendCode() })
+                content.addView(bigButton("重新发送验证码", BtnKind.OUTLINED) { tg.resendCode() })
             }
             "WAIT_PASSWORD" -> {
-                val pw = input(
+                val (layout, pw) = input(
                     if (authHint.isNotBlank()) "两步验证密码（提示：$authHint）" else "两步验证密码",
                     InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
                 )
-                content.addView(pw)
+                content.addView(layout)
                 content.addView(bigButton("确认") { tg.checkPassword(pw.text.toString()) })
             }
             "WAIT_REGISTRATION" -> {
-                val first = input("名字")
-                val last = input("姓氏（可空）")
-                content.addView(first); content.addView(last)
+                val (firstLayout, first) = input("名字")
+                val (lastLayout, last) = input("姓氏（可空）")
+                content.addView(firstLayout); content.addView(lastLayout)
                 content.addView(bigButton("完成注册") {
                     tg.register(first.text.toString().trim(), last.text.toString().trim())
                 })
             }
             else -> {
-                content.addView(emptyText(
+                content.addView(emptyState(
+                    R.drawable.ic_refresh,
                     if (authHint.isNotBlank()) authHint else "正在连接 Telegram…\n连不上就去设置里填代理"
                 ))
             }
         }
-        content.addView(TextView(this).apply {
-            text = "连不上？点下面「设置」填 SOCKS5 代理，或者先开手机上的代理软件 VPN 模式。"
-            textSize = 13f; setTextColor(sub); setPadding(dp(4), dp(10), dp(4), 0)
-        })
+        content.addView(text(
+            "连不上？点下面「设置」填 SOCKS5 代理，或者先开手机上的代理软件 VPN 模式。",
+            com.google.android.material.R.style.TextAppearance_Material3_BodySmall, cOnSurfaceVariant
+        ).apply { setPadding(dp(4), dp(8), dp(4), 0) })
     }
 
     private fun renderFolders() {
         val list = if (filterTag == null) folders else folders.filter { filterTag in it.tags }
-        if (filterTag != null) content.addView(TextView(this).apply {
-            text = "分类：#$filterTag（${list.size}）"; textSize = 15f; setTextColor(sub)
-            setPadding(dp(4), dp(2), 0, dp(10))
-        })
+        if (filterTag != null) {
+            content.addView(ChipGroup(this).apply {
+                addView(Chip(this@MainActivity).apply {
+                    text = "#$filterTag · ${list.size} 个"
+                    isCheckable = false
+                    isCloseIconVisible = true
+                    chipStrokeWidth = 0f
+                    chipBackgroundColor = ColorStateList.valueOf(cSecondaryContainer)
+                    setTextColor(cOnSecondaryContainer)
+                    setOnCloseIconClickListener { filterTag = null; render() }
+                    setOnClickListener { filterTag = null; render() }
+                })
+                layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) }
+            })
+        }
         if (list.isEmpty()) {
-            content.addView(emptyText(
+            content.addView(emptyState(
+                R.drawable.ic_folder,
                 if (syncState.isNotBlank()) syncState
                 else "还没有文件夹\n去频道发一条封面+标题+标签，这里实时出现"
             ))
-            content.addView(bigButton("重新同步") { tg.pushNetworkType(); tg.loadFolders() })
-            content.addView(bigButton("连不上？去设置填代理", false) {
+            content.addView(bigButton("重新同步", BtnKind.FILLED, R.drawable.ic_refresh) {
+                tg.pushNetworkType(); tg.loadFolders()
+            })
+            content.addView(bigButton("连不上？去设置填代理", BtnKind.OUTLINED) {
                 tab = 2; openFolderId = null; render()
             })
             return
@@ -341,113 +485,160 @@ class MainActivity : Activity(), TgClient.Callback {
     }
 
     private fun folderCard(f: Folder): View {
+        val cardView = card {
+            openFolderId = f.msgId
+            tg.loadFiles(f)
+            render()
+        }
         val row = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL; background = cardBg()
-            setPadding(dp(12), dp(12), dp(12), dp(12))
-            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) }
-            isClickable = true
-            setOnClickListener {
-                openFolderId = f.msgId
-                tg.loadFiles(f)
-                render()
-            }
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(dp(14), dp(14), dp(14), dp(14))
+        }
+        val coverCard = MaterialCardView(this).apply {
+            radius = dp(12).toFloat()
+            cardElevation = 0f
+            strokeWidth = 0
+            setCardBackgroundColor(cPrimaryContainer)
+            layoutParams = LinearLayout.LayoutParams(dp(84), dp(112))
         }
         val img = ImageView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(84), dp(112))
+            layoutParams = FrameLayout.LayoutParams(-1, -1)
             scaleType = ImageView.ScaleType.CENTER_CROP
-            background = pill(Color.parseColor("#E3F3FD"))
+            setImageResource(R.drawable.ic_folder)
+            imageTintList = ColorStateList.valueOf(cOnPrimaryContainer)
+            setPadding(dp(24), dp(24), dp(24), dp(24))
         }
         if (f.coverPath.isNotEmpty()) {
-            BitmapFactory.decodeFile(f.coverPath)?.let { img.setImageBitmap(it) }
+            BitmapFactory.decodeFile(f.coverPath)?.let {
+                img.setImageBitmap(it)
+                img.imageTintList = null
+                img.setPadding(0, 0, 0, 0)
+            }
         }
-        row.addView(img)
+        coverCard.addView(img)
+        row.addView(coverCard)
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(14), dp(2), 0, 0)
+            setPadding(dp(16), dp(2), 0, 0)
             layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
         }
-        col.addView(TextView(this).apply {
-            text = f.title; textSize = 19f; setTextColor(ink); typeface = Typeface.DEFAULT_BOLD
+        col.addView(text(
+            f.title, com.google.android.material.R.style.TextAppearance_Material3_TitleLarge
+        ))
+        if (f.tags.isNotEmpty()) col.addView(tagChips(f.tags).apply {
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) }
         })
-        col.addView(TextView(this).apply {
-            text = f.tags.joinToString("  ") { "#$it" }
-            textSize = 14f; setTextColor(accent); setPadding(0, dp(6), 0, 0)
-        })
-        col.addView(TextView(this).apply {
-            text = if (f.filesLoaded) "${f.files.size} 个文件" else "读取留言中…"
-            textSize = 14f; setTextColor(sub); setPadding(0, dp(8), 0, 0)
-        })
+        col.addView(text(
+            if (f.filesLoaded) "${f.files.size} 个文件" else "读取留言中…",
+            com.google.android.material.R.style.TextAppearance_Material3_BodyMedium, cOnSurfaceVariant
+        ).apply { setPadding(0, dp(8), 0, 0) })
         row.addView(col)
-        return row
+        cardView.addView(row)
+        return cardView
     }
 
     private fun renderFolderDetail(f: Folder) {
-        content.addView(Button(this).apply {
-            text = "‹ 返回文件夹"; setTextColor(accent)
-            background = pill(Color.parseColor("#E3F3FD"))
-            layoutParams = LinearLayout.LayoutParams(-2, dp(48)).apply { bottomMargin = dp(12) }
+        content.addView(MaterialButton(buttonContext(BtnKind.TEXT)).apply {
+            text = "返回文件夹"
+            setIconResource(R.drawable.ic_back)
+            iconGravity = MaterialButton.ICON_GRAVITY_TEXT_START
+            layoutParams = LinearLayout.LayoutParams(-2, -2).apply { bottomMargin = dp(4) }
             setOnClickListener { openFolderId = null; render() }
         })
-        content.addView(TextView(this).apply {
-            text = f.title; textSize = 22f; setTextColor(ink); typeface = Typeface.DEFAULT_BOLD
-        })
-        content.addView(TextView(this).apply {
-            text = f.tags.joinToString("  ") { "#$it" } +
-                "   ·   ${if (f.filesLoaded) "${f.files.size} 个文件" else "读取留言中…"}"
-            textSize = 14f; setTextColor(sub); setPadding(0, dp(4), 0, dp(14))
-        })
+        content.addView(text(
+            f.title, com.google.android.material.R.style.TextAppearance_Material3_HeadlineSmall
+        ).apply { setPadding(dp(4), 0, dp(4), dp(8)) })
+        if (f.tags.isNotEmpty()) content.addView(tagChips(f.tags))
+        content.addView(text(
+            if (f.filesLoaded) "${f.files.size} 个文件" else "读取留言中…",
+            com.google.android.material.R.style.TextAppearance_Material3_BodyMedium, cOnSurfaceVariant
+        ).apply { setPadding(dp(4), dp(8), 0, dp(14)) })
         if (f.filesLoaded && f.files.isEmpty()) {
-            content.addView(emptyText("留言区还没有文件"))
+            content.addView(emptyState(R.drawable.ic_doc, "留言区还没有文件"))
             return
         }
         for ((idx, file) in f.files.withIndex()) {
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-                background = cardBg(); setPadding(dp(14), dp(14), dp(14), dp(14))
-                layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) }
-                isClickable = true
-                setOnClickListener { onFileTap(file) }
-            }
-            row.addView(TextView(this).apply {
-                text = when (file.kind) {
-                    "video" -> "▶"; "photo" -> "▣"; "audio" -> "♪"; "text" -> "≡"; else -> "▤"
-                }
-                textSize = 20f; setTextColor(accent); gravity = Gravity.CENTER
-                layoutParams = LinearLayout.LayoutParams(dp(40), -2)
-            })
-            val col = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
-            }
-            col.addView(TextView(this).apply {
-                text = file.name; textSize = 16f; setTextColor(ink)
-            })
-            val subText = when {
-                file.localPath.isNotEmpty() -> "已下载 · 点开播放"
-                file.downloading && file.size > 0 ->
-                    "下载中 ${file.downloaded * 100 / file.size}% · ${fmtSize(file.downloaded)}/${fmtSize(file.size)}"
-                file.downloading -> "下载中 ${fmtSize(file.downloaded)}"
-                else -> listOf(fmtSize(file.size), fmtDur(file.duration))
-                    .filter { it.isNotEmpty() }.joinToString("  ·  ")
-            }
-            col.addView(TextView(this).apply {
-                text = subText; textSize = 13f; setTextColor(sub); setPadding(0, dp(3), 0, 0)
-            })
-            row.addView(col)
-            row.addView(Button(this).apply {
-                text = "TG"; textSize = 13f; setTextColor(accent)
-                background = pill(Color.parseColor("#E3F3FD"))
-                layoutParams = LinearLayout.LayoutParams(dp(52), dp(40))
-                setOnClickListener {
-                    openLink("https://t.me/c/${-TgClient.DISCUSSION_ID - 1000000000000}/${file.msgId}")
-                }
-            })
-            row.addView(TextView(this).apply {
-                text = "${idx + 1}"; textSize = 14f; setTextColor(sub)
-                setPadding(dp(8), 0, 0, 0)
-            })
-            content.addView(row)
+            content.addView(fileCard(idx, file))
         }
+    }
+
+    private fun fileCard(idx: Int, file: TgFile): View {
+        val cardView = card { onFileTap(file) }
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+        }
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+        }
+        val iconCard = MaterialCardView(this).apply {
+            radius = dp(24).toFloat()
+            cardElevation = 0f
+            strokeWidth = 0
+            setCardBackgroundColor(
+                if (file.localPath.isNotEmpty()) cSecondaryContainer else cPrimaryContainer
+            )
+            layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
+        }
+        iconCard.addView(ImageView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER)
+            setImageResource(when {
+                file.downloading -> R.drawable.ic_pause
+                file.localPath.isNotEmpty() && file.kind == "video" -> R.drawable.ic_play
+                file.kind == "video" -> R.drawable.ic_download
+                file.kind == "photo" -> R.drawable.ic_image
+                file.kind == "audio" -> R.drawable.ic_music
+                file.kind == "text" -> R.drawable.ic_doc
+                else -> R.drawable.ic_doc
+            })
+            imageTintList = ColorStateList.valueOf(
+                if (file.localPath.isNotEmpty()) cOnSecondaryContainer else cOnPrimaryContainer
+            )
+        })
+        row.addView(iconCard)
+        val texts = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), 0, dp(8), 0)
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+        }
+        texts.addView(text(
+            file.name, com.google.android.material.R.style.TextAppearance_Material3_BodyLarge
+        ))
+        val subText = when {
+            file.localPath.isNotEmpty() -> "已下载 · 点开播放"
+            file.downloading && file.size > 0 ->
+                "下载中 ${file.downloaded * 100 / file.size}% · ${fmtSize(file.downloaded)}/${fmtSize(file.size)} · 点暂停"
+            file.downloading -> "下载中 ${fmtSize(file.downloaded)} · 点暂停"
+            else -> listOf(fmtSize(file.size), fmtDur(file.duration))
+                .filter { it.isNotEmpty() }.joinToString("  ·  ")
+        }
+        texts.addView(text(
+            subText, com.google.android.material.R.style.TextAppearance_Material3_BodySmall, cOnSurfaceVariant
+        ).apply { setPadding(0, dp(2), 0, 0) })
+        row.addView(texts)
+        row.addView(text(
+            "${idx + 1}", com.google.android.material.R.style.TextAppearance_Material3_LabelLarge, cOnSurfaceVariant
+        ).apply { setPadding(0, 0, dp(6), 0) })
+        row.addView(MaterialButton(buttonContext(BtnKind.TONAL)).apply {
+            text = "TG"
+            minWidth = dp(56); minHeight = dp(40)
+            cornerRadius = dp(20)
+            setOnClickListener {
+                openLink("https://t.me/c/${-TgClient.DISCUSSION_ID - 1000000000000}/${file.msgId}")
+            }
+        })
+        col.addView(row)
+        if (file.downloading && file.size > 0) {
+            col.addView(LinearProgressIndicator(this).apply {
+                isIndeterminate = false
+                max = 100
+                setProgressCompat((file.downloaded * 100 / file.size).toInt(), true)
+                trackThickness = dp(4)
+                layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) }
+            })
+        }
+        cardView.addView(col)
+        return cardView
     }
 
     private fun onFileTap(file: TgFile) {
@@ -488,20 +679,44 @@ class MainActivity : Activity(), TgClient.Callback {
     private fun renderTags() {
         val counts = linkedMapOf<String, Int>()
         for (f in folders) for (t in f.tags) counts[t] = (counts[t] ?: 0) + 1
-        if (counts.isEmpty()) { content.addView(emptyText("还没有分类标签")); return }
+        if (counts.isEmpty()) {
+            content.addView(emptyState(R.drawable.ic_label, "还没有分类标签"))
+            return
+        }
         for ((tag, n) in counts) {
-            content.addView(Button(this).apply {
-                text = "#$tag    $n 个文件夹"; textSize = 17f; setTextColor(ink)
-                background = cardBg(); gravity = Gravity.CENTER_VERTICAL or Gravity.START
-                setPadding(dp(18), 0, dp(18), 0)
-                layoutParams = LinearLayout.LayoutParams(-1, dp(60)).apply { bottomMargin = dp(10) }
-                setOnClickListener { filterTag = tag; tab = 0; openFolderId = null; render() }
+            val cardView = card {
+                filterTag = tag; tab = 0; openFolderId = null; render()
+            }
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(16), dp(16), dp(16), dp(16))
+            }
+            row.addView(ImageView(this).apply {
+                setImageResource(R.drawable.ic_label)
+                imageTintList = ColorStateList.valueOf(cPrimary)
+                layoutParams = LinearLayout.LayoutParams(dp(24), dp(24))
             })
+            row.addView(text(
+                "#$tag", com.google.android.material.R.style.TextAppearance_Material3_TitleMedium
+            ).apply {
+                setPadding(dp(14), 0, 0, 0)
+                layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+            })
+            row.addView(Chip(this).apply {
+                text = "$n 个文件夹"
+                isCheckable = false; isClickable = false
+                chipStrokeWidth = 0f
+                chipBackgroundColor = ColorStateList.valueOf(cSecondaryContainer)
+                setTextColor(cOnSecondaryContainer)
+            })
+            cardView.addView(row)
+            content.addView(cardView)
         }
     }
 
     private fun renderSettings() {
-        content.addView(infoCard("版本", "v${BuildConfig.VERSION_NAME}（${BuildConfig.VERSION_CODE}）"))
+        content.addView(sectionTitle("账号与频道"))
+        content.addView(infoCard("版本", "v${BuildConfig.VERSION_NAME}（${BuildConfig.VERSION_CODE}）· Material 3 界面"))
         crashLogText()?.let { content.addView(infoCard("上次闪退日志", it)) }
         content.addView(infoCard(
             "Telegram 账号",
@@ -514,28 +729,29 @@ class MainActivity : Activity(), TgClient.Callback {
             "Telegram：$connState\n手机网络：${tg.networkDesc()}\n代理：${tg.proxyDesc()}" +
                 if (syncState.isNotBlank()) "\n同步：$syncState" else ""
         ))
-        content.addView(bigButton("重新同步频道") {
+        content.addView(bigButton("重新同步频道", BtnKind.FILLED, R.drawable.ic_refresh) {
             tg.pushNetworkType()
             if (authState == "READY") tg.loadFolders() else toast("先登录 Telegram")
         })
-        // 代理
+        content.addView(sectionTitle("SOCKS5 代理"))
+        content.addView(text(
+            "连不上时填：地址 127.0.0.1，端口填代理软件的 SOCKS5 端口；或开 VPN 全局模式",
+            com.google.android.material.R.style.TextAppearance_Material3_BodyMedium, cOnSurfaceVariant
+        ).apply { setPadding(dp(4), 0, dp(4), dp(12)) })
         val p = getSharedPreferences("proxy", MODE_PRIVATE)
-        content.addView(TextView(this).apply {
-            text = "SOCKS5 代理（连不上时填：地址 127.0.0.1，端口填代理软件的 SOCKS5 端口；或开 VPN 全局模式）"
-            textSize = 15f; setTextColor(sub); setPadding(dp(4), dp(6), 0, dp(10))
-        })
-        val host = input("代理地址，如 127.0.0.1").apply {
-            setText(p.getString("host", ""))
-        }
-        val port = input("端口，如 7890", InputType.TYPE_CLASS_NUMBER).apply {
-            val v = p.getInt("port", 0); if (v > 0) setText(v.toString())
-        }
-        val user = input("用户名（可空）").apply { setText(p.getString("user", "")) }
-        val pass = input(
+        val (hostLayout, host) = input("代理地址，如 127.0.0.1")
+        host.setText(p.getString("host", ""))
+        val (portLayout, port) = input("端口，如 7890", InputType.TYPE_CLASS_NUMBER)
+        p.getInt("port", 0).takeIf { it > 0 }?.let { port.setText(it.toString()) }
+        val (userLayout, user) = input("用户名（可空）")
+        user.setText(p.getString("user", ""))
+        val (passLayout, pass) = input(
             "密码（可空）",
             InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-        ).apply { setText(p.getString("pass", "")) }
-        content.addView(host); content.addView(port); content.addView(user); content.addView(pass)
+        )
+        pass.setText(p.getString("pass", ""))
+        content.addView(hostLayout); content.addView(portLayout)
+        content.addView(userLayout); content.addView(passLayout)
         content.addView(bigButton("保存并启用代理") {
             val h = host.text.toString().trim()
             val pt = port.text.toString().trim().toIntOrNull() ?: 0
@@ -545,7 +761,7 @@ class MainActivity : Activity(), TgClient.Callback {
                 toast("代理已启用")
             }
         })
-        content.addView(bigButton("测试代理通不通", false) {
+        content.addView(bigButton("测试代理通不通", BtnKind.TONAL) {
             val h = host.text.toString().trim()
             val pt = port.text.toString().trim().toIntOrNull() ?: 0
             if (h.isBlank() || pt <= 0) toast("先填代理地址和端口")
@@ -554,42 +770,43 @@ class MainActivity : Activity(), TgClient.Callback {
                 toast("正在测试代理…")
             }
         })
-        content.addView(bigButton("停用代理", false) {
+        content.addView(bigButton("停用代理", BtnKind.OUTLINED) {
             tg.saveProxy(false, host.text.toString().trim(),
                 port.text.toString().trim().toIntOrNull() ?: 0,
                 user.text.toString().trim(), pass.text.toString())
             toast("代理已停用")
         })
+        content.addView(sectionTitle("日志与更新"))
         content.addView(infoCard("连接日志（卡同步时看这里）", tg.netLogText()))
-        content.addView(bigButton("复制连接日志", false) {
+        content.addView(bigButton("复制连接日志", BtnKind.OUTLINED) {
             val cm = getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager
             cm.setPrimaryClip(android.content.ClipData.newPlainText("netlog", tg.netLogText()))
             toast("日志已复制")
         })
-        content.addView(bigButton("检查更新（GitHub）") { checkUpdate(true) })
+        content.addView(bigButton("检查更新（GitHub）", BtnKind.FILLED, R.drawable.ic_download) {
+            checkUpdate(true)
+        })
         if (authState == "READY") {
-            content.addView(bigButton("退出 Telegram 登录", false) {
+            content.addView(bigButton("退出 Telegram 登录", BtnKind.OUTLINED) {
                 tg.logOut(); toast("正在退出…")
             })
         }
     }
 
     private fun infoCard(title: String, body: String): View {
+        val cardView = card()
         val col = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL; background = cardBg()
+            orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(14), dp(16), dp(14))
-            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) }
         }
-        col.addView(TextView(this).apply { text = title; textSize = 14f; setTextColor(sub) })
-        col.addView(TextView(this).apply {
-            text = body; textSize = 17f; setTextColor(ink); setPadding(0, dp(4), 0, 0)
-        })
-        return col
-    }
-
-    private fun emptyText(s: String) = TextView(this).apply {
-        text = s; textSize = 16f; setTextColor(sub); gravity = Gravity.CENTER
-        setPadding(dp(20), dp(60), dp(20), dp(20))
+        col.addView(text(
+            title, com.google.android.material.R.style.TextAppearance_Material3_LabelLarge, cOnSurfaceVariant
+        ))
+        col.addView(text(
+            body, com.google.android.material.R.style.TextAppearance_Material3_BodyLarge
+        ).apply { setPadding(0, dp(4), 0, 0) })
+        cardView.addView(col)
+        return cardView
     }
 
     private fun fmtSize(bytes: Long): String {

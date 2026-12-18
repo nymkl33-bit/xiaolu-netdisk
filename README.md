@@ -20,4 +20,4 @@ Java 接口 `org.drinkless.tdlib` 由 td 官方生成器生成。
 App 启动和设置页「检查更新」查仓库根目录 `version.json`，
 按 `parts` 分片下载 `xiaolu-netdisk.apk.b64.part*` 拼接解码安装。
 
-当前版本 v2.0.5。
+当前版本 v2.1.0（Material 3 界面）。

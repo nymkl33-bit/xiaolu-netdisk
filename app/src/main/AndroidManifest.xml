@@ -11,6 +11,7 @@
 
     <application
         android:allowBackup="false"
+        android:largeHeap="true"
         android:extractNativeLibs="true"
         android:icon="@drawable/ic_launcher"
         android:label="小鹿网盘"
@@ -36,9 +37,6 @@
             android:name="androidx.startup.InitializationProvider"
             android:authorities="com.xiaolu.netdisk.androidx-startup"
             android:exported="false">
-            <meta-data
-                android:name="androidx.emoji2.text.EmojiCompatInitializer"
-                android:value="androidx.startup" />
             <meta-data
                 android:name="androidx.lifecycle.ProcessLifecycleInitializer"
                 android:value="androidx.startup" />

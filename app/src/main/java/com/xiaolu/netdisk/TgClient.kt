@@ -107,13 +107,13 @@ val f = File(ctx.filesDir, "net.log")
 val line = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.CHINA)
 .format(java.util.Date()) + " " + msg + "\n"
 f.appendText(line)
-if (f.length() > 60000) f.writeText(f.readText().takeLast(30000))
+if (f.length() > 20000) f.writeText(f.readText().takeLast(10000))
 } catch (_: Throwable) {}
 }
 
 fun netLogText(): String = try {
 File(ctx.filesDir, "net.log").takeIf { it.exists() }
-?.readText()?.takeLast(1500) ?: "暂无连接日志"
+?.readText()?.takeLast(1000) ?: "暂无连接日志"
 } catch (_: Throwable) { "暂无连接日志" }
 
 // ---- 网络类型：不告诉 TDLib，它可能一直等网络（VPN 开关时尤其）----

@@ -644,25 +644,37 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
         }
     }
 
-    // 切换标签时新选中项跳一下：上弹 + 放大回落（带过冲），只在 tab 真变化时播，
+    // 切换标签时新选中项往前扑跳：上跳的同时放大（像朝屏幕扑过来），
+    // 落下回缩带过冲；只在 tab 真变化时播，
     // render 因同步/头像回调频繁重跑不会反复跳
     private fun bounceNavItem(item: View) {
         item.animate().cancel()
         item.scaleX = 1f; item.scaleY = 1f; item.translationY = 0f
-        val up = -dp(7).toFloat()
-        android.animation.ObjectAnimator.ofFloat(item, "translationY", 0f, up, 0f).apply {
-            duration = 420
-            interpolator = android.view.animation.OvershootInterpolator(2.2f)
-            start()
-        }
-        android.animation.ObjectAnimator.ofFloat(item, "scaleX", 1f, 1.14f, 0.97f, 1f).apply {
-            duration = 420
-            interpolator = android.view.animation.OvershootInterpolator(2.2f)
-            start()
-        }
-        android.animation.ObjectAnimator.ofFloat(item, "scaleY", 1f, 1.14f, 0.97f, 1f).apply {
-            duration = 420
-            interpolator = android.view.animation.OvershootInterpolator(2.2f)
+        val up = -dp(9).toFloat()
+        val ty = android.animation.PropertyValuesHolder.ofKeyframe(
+            "translationY",
+            android.animation.Keyframe.ofFloat(0f, 0f),
+            android.animation.Keyframe.ofFloat(0.4f, up),
+            android.animation.Keyframe.ofFloat(0.75f, 0f),
+            android.animation.Keyframe.ofFloat(1f, 0f)
+        )
+        val sx = android.animation.PropertyValuesHolder.ofKeyframe(
+            "scaleX",
+            android.animation.Keyframe.ofFloat(0f, 1f),
+            android.animation.Keyframe.ofFloat(0.4f, 1.28f),
+            android.animation.Keyframe.ofFloat(0.75f, 0.95f),
+            android.animation.Keyframe.ofFloat(1f, 1f)
+        )
+        val sy = android.animation.PropertyValuesHolder.ofKeyframe(
+            "scaleY",
+            android.animation.Keyframe.ofFloat(0f, 1f),
+            android.animation.Keyframe.ofFloat(0.4f, 1.28f),
+            android.animation.Keyframe.ofFloat(0.75f, 0.95f),
+            android.animation.Keyframe.ofFloat(1f, 1f)
+        )
+        android.animation.ObjectAnimator.ofPropertyValuesHolder(item, ty, sx, sy).apply {
+            duration = 460
+            interpolator = android.view.animation.OvershootInterpolator(1.6f)
             start()
         }
     }

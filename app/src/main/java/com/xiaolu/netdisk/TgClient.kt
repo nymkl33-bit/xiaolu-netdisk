@@ -487,6 +487,7 @@ retryOrFail(gen, attempt, "拉频道历史失败 ${e.code} ${e.message}$hint")
 private fun finishFolders(msgs: List<TdApi.Message>) {
 val out = mutableListOf<Folder>()
 for (m in msgs) {
+try {
 val text = captionOf(m.content)?: continue
 if (text.isBlank() && coverFileIdOf(m.content) == 0) continue
 val (title, tags) = parseTitle(text)
@@ -498,6 +499,11 @@ folder.files = old.files
 folder.filesLoaded = old.filesLoaded
 }
 out.add(folder)
+} catch (e: Throwable) {
+// 单条解析失败只跳过这一条并记日志，绝不拖死整个同步
+// （v2.0.4 就是 parseTitle 正则残缺抛异常被吞，文件夹永远出不来）
+log("文件夹解析失败 msg=${m.id} ${e.javaClass.simpleName}: ${e.message}")
+}
 }
 out.sortByDescending { it.msgId}
 foldersById.clear()
@@ -541,8 +547,12 @@ cb.onFiles(folder)
 private fun finishFiles(folder: Folder, msgs: List<TdApi.Message>, quiet: Boolean) {
 val files = mutableListOf<TgFile>()
 for (m in msgs) {
+try {
 if (m.chatId == CHANNEL_ID && m.id == folder.msgId) continue
 fileOf(m)?.let { files.add(it)}
+} catch (e: Throwable) {
+log("文件解析失败 msg=${m.id} ${e.javaClass.simpleName}: ${e.message}")
+}
 }
 files.sortBy { it.msgId}
 // 保留已下载状态
@@ -656,7 +666,7 @@ if (f?.local?.isDownloadingCompleted == true) f.local.path?: "" else ""
 
 private fun parseTitle(text: String): Pair<String, List<String>> {
 val tags = Regex("#([^\\s#]+)").findAll(text).map { it.groupValues[1]}.toList()
-val m = Regex("]+)】").find(text)
+val m = Regex("【([^】]+)】").find(text)
 val title = if (m!= null) m.groupValues[1].trim()
 else text.replace(Regex("#[^\\s#]+"), "").trim().lines()
 .firstOrNull()?.take(60)?.ifBlank { "未命名"}?: "未命名"

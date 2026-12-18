@@ -11,8 +11,8 @@ export PATH=$JAVA_HOME/bin:$PATH
 KOTLINC=${KOTLINC_HOME:-$TC/kotlinc}/bin/kotlinc
 BT=$ANDROID_HOME/build-tools/34.0.0
 ANDROID_JAR=$ANDROID_HOME/platforms/android-34/android.jar
-VERSION_CODE=2
-VERSION_NAME=2.0.0
+VERSION_CODE=3
+VERSION_NAME=2.0.1
 OUT=$ROOT/build-manual
 rm -rf "$OUT"
 mkdir -p "$OUT/gen" "$OUT/classes" "$OUT/dex" "$OUT/apk/lib/arm64-v8a" "$OUT/apk/assets"
@@ -73,8 +73,9 @@ cp dex/*.dex apk/
 cp "$ROOT/app/src/main/jniLibs/arm64-v8a/libtdjni.so" apk/lib/arm64-v8a/
 cp "$ROOT/app/src/main/assets/index.json" apk/assets/ 2>/dev/null || true
 cd apk
-zip -q -r -9 "$OUT/unsigned.apk" . -x 'lib/*'
-# .so 压缩存放（extractNativeLibs=false 时系统直接映射压缩包内库需对齐，zipalign 处理）
+# resources.arsc 必须不压缩存放（Android 11+ 要求，压缩会报安装失败 -124）
+zip -q -0 "$OUT/unsigned.apk" resources.arsc
+zip -q -r -9 "$OUT/unsigned.apk" . -x 'lib/*' -x 'resources.arsc'
 zip -q -9 "$OUT/unsigned.apk" lib/arm64-v8a/libtdjni.so
 cd "$OUT"
 "$BT/zipalign" -f -p 4 unsigned.apk aligned.apk

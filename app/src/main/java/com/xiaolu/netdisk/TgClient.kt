@@ -17,7 +17,13 @@ var localPath: String = "", var downloaded: Long = 0, var downloading: Boolean =
 
 data class ContactEntry(
 val chatId: Long, val name: String, val photoFileId: Int,
-var photoPath: String = "", val username: String = ""
+var photoPath: String = "", val username: String = "",
+var unreadCount: Int = 0, var lastMsgText: String = "", var lastMsgDate: Int = 0
+)
+
+data class ChatMsg(
+val id: Long, val text: String, val date: Int, val outgoing: Boolean,
+var senderName: String = ""
 )
 
 data class Folder(
@@ -41,7 +47,9 @@ fun onFile(fileId: Int, path: String, downloaded: Long, size: Long, completed: B
 fun onError(msg: String)
 fun onConnection(state: String)
 fun onSync(state: String)
-fun onContacts(groups: List<ContactEntry>, channels: List<ContactEntry>, bots: List<ContactEntry>)
+fun onContacts(groups: List<ContactEntry>, channels: List<ContactEntry>, bots: List<ContactEntry>, privates: List<ContactEntry>)
+fun onChatUpdated(chatId: Long)
+fun onChatHistory(chatId: Long, msgs: List<ChatMsg>)
 }
 
 companion object {
@@ -85,6 +93,15 @@ private val foldersById = linkedMapOf<Long, Folder>()
 @Volatile private var cachedGroups: List<ContactEntry> = emptyList()
 @Volatile private var cachedChannels: List<ContactEntry> = emptyList()
 @Volatile private var cachedBots: List<ContactEntry> = emptyList()
+@Volatile private var cachedPrivates: List<ContactEntry> = emptyList()
+private val senderNames = mutableMapOf<Long, String>()
+@Volatile private var openHistoryChatId: Long = 0
+private val historyMsgs = mutableListOf<ChatMsg>()
+@Volatile private var lastUnknownChatReloadMs = 0L
+fun currentPrivates(): List<ContactEntry> = cachedPrivates
+private fun allEntries(): List<ContactEntry> =
+cachedPrivates + cachedGroups + cachedChannels + cachedBots
+private fun entryOf(chatId: Long): ContactEntry? = allEntries().firstOrNull { it.chatId == chatId }
 fun currentFolders(): List<Folder> = foldersById.values.sortedByDescending { it.msgId }
 fun currentContacts(): Triple<List<ContactEntry>, List<ContactEntry>, List<ContactEntry>> =
 Triple(cachedGroups, cachedChannels, cachedBots)
@@ -233,10 +250,29 @@ scheduleReload()
 }
 }
 is TdApi.UpdateNewMessage -> {
-val chatId = obj.message.chatId
+val m = obj.message
+val chatId = m.chatId
 if ((chatId == CHANNEL_ID || chatId == DISCUSSION_ID) && authState == "READY") {
 scheduleReload()
 }
+if (authState == "READY") onIncomingMessage(m)
+}
+is TdApi.UpdateChatLastMessage -> {
+val e = entryOf(obj.chatId)
+if (e != null && obj.lastMessage != null) {
+e.lastMsgText = messagePreview(obj.lastMessage.content)
+e.lastMsgDate = obj.lastMessage.date
+cb.onChatUpdated(obj.chatId)
+}
+}
+is TdApi.UpdateChatReadInbox -> {
+entryOf(obj.chatId)?.let {
+it.unreadCount = obj.unreadCount
+cb.onChatUpdated(obj.chatId)
+}
+}
+is TdApi.UpdateNewChat -> {
+if (authState == "READY" && entryOf(obj.chat.id) == null) reloadContactsThrottled()
 }
 is TdApi.UpdateMessageContent -> {
 if (authState == "READY" &&
@@ -457,11 +493,13 @@ val ids = (obj as? TdApi.Chats)?.chatIds?.toList() ?: emptyList()
 val groups = mutableListOf<ContactEntry>()
 val channels = mutableListOf<ContactEntry>()
 val bots = mutableListOf<ContactEntry>()
+val privates = mutableListOf<ContactEntry>()
 if (ids.isEmpty()) {
 contactsLoading = false
 contactsLoadedOnce = true
 cachedGroups = groups; cachedChannels = channels; cachedBots = bots
-cb.onContacts(groups, channels, bots)
+cachedPrivates = privates
+cb.onContacts(groups, channels, bots, privates)
 return@send
 }
 var remaining = ids.size
@@ -469,9 +507,11 @@ fun done() {
 if (--remaining == 0) {
 contactsLoading = false
 contactsLoadedOnce = true
-log("联系人归档：群组 ${groups.size} 频道 ${channels.size} Bot ${bots.size}（聊天总数 ${ids.size}）")
-cachedGroups = groups; cachedChannels = channels; cachedBots = bots
-cb.onContacts(groups, channels, bots)
+log("联系人归档：私聊 ${privates.size} 群组 ${groups.size} 频道 ${channels.size} Bot ${bots.size}（聊天总数 ${ids.size}）")
+val byDate = compareByDescending<ContactEntry> { it.lastMsgDate }
+cachedGroups = groups.sortedWith(byDate); cachedChannels = channels.sortedWith(byDate)
+cachedBots = bots.sortedWith(byDate); cachedPrivates = privates.sortedWith(byDate)
+cb.onContacts(cachedGroups, cachedChannels, cachedBots, cachedPrivates)
 }
 }
 for (id in ids) {
@@ -480,24 +520,28 @@ val chat = chatObj as? TdApi.Chat
 if (chat == null) { done(); return@send }
 val photoId = chat.photo?.small?.id ?: 0
 val photoPath = chat.photo?.small?.local?.path ?: ""
+fun entry(username: String = "") = ContactEntry(
+chat.id, chat.title ?: "", photoId, photoPath, username,
+chat.unreadCount,
+chat.lastMessage?.let { messagePreview(it.content) } ?: "",
+chat.lastMessage?.date ?: 0
+)
 when (val type = chat.type) {
 is TdApi.ChatTypeSupergroup -> {
-val entry = ContactEntry(chat.id, chat.title ?: "", photoId, photoPath)
-if (type.isChannel) channels.add(entry) else groups.add(entry)
+if (type.isChannel) channels.add(entry()) else groups.add(entry())
 done()
 }
 is TdApi.ChatTypeBasicGroup -> {
-groups.add(ContactEntry(chat.id, chat.title ?: "", photoId, photoPath)); done()
+groups.add(entry()); done()
 }
 is TdApi.ChatTypePrivate -> {
 send(TdApi.GetUser(type.userId), { userObj ->
 val user = userObj as? TdApi.User
-if (user?.type is TdApi.UserTypeBot) {
-val username = user.usernames?.activeUsernames?.firstOrNull() ?: ""
-bots.add(ContactEntry(chat.id, chat.title ?: "", photoId, photoPath, username))
-}
+val username = user?.usernames?.activeUsernames?.firstOrNull() ?: ""
+if (user?.type is TdApi.UserTypeBot) bots.add(entry(username))
+else privates.add(entry(username))
 done()
-}, { done() }, quietError = true)
+}, { privates.add(entry()); done() }, quietError = true)
 }
 else -> done()
 }
@@ -703,6 +747,107 @@ folder.filesLoaded = true
 folder.filesLoading = false
 cb.onFiles(folder)
 }
+
+// ---- 消息接收：新消息实时更新未读/预览，点联系人看历史 ----
+private fun reloadContactsThrottled() {
+val now = System.currentTimeMillis()
+if (now - lastUnknownChatReloadMs < 10000) return
+lastUnknownChatReloadMs = now
+loadContacts(force = true)
+}
+
+private fun onIncomingMessage(m: TdApi.Message) {
+val e = entryOf(m.chatId)
+if (e == null) { reloadContactsThrottled(); return }
+e.lastMsgText = messagePreview(m.content)
+e.lastMsgDate = m.date
+if (!m.isOutgoing && m.chatId != openHistoryChatId) e.unreadCount++
+cb.onChatUpdated(m.chatId)
+if (m.chatId == openHistoryChatId) {
+synchronized(historyMsgs) {
+if (historyMsgs.none { it.id == m.id }) historyMsgs.add(toChatMsg(m))
+}
+cb.onChatHistory(m.chatId, synchronized(historyMsgs) { historyMsgs.toList() })
+markRead(m.chatId, listOf(m.id))
+}
+}
+
+fun openChatHistory(chatId: Long) {
+openHistoryChatId = chatId
+send(TdApi.OpenChat(chatId), {}, {}, quietError = true)
+send(TdApi.GetChatHistory(chatId, 0, 0, 50, false), { obj ->
+val msgs = (obj as? TdApi.Messages)?.messages?.toList() ?: emptyList()
+synchronized(historyMsgs) {
+historyMsgs.clear()
+historyMsgs.addAll(msgs.map { toChatMsg(it) }.sortedBy { it.id })
+}
+cb.onChatHistory(chatId, synchronized(historyMsgs) { historyMsgs.toList() })
+if (msgs.isNotEmpty()) markRead(chatId, msgs.map { it.id })
+}, { e ->
+log("拉消息历史失败 chat=$chatId ${e.code} ${e.message}")
+cb.onChatHistory(chatId, emptyList())
+cb.onError("消息历史读取失败，连接状态 $connState")
+}, quietError = true)
+}
+
+fun closeChatHistory(chatId: Long) {
+if (openHistoryChatId == chatId) openHistoryChatId = 0
+send(TdApi.CloseChat(chatId), {}, {}, quietError = true)
+}
+
+private fun markRead(chatId: Long, ids: List<Long>) {
+if (ids.isEmpty()) return
+send(TdApi.ViewMessages(chatId, ids.toLongArray(), null, true), {}, {}, quietError = true)
+entryOf(chatId)?.let { it.unreadCount = 0; cb.onChatUpdated(chatId) }
+}
+
+private fun toChatMsg(m: TdApi.Message): ChatMsg {
+val msg = ChatMsg(m.id, messagePreview(m.content), m.date, m.isOutgoing,
+m.authorSignature ?: "")
+val sender = m.senderId
+if (!m.isOutgoing && msg.senderName.isBlank() && sender is TdApi.MessageSenderUser) {
+val cached = synchronized(senderNames) { senderNames[sender.userId] }
+if (cached != null) msg.senderName = cached
+else send(TdApi.GetUser(sender.userId), { obj ->
+val u = obj as? TdApi.User
+if (u != null) {
+val name = listOf(u.firstName, u.lastName)
+.filter { !it.isNullOrBlank() }.joinToString(" ")
+synchronized(senderNames) { senderNames[sender.userId] = name }
+synchronized(historyMsgs) {
+for (h in historyMsgs) if (h.id == m.id) h.senderName = name
+}
+if (openHistoryChatId == m.chatId) {
+cb.onChatHistory(m.chatId, synchronized(historyMsgs) { historyMsgs.toList() })
+}
+}
+}, {}, quietError = true)
+}
+return msg
+}
+
+fun messagePreview(content: TdApi.MessageContent?): String = when (content) {
+is TdApi.MessageText -> content.text?.text?.trim() ?: ""
+is TdApi.MessagePhoto -> "[图片]" + captionSuffix(content.caption?.text)
+is TdApi.MessageVideo -> "[视频]" + captionSuffix(content.caption?.text)
+is TdApi.MessageDocument -> "[文件] " + (content.document?.fileName ?: "")
+is TdApi.MessageAnimation -> "[动图]" + captionSuffix(content.caption?.text)
+is TdApi.MessageAudio -> "[音频] " + listOf(content.audio?.performer, content.audio?.title)
+.filter { !it.isNullOrBlank() }.joinToString(" - ")
+is TdApi.MessageSticker -> "[贴纸]"
+is TdApi.MessageVoiceNote -> "[语音]"
+is TdApi.MessageVideoNote -> "[视频消息]"
+is TdApi.MessageLocation, is TdApi.MessageVenue -> "[位置]"
+is TdApi.MessageContact -> "[联系人]"
+is TdApi.MessagePoll -> "[投票] " + (content.poll?.question?.text ?: "")
+is TdApi.MessageDice -> "[骰子]"
+is TdApi.MessageCall -> "[通话]"
+is TdApi.MessageAnimatedEmoji -> content.emoji?.takeIf { it.isNotBlank() } ?: "[表情]"
+else -> "[消息]"
+}.trim()
+
+private fun captionSuffix(caption: String?): String =
+if (caption.isNullOrBlank()) "" else " " + caption.trim()
 
 fun download(fileId: Int, priority: Int = 16) {
 send(TdApi.DownloadFile(fileId, priority, 0, 0, false)) { obj ->

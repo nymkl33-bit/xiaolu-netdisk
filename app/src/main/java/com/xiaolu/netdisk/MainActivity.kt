@@ -48,18 +48,29 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
     private var savedTab = 0
     private var savedOpenFolderId: Long? = null
     private var savedContactsSection: String? = null
+    private var savedOpenChatId: Long? = null
+    private var savedOpenChatName: String = ""
     private var savedFilterTag: String? = null
     private lateinit var status: TextView
     private lateinit var syncProgress: LinearProgressIndicator
     private lateinit var nav: LinearLayout
     private val navItems = mutableListOf<LinearLayout>()
     private lateinit var headerTitle: TextView
+    private lateinit var headerBack: ImageButton
+    private lateinit var rootView: View
+    private var swipeBack = false
     private lateinit var searchBar: TextInputLayout
     private var searchQuery = ""
     private var contactGroups: List<ContactEntry> = emptyList()
     private var contactChannels: List<ContactEntry> = emptyList()
     private var contactBots: List<ContactEntry> = emptyList()
+    private var contactPrivates: List<ContactEntry> = emptyList()
     private var contactsSection: String? = null
+    private var openChatId: Long? = null
+    private var openChatName: String = ""
+    private var chatMsgs: List<ChatMsg> = emptyList()
+    private var chatLoading = false
+    private var scrollChatBottom = false
     private var suppressNav = false
     private var folders: List<Folder> = emptyList()
     private var tab = 0
@@ -142,6 +153,7 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
     private fun color(attr: Int, fallback: Int = Color.BLACK): Int =
         MaterialColors.getColor(this, attr, fallback)
     private val cPrimary get() = color(com.google.android.material.R.attr.colorPrimary)
+    private val cOnPrimary get() = color(com.google.android.material.R.attr.colorOnPrimary, Color.WHITE)
     private val cOnPrimaryContainer get() = color(com.google.android.material.R.attr.colorOnPrimaryContainer)
     private val cPrimaryContainer get() = color(com.google.android.material.R.attr.colorPrimaryContainer)
     private val cSecondaryContainer get() = color(com.google.android.material.R.attr.colorSecondaryContainer)
@@ -152,6 +164,7 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
     private val cOutlineVariant get() = color(com.google.android.material.R.attr.colorOutlineVariant, Color.LTGRAY)
     private val cSurfaceContainerLow get() = color(com.google.android.material.R.attr.colorSurfaceContainerLow, Color.WHITE)
     private val cSurfaceContainer get() = color(com.google.android.material.R.attr.colorSurfaceContainer, Color.WHITE)
+    private val cError get() = color(com.google.android.material.R.attr.colorError, Color.rgb(179, 38, 30))
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -162,6 +175,15 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
         if (android.os.Build.VERSION.SDK_INT >= 29) {
             window.isNavigationBarContrastEnforced = false
         }
+        onBackPressedDispatcher.addCallback(this,
+            object : androidx.activity.OnBackPressedCallback(true) {
+                override fun handleOnBackPressed() {
+                    if (!goBack()) {
+                        isEnabled = false
+                        onBackPressedDispatcher.onBackPressed()
+                    }
+                }
+            })
         tg = TgClient.obtain(this, this)
 // Activity 重建时从单例恢复已有状态，别把已登录界面打回「登录/正在连接」
 authState = tg.authState; meName = tg.meName; authHint = tg.lastAuthHint
@@ -169,6 +191,7 @@ connState = tg.connState; syncState = tg.syncState
 folders = tg.currentFolders()
 val (cg, cc, cbots) = tg.currentContacts()
 contactGroups = cg; contactChannels = cc; contactBots = cbots
+contactPrivates = tg.currentPrivates()
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(color(android.R.attr.colorBackground, Color.WHITE))
@@ -178,8 +201,18 @@ contactGroups = cg; contactChannels = cc; contactBots = cbots
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(12), dp(16), dp(12), dp(2))
         }
+        headerBack = ImageButton(this).apply {
+            setImageResource(R.drawable.ic_back)
+            contentDescription = "返回"
+            setBackgroundResource(android.R.drawable.list_selector_background)
+            imageTintList = ColorStateList.valueOf(cOnSurface)
+            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
+            visibility = View.INVISIBLE
+            setOnClickListener { goBack() }
+        }
+        header.addView(headerBack)
         header.addView(View(this).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(88), dp(44))
+            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
         })
         headerTitle = TextView(this).apply {
             text = "聊天"
@@ -350,6 +383,7 @@ contactGroups = cg; contactChannels = cc; contactBots = cbots
         navItems.add(discoverBtn)
         navWrap.addView(discoverBtn)
         root.addView(navWrap)
+        rootView = root
         setContentView(root)
         render()
         try { tg.start() } catch (e: Throwable) {
@@ -424,12 +458,29 @@ contactGroups = cg; contactChannels = cc; contactBots = cbots
     }
 
     override fun onContacts(
-        groups: List<ContactEntry>, channels: List<ContactEntry>, bots: List<ContactEntry>
+        groups: List<ContactEntry>, channels: List<ContactEntry>,
+        bots: List<ContactEntry>, privates: List<ContactEntry>
     ) {
         ui.post {
-            contactGroups = groups; contactChannels = channels; contactBots = bots
+            contactGroups = groups; contactChannels = channels
+            contactBots = bots; contactPrivates = privates
             logMem("contacts")
             if (tab == 1) scheduleRender()
+        }
+    }
+
+    // 新消息实时更新：联系人页未读数/最后消息预览刷新（打开的历史页走 onChatHistory）
+    override fun onChatUpdated(chatId: Long) {
+        ui.post { if (tab == 1 && openChatId == null) scheduleRender(300) }
+    }
+
+    override fun onChatHistory(chatId: Long, msgs: List<ChatMsg>) {
+        ui.post {
+            if (openChatId != chatId) return@post
+            chatMsgs = msgs
+            chatLoading = false
+            scrollChatBottom = true
+            scheduleRender(100)
         }
     }
 
@@ -457,7 +508,7 @@ contactGroups = cg; contactChannels = cc; contactBots = cbots
     override fun onFile(fileId: Int, path: String, downloaded: Long, size: Long, completed: Boolean) {
         ui.post {
             var changed = false
-            for (e in contactGroups + contactChannels + contactBots) {
+            for (e in contactPrivates + contactGroups + contactChannels + contactBots) {
                 if (e.photoFileId == fileId && completed && path.isNotEmpty()) {
                     e.photoPath = path; changed = true
                 }
@@ -561,15 +612,111 @@ contactGroups = cg; contactChannels = cc; contactBots = cbots
             setBackgroundResource(android.R.drawable.list_selector_background)
             imageTintList = ColorStateList.valueOf(cOnSurfaceVariant)
             layoutParams = LinearLayout.LayoutParams(dp(32), dp(48))
-            setOnClickListener { anchor ->
-                val menu = android.widget.PopupMenu(this@MainActivity, anchor)
-                items.forEachIndexed { i, (label, _) -> menu.menu.add(0, i, i, label) }
-                menu.setOnMenuItemClickListener { mi ->
-                    items.getOrNull(mi.itemId)?.second?.invoke(); true
-                }
-                menu.show()
-            }
+            setOnClickListener { anchor -> showMoreMenu(anchor, items) }
         }
+
+    // 三点菜单（Guo 给的样式截图）：大圆角白卡弹窗，线条图标 + 文字行，
+    // 危险项（删除/移除/清空）红色，前面一条分隔线隔开。
+    private fun menuIcon(label: String): Int = when {
+        label.contains("删除") || label.contains("移除") || label.contains("清空") ->
+            R.drawable.ic_menu_delete
+        label.contains("Telegram") -> R.drawable.ic_menu_send
+        label.contains("同步") || label.contains("刷新") -> R.drawable.ic_menu_refresh
+        label.contains("文件夹") -> R.drawable.ic_menu_folder
+        else -> R.drawable.ic_menu_open
+    }
+
+    private fun isDanger(label: String): Boolean =
+        label.contains("删除") || label.contains("移除") || label.contains("清空")
+
+    private fun showMoreMenu(anchor: View, items: List<Pair<String, () -> Unit>>) {
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(14), 0, dp(14))
+        }
+        val popupRef = arrayOfNulls<PopupWindow>(1)
+        items.forEachIndexed { i, (label, action) ->
+            val danger = isDanger(label)
+            if (danger && i > 0 && !isDanger(items[i - 1].first)) {
+                col.addView(View(this).apply {
+                    setBackgroundColor(cOutlineVariant)
+                    layoutParams = LinearLayout.LayoutParams(-1, maxOf(1, dp(1))).apply {
+                        leftMargin = dp(24); rightMargin = dp(24)
+                        topMargin = dp(6); bottomMargin = dp(6)
+                    }
+                })
+            }
+            val tint = if (danger) cError else cOnSurface
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(28), 0, dp(24), 0)
+                layoutParams = LinearLayout.LayoutParams(-1, dp(60))
+                isClickable = true; isFocusable = true
+                setBackgroundResource(android.R.drawable.list_selector_background)
+                setOnClickListener {
+                    popupRef[0]?.dismiss()
+                    action()
+                }
+            }
+            row.addView(ImageView(this).apply {
+                setImageResource(menuIcon(label))
+                imageTintList = ColorStateList.valueOf(tint)
+                layoutParams = LinearLayout.LayoutParams(dp(26), dp(26))
+            })
+            row.addView(text(
+                label,
+                com.google.android.material.R.style.TextAppearance_Material3_TitleMedium,
+                tint
+            ).apply {
+                textSize = 17f
+                setPadding(dp(20), 0, 0, 0)
+                maxLines = 1
+                ellipsize = android.text.TextUtils.TruncateAt.END
+            })
+            col.addView(row)
+        }
+        val cardView = MaterialCardView(this).apply {
+            radius = dp(28).toFloat()
+            cardElevation = dp(10).toFloat()
+            strokeWidth = maxOf(1, dp(1))
+            setStrokeColor(Color.argb(90, 255, 255, 255))
+            // 磨砂玻璃：卡片半透明，透出背后模糊的页面
+            setCardBackgroundColor(Color.argb(
+                205, Color.red(cSurface), Color.green(cSurface), Color.blue(cSurface)))
+            addView(col)
+        }
+        val screenW = resources.displayMetrics.widthPixels
+        val width = minOf(dp(272), screenW - dp(32))
+        val popup = PopupWindow(cardView, width, LinearLayout.LayoutParams.WRAP_CONTENT, true).apply {
+            setBackgroundDrawable(
+                android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+            isOutsideTouchable = true
+            elevation = dp(10).toFloat()
+        }
+        popupRef[0] = popup
+        // Android 12+ 给整个页面加 RenderEffect 模糊，菜单关掉就恢复；
+        // 低版本没有 RenderEffect，只靠卡片半透明兜底
+        if (android.os.Build.VERSION.SDK_INT >= 31 && ::rootView.isInitialized) {
+            rootView.setRenderEffect(
+                android.graphics.RenderEffect.createBlurEffect(
+                    28f, 28f, android.graphics.Shader.TileMode.CLAMP))
+            popup.setOnDismissListener { rootView.setRenderEffect(null) }
+        }
+        // 右对齐三点按钮下方弹出；下方放不下时 PopupWindow 会自己翻到上方
+        popup.showAsDropDown(anchor, anchor.width - width, dp(4))
+        // 从右上角轻轻放大淡入
+        cardView.post {
+            cardView.pivotX = cardView.width.toFloat()
+            cardView.pivotY = 0f
+            cardView.alpha = 0f
+            cardView.scaleX = 0.92f; cardView.scaleY = 0.92f
+            cardView.animate().alpha(1f).scaleX(1f).scaleY(1f)
+                .setDuration(160)
+                .setInterpolator(android.view.animation.DecelerateInterpolator())
+                .start()
+        }
+    }
 
     private fun tagChips(tags: List<String>): ChipGroup = ChipGroup(this).apply {
         setPadding(dp(16), 0, dp(16), 0)
@@ -745,9 +892,36 @@ contactGroups = cg; contactChannels = cc; contactBots = cbots
         pushAnimating = false
     }
 
+    // 子层级（联系人子列表/消息历史/文件夹详情）：顶栏左返回箭头+中间标题，
+    // 右滑屏幕也可返回；页面内不再放黑色返回按钮和大标题
+    private fun inSublevel(): Boolean =
+        openChatId != null || contactsSection != null || openFolderId != null
+
+    private fun goBackStateOnly(): Boolean {
+        return when {
+            openChatId != null -> { openChatId = null; true }
+            contactsSection != null -> { contactsSection = null; true }
+            openFolderId != null -> { openFolderId = null; true }
+            else -> false
+        }
+    }
+
+    private fun goBack(): Boolean {
+        val wasChat = openChatId
+        if (!goBackStateOnly()) return false
+        if (wasChat != null) {
+            tg.closeChatHistory(wasChat)
+            chatMsgs = emptyList()
+        }
+        render()
+        return true
+    }
+
     private fun applyTabState(newTab: Int) {
         tab = newTab
         openFolderId = null
+        openChatId?.let { tg.closeChatHistory(it) }
+        openChatId = null
         contactsSection = null
         folderLimit = 30; contactLimit = 40; fileLimit = 60
         if (tab == 0) filterTag = null
@@ -771,7 +945,7 @@ contactGroups = cg; contactChannels = cc; contactBots = cbots
     // 切标签（胶囊点击）：推挤过渡
     private fun switchTab(newTab: Int, slideDir: Int = 0) {
         if (pushAnimating) return
-        if (newTab == tab && openFolderId == null && contactsSection == null) return
+        if (newTab == tab && openFolderId == null && contactsSection == null && openChatId == null) return
         if (slideDir == 0 || !takeSnapshot()) {
             applyTabState(newTab); render(); return
         }
@@ -806,13 +980,27 @@ contactGroups = cg; contactChannels = cc; contactBots = cbots
                         super.dispatchTouchEvent(cancel)
                         cancel.recycle()
                         // 左滑去下一个（新页从右推入），右滑回上一个；到头停住不循环
+                        // 子层级右滑是返回上一层（旧页被推向右、上层页从左推入）
                         swipeDir = if (dx < 0) 1 else -1
+                        swipeBack = swipeDir < 0 && inSublevel()
                         val idx = tabOrder.indexOf(tab)
                         val next = idx + swipeDir
-                        if (next in tabOrder.indices && takeSnapshot()) {
+                        if (swipeBack && takeSnapshot()) {
                             savedTab = tab
                             savedOpenFolderId = openFolderId
                             savedContactsSection = contactsSection
+                            savedOpenChatId = openChatId
+                            savedOpenChatName = openChatName
+                            savedFilterTag = filterTag
+                            swipeToTab = tab
+                            goBackStateOnly()
+                            render()
+                        } else if (!swipeBack && next in tabOrder.indices && takeSnapshot()) {
+                            savedTab = tab
+                            savedOpenFolderId = openFolderId
+                            savedContactsSection = contactsSection
+                            savedOpenChatId = openChatId
+                            savedOpenChatName = openChatName
                             savedFilterTag = filterTag
                             swipeToTab = tabOrder[next]
                             applyTabState(swipeToTab)
@@ -838,14 +1026,21 @@ contactGroups = cg; contactChannels = cc; contactBots = cbots
                         kotlin.math.abs(dx) > kotlin.math.abs(dy) * 1.5f
                     if (swipeToTab != -1) {
                         val dir = swipeDir
+                        val wasBack = swipeBack
                         animatePush(dir, complete) {
                             if (!complete) {
                                 tab = savedTab
                                 openFolderId = savedOpenFolderId
                                 contactsSection = savedContactsSection
+                                openChatId = savedOpenChatId
+                                openChatName = savedOpenChatName
                                 filterTag = savedFilterTag
                                 render()
+                            } else if (wasBack && savedOpenChatId != null) {
+                                tg.closeChatHistory(savedOpenChatId!!)
+                                chatMsgs = emptyList()
                             }
+                            swipeBack = false
                             swipeToTab = -1
                             clearSnapshot()
                         }
@@ -862,8 +1057,11 @@ contactGroups = cg; contactChannels = cc; contactBots = cbots
                         tab = savedTab
                         openFolderId = savedOpenFolderId
                         contactsSection = savedContactsSection
+                        openChatId = savedOpenChatId
+                        openChatName = savedOpenChatName
                         filterTag = savedFilterTag
                         render()
+                        swipeBack = false
                         swipeToTab = -1
                         clearSnapshot()
                     }
@@ -911,8 +1109,19 @@ contactGroups = cg; contactChannels = cc; contactBots = cbots
             (item.getChildAt(1) as? TextView)?.setTextColor(
                 if (selected) cOnSurface else cOnSurfaceVariant)
         }
+        if (::headerBack.isInitialized) {
+            headerBack.visibility = if (inSublevel()) View.VISIBLE else View.INVISIBLE
+        }
         if (::headerTitle.isInitialized) headerTitle.text = when {
-            openFolderId != null -> "小鹿网盘"
+            openChatId != null -> openChatName.ifBlank { "消息" }
+            contactsSection != null -> when (contactsSection) {
+                "privates" -> "私聊"
+                "groups" -> "群组"
+                "channels" -> "频道"
+                else -> "Bot"
+            }
+            openFolderId != null ->
+                folders.firstOrNull { it.msgId == openFolderId }?.title ?: "文件夹"
             tab == 1 -> "联系人"
             tab == 2 -> "发现"
             tab == 3 -> "设置"
@@ -926,6 +1135,7 @@ contactGroups = cg; contactChannels = cc; contactBots = cbots
         }
         val open = folders.firstOrNull { it.msgId == openFolderId }
         when {
+            openChatId != null && tab == 1 -> renderChatHistory()
             open != null && tab != 3 -> renderFolderDetail(open)
             tab == 0 -> renderFolders()
             tab == 1 -> renderContacts()
@@ -1107,16 +1317,6 @@ contactGroups = cg; contactChannels = cc; contactBots = cbots
     }
 
     private fun renderFolderDetail(f: Folder) {
-        content.addView(MaterialButton(buttonContext(BtnKind.TEXT)).apply {
-            text = "返回文件夹"
-            setIconResource(R.drawable.ic_back)
-            iconGravity = MaterialButton.ICON_GRAVITY_TEXT_START
-            layoutParams = LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dp(8); bottomMargin = dp(4) }
-            setOnClickListener { openFolderId = null; render() }
-        })
-        content.addView(text(
-            f.title, com.google.android.material.R.style.TextAppearance_Material3_HeadlineSmall
-        ).apply { setPadding(dp(16), 0, dp(16), dp(8)) })
         if (f.tags.isNotEmpty()) content.addView(tagChips(f.tags))
         content.addView(text(
             if (f.filesLoaded) "${f.files.size} 个文件" else "读取留言中…",
@@ -1309,7 +1509,10 @@ contactGroups = cg; contactChannels = cc; contactBots = cbots
     }
 
     private fun contactRow(
-        name: String, sub: String, photoPath: String, icon: Int, onClick: () -> Unit
+        name: String, sub: String, photoPath: String, icon: Int,
+        unread: Int = 0,
+        menuItems: List<Pair<String, () -> Unit>>? = null,
+        onClick: () -> Unit
     ): View {
         val cardView = rowCard(onClick)
         val row = LinearLayout(this).apply {
@@ -1337,10 +1540,76 @@ contactGroups = cg; contactChannels = cc; contactBots = cbots
             ellipsize = android.text.TextUtils.TruncateAt.END
         })
         row.addView(col)
-        row.addView(moreButton(listOf("打开" to onClick)))
+        if (unread > 0) {
+            row.addView(TextView(this).apply {
+                text = if (unread > 99) "99+" else unread.toString()
+                setTextColor(Color.WHITE)
+                textSize = 12f
+                gravity = Gravity.CENTER
+                setPadding(dp(7), dp(2), dp(7), dp(2))
+                background = android.graphics.drawable.GradientDrawable().apply {
+                    cornerRadius = dp(10).toFloat()
+                    setColor(Color.rgb(250, 81, 81))
+                }
+                layoutParams = LinearLayout.LayoutParams(-2, -2).apply {
+                    rightMargin = dp(2)
+                }
+            })
+        }
+        row.addView(moreButton(menuItems ?: listOf("打开" to onClick)))
         cardView.addView(row)
         cardView.addView(divider())
         return cardView
+    }
+
+    // 点联系人看消息历史：气泡列表，新消息实时追加，打开即标已读（只收不发）
+    private fun renderChatHistory() {
+        openChatId ?: return
+        if (chatLoading) {
+            content.addView(emptyState(R.drawable.ic_chat, "正在读取消息…"))
+            return
+        }
+        if (chatMsgs.isEmpty()) {
+            content.addView(emptyState(R.drawable.ic_chat, "暂无消息\n对方发消息后这里实时出现"))
+            return
+        }
+        val fmt = java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.CHINA)
+        for (m in chatMsgs) {
+            val bubbleRow = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = if (m.outgoing) Gravity.END else Gravity.START
+                setPadding(dp(16), dp(3), dp(16), dp(3))
+            }
+            if (!m.outgoing && m.senderName.isNotBlank()) {
+                bubbleRow.addView(text(
+                    m.senderName,
+                    com.google.android.material.R.style.TextAppearance_Material3_LabelMedium,
+                    cOnSurfaceVariant
+                ).apply { setPadding(dp(4), 0, dp(4), dp(2)) })
+            }
+            bubbleRow.addView(TextView(this).apply {
+                text = m.text
+                textSize = 16f
+                setTextColor(if (m.outgoing) cOnPrimary else cOnSurface)
+                setPadding(dp(14), dp(9), dp(14), dp(9))
+                maxWidth = (resources.displayMetrics.widthPixels * 0.78f).toInt()
+                background = android.graphics.drawable.GradientDrawable().apply {
+                    cornerRadius = dp(18).toFloat()
+                    setColor(if (m.outgoing) cPrimary else cSurface)
+                    if (!m.outgoing) setStroke(maxOf(1, dp(1)), cOutlineVariant)
+                }
+            })
+            bubbleRow.addView(text(
+                fmt.format(java.util.Date(m.date * 1000L)),
+                com.google.android.material.R.style.TextAppearance_Material3_LabelSmall,
+                cOnSurfaceVariant
+            ).apply { setPadding(dp(4), dp(2), dp(4), 0) })
+            content.addView(bubbleRow)
+        }
+        if (scrollChatBottom) {
+            scrollChatBottom = false
+            pageScroll.post { pageScroll.fullScroll(View.FOCUS_DOWN) }
+        }
     }
 
     private fun renderContacts() {
@@ -1348,13 +1617,36 @@ contactGroups = cg; contactChannels = cc; contactBots = cbots
         if (section == null) {
             // 不在这里自动拉：旧版三类为空时每次 render 都重拉 200 个聊天，无限循环。
             // 登录时已拉一次，手动刷新走下面按钮。
-            content.addView(contactRow("群组", "${contactGroups.size} 个群组", "", R.drawable.ic_contacts) {
+            fun sectionSub(n: Int, unit: String, list: List<ContactEntry>): String {
+                val unread = list.sumOf { it.unreadCount }
+                return "$n $unit" + if (unread > 0) " · $unread 条未读" else ""
+            }
+            content.addView(contactRow(
+                "私聊", sectionSub(contactPrivates.size, "个私聊", contactPrivates),
+                "", R.drawable.ic_contacts,
+                unread = contactPrivates.sumOf { it.unreadCount }
+            ) {
+                contactsSection = "privates"; render()
+            })
+            content.addView(contactRow(
+                "群组", sectionSub(contactGroups.size, "个群组", contactGroups),
+                "", R.drawable.ic_contacts,
+                unread = contactGroups.sumOf { it.unreadCount }
+            ) {
                 contactsSection = "groups"; render()
             })
-            content.addView(contactRow("频道", "${contactChannels.size} 个频道", "", R.drawable.ic_discover) {
+            content.addView(contactRow(
+                "频道", sectionSub(contactChannels.size, "个频道", contactChannels),
+                "", R.drawable.ic_discover,
+                unread = contactChannels.sumOf { it.unreadCount }
+            ) {
                 contactsSection = "channels"; render()
             })
-            content.addView(contactRow("Bot", "${contactBots.size} 个 Bot", "", R.drawable.ic_chat) {
+            content.addView(contactRow(
+                "Bot", sectionSub(contactBots.size, "个 Bot", contactBots),
+                "", R.drawable.ic_chat,
+                unread = contactBots.sumOf { it.unreadCount }
+            ) {
                 contactsSection = "bots"; render()
             })
             // 分类标签保留在联系人页下方
@@ -1370,21 +1662,12 @@ contactGroups = cg; contactChannels = cc; contactBots = cbots
             }
             return
         }
-        content.addView(MaterialButton(buttonContext(BtnKind.TEXT)).apply {
-            text = "返回联系人"
-            setIconResource(R.drawable.ic_back)
-            iconGravity = MaterialButton.ICON_GRAVITY_TEXT_START
-            layoutParams = LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dp(8); bottomMargin = dp(4) }
-            setOnClickListener { contactsSection = null; render() }
-        })
         val (title, list, icon) = when (section) {
+            "privates" -> Triple("私聊", contactPrivates, R.drawable.ic_contacts)
             "groups" -> Triple("群组", contactGroups, R.drawable.ic_contacts)
             "channels" -> Triple("频道", contactChannels, R.drawable.ic_discover)
             else -> Triple("Bot", contactBots, R.drawable.ic_chat)
         }
-        content.addView(text(
-            title, com.google.android.material.R.style.TextAppearance_Material3_HeadlineSmall
-        ).apply { setPadding(dp(16), 0, dp(16), dp(14)) })
         val shown = if (searchQuery.isEmpty()) list else list.filter {
             it.name.contains(searchQuery, true) || it.username.contains(searchQuery, true)
         }
@@ -1404,22 +1687,37 @@ contactGroups = cg; contactChannels = cc; contactBots = cbots
                 tg.download(e.photoFileId, 8)
             }
             val sub = when {
-                e.username.isNotEmpty() -> "@${e.username}"
                 e.chatId == TgClient.CHANNEL_ID -> "小鹿网盘 · 点开看文件夹"
+                e.lastMsgText.isNotBlank() -> e.lastMsgText
+                e.username.isNotEmpty() -> "@${e.username}"
                 e.chatId == TgClient.DISCUSSION_ID -> "小鹿网盘讨论群"
                 else -> ""
             }
-            content.addView(contactRow(e.name.ifBlank { "未命名" }, sub, e.photoPath, icon) {
-                when {
-                    e.chatId == TgClient.CHANNEL_ID -> {
-                        tab = 0; contactsSection = null; openFolderId = null; render()
-                    }
-                    e.username.isNotEmpty() -> openLink("https://t.me/${e.username}")
-                    e.chatId < -1000000000000L ->
-                        openLink("https://t.me/c/${-e.chatId - 1000000000000}")
-                    else -> toast("在 Telegram 里打开")
+            val openChat: () -> Unit = {
+                if (e.chatId == TgClient.CHANNEL_ID) {
+                    tab = 0; contactsSection = null; openFolderId = null; render()
+                } else {
+                    openChatId = e.chatId
+                    openChatName = e.name.ifBlank { "未命名" }
+                    chatMsgs = emptyList(); chatLoading = true
+                    render()
+                    tg.openChatHistory(e.chatId)
                 }
-            })
+            }
+            val tgLink = when {
+                e.username.isNotEmpty() -> "https://t.me/${e.username}"
+                e.chatId < -1000000000000L ->
+                    "https://t.me/c/${-e.chatId - 1000000000000}"
+                else -> ""
+            }
+            val menu = mutableListOf("打开" to openChat)
+            if (tgLink.isNotEmpty()) {
+                menu.add("在 Telegram 打开" to { openLink(tgLink) })
+            }
+            content.addView(contactRow(
+                e.name.ifBlank { "未命名" }, sub, e.photoPath, icon,
+                unread = e.unreadCount, menuItems = menu, onClick = openChat
+            ))
         }
         if (shown.size > contactLimit) content.addView(
             bigButton("显示更多（还有 ${shown.size - contactLimit} 个）", BtnKind.OUTLINED) {

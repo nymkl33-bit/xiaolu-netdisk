@@ -11,8 +11,8 @@ export PATH=$JAVA_HOME/bin:$PATH
 KOTLINC=${KOTLINC_HOME:-$TC/kotlinc}/bin/kotlinc
 BT=$ANDROID_HOME/build-tools/34.0.0
 ANDROID_JAR=$ANDROID_HOME/platforms/android-34/android.jar
-VERSION_CODE=3
-VERSION_NAME=2.0.1
+VERSION_CODE=4
+VERSION_NAME=2.0.2
 OUT=$ROOT/build-manual
 rm -rf "$OUT"
 mkdir -p "$OUT/gen" "$OUT/classes" "$OUT/dex" "$OUT/apk/lib/arm64-v8a" "$OUT/apk/assets"
@@ -55,6 +55,21 @@ echo "== kotlinc + javac =="
 find "$ROOT/app/src/main/java" "$OUT/gen" -name '*.kt' -o -name '*.java' > "$OUT/sources.txt"
 wc -l "$OUT/sources.txt"
 "$KOTLINC" -cp "$ANDROID_JAR" -d "$OUT/classes" @"$OUT/sources.txt" -jvm-target 17 -nowarn
+
+# kotlinc 只读 Java 源码不生成其 class，必须再用 javac 编译 Java 源（TDLib Client/TdApi、R、BuildConfig），
+# 否则 dex 里缺这些类，启动即 NoClassDefFoundError 闪退（v2.0.0/v2.0.1 的 bug）
+echo "== javac (Java sources) =="
+KOTLIN_STDLIB_EARLY=$(dirname "$KOTLINC")/../lib/kotlin-stdlib.jar
+grep '\.java$' "$OUT/sources.txt" > "$OUT/java-sources.txt" || true
+wc -l "$OUT/java-sources.txt"
+"$JAVA_HOME/bin/javac" -encoding UTF-8 -source 17 -target 17 \
+  -cp "$ANDROID_JAR:$OUT/classes:$KOTLIN_STDLIB_EARLY" \
+  -d "$OUT/classes" @"$OUT/java-sources.txt"
+# 校验关键类必须在
+for c in org/drinkless/tdlib/Client.class org/drinkless/tdlib/TdApi.class com/xiaolu/netdisk/BuildConfig.class com/xiaolu/netdisk/R.class; do
+  test -f "$OUT/classes/$c" || { echo "MISSING CLASS: $c"; exit 1; }
+done
+echo "java classes OK: $(find "$OUT/classes/org" -name '*.class' | wc -l) tdlib classes"
 
 echo "== d8 =="
 KOTLIN_STDLIB=$(dirname "$KOTLINC")/../lib/kotlin-stdlib.jar

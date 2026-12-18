@@ -44,6 +44,7 @@ class MainActivity : Activity(), TgClient.Callback {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        installCrashLogger()
         tg = TgClient(this, this)
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; setBackgroundColor(bg)
@@ -97,9 +98,37 @@ class MainActivity : Activity(), TgClient.Callback {
         root.addView(nav)
         setContentView(root)
         render()
-        tg.start()
+        try { tg.start() } catch (e: Throwable) {
+            status.text = "Telegram 启动失败：${e.javaClass.simpleName} ${e.message}"
+            logCrash(e)
+        }
+        lastCrash()?.let { status.text = "上次闪退：$it（详情在设置里）" }
         checkUpdate(false)
     }
+
+
+    // ---------- 崩溃日志：写 filesDir/crash.log，下次打开在设置里可见 ----------
+    private fun installCrashLogger() {
+        val prev = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { t, e ->
+            try { logCrash(e) } catch (_: Throwable) {}
+            prev?.uncaughtException(t, e)
+        }
+    }
+    private fun logCrash(e: Throwable) {
+        try {
+            File(filesDir, "crash.log").writeText(
+                java.util.Date().toString() + "\n" +
+                android.util.Log.getStackTraceString(e).take(4000)
+            )
+        } catch (_: Throwable) {}
+    }
+    private fun crashLogText(): String? = try {
+        File(filesDir, "crash.log").takeIf { it.exists() && it.length() > 0 }
+            ?.readText()?.take(600)
+    } catch (_: Throwable) { null }
+    private fun lastCrash(): String? =
+        crashLogText()?.lines()?.getOrNull(1)?.take(80)
 
     // ---------- TgClient.Callback ----------
     override fun onAuth(state: String, hint: String) {
@@ -452,6 +481,7 @@ class MainActivity : Activity(), TgClient.Callback {
 
     private fun renderSettings() {
         content.addView(infoCard("版本", "v${BuildConfig.VERSION_NAME}（${BuildConfig.VERSION_CODE}）"))
+        crashLogText()?.let { content.addView(infoCard("上次闪退日志", it)) }
         content.addView(infoCard(
             "Telegram 账号",
             if (authState == "READY") "已登录 ${meName.ifBlank { "" }} · 直连频道实时同步"

@@ -151,7 +151,13 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
         if (android.os.Build.VERSION.SDK_INT >= 29) {
             window.isNavigationBarContrastEnforced = false
         }
-        tg = TgClient(this, this)
+        tg = TgClient.obtain(this, this)
+// Activity 重建时从单例恢复已有状态，别把已登录界面打回「登录/正在连接」
+authState = tg.authState; meName = tg.meName; authHint = tg.lastAuthHint
+connState = tg.connState; syncState = tg.syncState
+folders = tg.currentFolders()
+val (cg, cc, cbots) = tg.currentContacts()
+contactGroups = cg; contactChannels = cc; contactBots = cbots
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(color(android.R.attr.colorBackground, Color.WHITE))

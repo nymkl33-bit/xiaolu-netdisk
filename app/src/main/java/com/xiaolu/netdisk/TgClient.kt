@@ -30,7 +30,8 @@ var filesLoading: Boolean = false, var lastFilesMs: Long = 0
 /**
 * TDLib 直连。登录凭证只存在手机本地 filesDir/tdlib，不经任何第三方服务器。
 */
-class TgClient(private val ctx: Context, private val cb: Callback) {
+class TgClient private constructor(private val ctx: Context, cb: Callback) {
+@Volatile private var cb: Callback = cb
 
 interface Callback {
 fun onAuth(state: String, hint: String)
@@ -47,11 +48,21 @@ companion object {
 const val CHANNEL_ID = -1005838467607L
 const val DISCUSSION_ID = -1005700081502L
 private const val API_ID = 2040
+// 进程单例：TDLib 同一数据库目录只能有一个 Client，第二个会报 td.binlog 锁冲突。
+// Activity 重建（旋转/深色模式/字体/分屏）或重复打开时必须复用同一个，只换回调。
+@Volatile private var instance: TgClient? = null
+fun obtain(ctx: Context, cb: Callback): TgClient =
+instance?.also { it.cb = cb } ?: synchronized(this) {
+instance?.also { it.cb = cb }
+?: TgClient(ctx.applicationContext, cb).also { instance = it }
+}
 }
 
 @Volatile var authState: String = "STARTING"
 private set
 @Volatile var meName: String = ""
+private set
+@Volatile var lastAuthHint: String = ""
 private set
 @Volatile var connState: String = "未连接"
 private set
@@ -71,10 +82,22 @@ private set
 
 private var client: Client? = null
 private val foldersById = linkedMapOf<Long, Folder>()
+@Volatile private var cachedGroups: List<ContactEntry> = emptyList()
+@Volatile private var cachedChannels: List<ContactEntry> = emptyList()
+@Volatile private var cachedBots: List<ContactEntry> = emptyList()
+fun currentFolders(): List<Folder> = foldersById.values.sortedByDescending { it.msgId }
+fun currentContacts(): Triple<List<ContactEntry>, List<ContactEntry>, List<ContactEntry>> =
+Triple(cachedGroups, cachedChannels, cachedBots)
 @Volatile private var reloadPending = false
 
 fun start() {
-if (client!= null) return
+synchronized(this) {
+if (client != null) return
+startLocked()
+}
+}
+
+private fun startLocked() {
 try {
 System.loadLibrary("tdjni")
 } catch (e: Throwable) {
@@ -102,10 +125,26 @@ c.send(query) { obj ->
 if (obj is TdApi.Error) {
 if (!quietError) log("${query.javaClass.simpleName} 失败 ${obj.code}: ${obj.message}")
 if (errHandler != null) errHandler(obj)
-else cb.onError(obj.message ?: "Telegram 请求失败 (${obj.code})")
+else cb.onError(friendlyError(obj.message, obj.code))
 } else {
 handler?.invoke(obj)
 }
+}
+}
+
+private fun notifyAuth(state: String, hint: String) {
+lastAuthHint = hint
+cb.onAuth(state, hint)
+}
+
+private fun friendlyError(msg: String?, code: Int): String {
+val m = msg ?: ""
+return when {
+m.contains("Can't lock file") || m.contains("td.binlog") ->
+"Telegram 数据正被占用，请完全退出 App 后重开"
+m.isBlank() -> "Telegram 请求失败（$code），稍后重试"
+m.any { it in '\u4e00'..'\u9fff' } -> m
+else -> "Telegram 请求失败（$code），稍后重试"
 }
 }
 
@@ -253,7 +292,7 @@ pushNetworkType()
 applySavedProxy()
 }
 is TdApi.AuthorizationStateWaitPhoneNumber -> {
-authState = "WAIT_PHONE"; applySavedProxy(); cb.onAuth(authState, "")
+authState = "WAIT_PHONE"; applySavedProxy(); notifyAuth(authState, "")
 }
 is TdApi.AuthorizationStateWaitCode -> {
 authState = "WAIT_CODE"
@@ -264,21 +303,21 @@ is TdApi.AuthenticationCodeTypeSms -> "验证码已发短信"
 is TdApi.AuthenticationCodeTypeCall -> "验证码将通过电话告知"
 else -> "请输入验证码"
 }
-cb.onAuth(authState, where)
+notifyAuth(authState, where)
 }
 is TdApi.AuthorizationStateWaitPassword -> {
 authState = "WAIT_PASSWORD"
-cb.onAuth(authState, state.passwordHint?: "")
+notifyAuth(authState, state.passwordHint?: "")
 }
 is TdApi.AuthorizationStateWaitRegistration -> {
-authState = "WAIT_REGISTRATION"; cb.onAuth(authState, "")
+authState = "WAIT_REGISTRATION"; notifyAuth(authState, "")
 }
 is TdApi.AuthorizationStateWaitEmailAddress,
 is TdApi.AuthorizationStateWaitEmailCode,
 is TdApi.AuthorizationStateWaitOtherDeviceConfirmation,
 is TdApi.AuthorizationStateWaitPremiumPurchase -> {
 authState = "WAIT_OTHER"
-cb.onAuth(authState, "这个账号需要额外验证，先在官方 Telegram 里登录一次再回来")
+notifyAuth(authState, "这个账号需要额外验证，先在官方 Telegram 里登录一次再回来")
 }
 is TdApi.AuthorizationStateReady -> {
 authState = "READY"
@@ -293,23 +332,23 @@ if (!u.usernames?.activeUsernames.isNullOrEmpty()) {
 meName += " @${u.usernames.activeUsernames[0]}"
 }
 }
-cb.onAuth("READY", meName)
+notifyAuth("READY", meName)
 }
 send(TdApi.SetOption("ignore_inline_thumbnails", TdApi.OptionValueBoolean(true)), {}, {}, quietError = true)
 send(TdApi.SetOption("disable_animated_emoji", TdApi.OptionValueBoolean(true)), {}, {}, quietError = true)
 loadFolders()
 }
 is TdApi.AuthorizationStateLoggingOut -> {
-authState = "LOGGING_OUT"; cb.onAuth(authState, "")
+authState = "LOGGING_OUT"; notifyAuth(authState, "")
 }
 is TdApi.AuthorizationStateClosing -> {
-authState = "CLOSING"; cb.onAuth(authState, "")
+authState = "CLOSING"; notifyAuth(authState, "")
 }
 is TdApi.AuthorizationStateClosed -> {
-authState = "CLOSED"; client = null; cb.onAuth(authState, "")
+authState = "CLOSED"; client = null; notifyAuth(authState, "")
 }
 else -> {
-authState = "WAIT_OTHER"; cb.onAuth(authState, state.javaClass.simpleName)
+authState = "WAIT_OTHER"; notifyAuth(authState, state.javaClass.simpleName)
 }
 }
 }
@@ -353,16 +392,16 @@ if (exist != null) {
 send(TdApi.EnableProxy(exist.id), {
 log("代理已启用 $host:$port")
 cb.onConnection(connState)
-}, { e -> cb.onError("代理启用失败：${e.message}") })
+}, { e -> cb.onError("代理启用失败，检查代理软件开没开") })
 } else {
 send(TdApi.AddProxy(proxy, true, "xiaolu"), {
 log("代理已添加并启用 $host:$port")
-}, { e -> cb.onError("代理添加失败：${e.message}") })
+}, { e -> cb.onError("代理添加失败，检查地址和端口") })
 }
 }, {
 send(TdApi.AddProxy(proxy, true, "xiaolu"), {
 log("代理已添加并启用 $host:$port")
-}, { e -> cb.onError("代理添加失败：${e.message}") })
+}, { e -> cb.onError("代理添加失败，检查地址和端口") })
 })
 }
 
@@ -383,7 +422,7 @@ cb.onSync("代理通，延迟 ${String.format("%.2f", sec)} 秒")
 },
 { e ->
 log("代理测速失败 $host:$port ${e.message}")
-cb.onSync("代理不通：${e.message}。检查代理软件开没开、端口对不对")
+cb.onSync("代理不通。检查代理软件开没开、端口对不对")
 }
 )
 }
@@ -421,6 +460,7 @@ val bots = mutableListOf<ContactEntry>()
 if (ids.isEmpty()) {
 contactsLoading = false
 contactsLoadedOnce = true
+cachedGroups = groups; cachedChannels = channels; cachedBots = bots
 cb.onContacts(groups, channels, bots)
 return@send
 }
@@ -430,6 +470,7 @@ if (--remaining == 0) {
 contactsLoading = false
 contactsLoadedOnce = true
 log("联系人归档：群组 ${groups.size} 频道 ${channels.size} Bot ${bots.size}（聊天总数 ${ids.size}）")
+cachedGroups = groups; cachedChannels = channels; cachedBots = bots
 cb.onContacts(groups, channels, bots)
 }
 }
@@ -636,7 +677,7 @@ else fetchThread(folder, msgs.last().id, acc, quiet)
 log("拉留言失败 folder=${folder.msgId} ${e.code} ${e.message}")
 folder.filesLoading = false
 folder.filesLoaded = true
-if (!quiet) cb.onError("留言读取失败：${e.message}，连接状态 $connState，点文件夹重试")
+if (!quiet) cb.onError("留言读取失败，连接状态 $connState，点文件夹重试")
 cb.onFiles(folder)
 })
 }

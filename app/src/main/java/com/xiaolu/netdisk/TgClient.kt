@@ -52,6 +52,10 @@ private set
 private set
 @Volatile private var syncGen = 0
 @Volatile private var syncDoneGen = 0
+@Volatile private var syncInProgress = false
+@Volatile private var lastSyncStartMs = 0L
+@Volatile private var lastLogMsg = ""
+@Volatile private var lastLogMs = 0L
 
 private var client: Client? = null
 private val foldersById = linkedMapOf<Long, Folder>()
@@ -76,14 +80,15 @@ send(query, handler, null)
 private fun send(
 query: TdApi.Function<*>,
 handler: ((Any?) -> Unit)?,
-errHandler: ((TdApi.Error) -> Unit)?
+errHandler: ((TdApi.Error) -> Unit)?,
+quietError: Boolean = false
 ) {
 val c = client ?: run {
 errHandler?.invoke(TdApi.Error(0, "TDLib 未启动")); return
 }
 c.send(query) { obj ->
 if (obj is TdApi.Error) {
-log("${query.javaClass.simpleName} 失败 ${obj.code}: ${obj.message}")
+if (!quietError) log("${query.javaClass.simpleName} 失败 ${obj.code}: ${obj.message}")
 if (errHandler != null) errHandler(obj)
 else cb.onError(obj.message ?: "Telegram 请求失败 (${obj.code})")
 } else {
@@ -93,6 +98,10 @@ handler?.invoke(obj)
 }
 
 fun log(msg: String) {
+// 相同日志 10 秒内只记一次，防重试刷屏把有用日志顶掉
+val nowMs = System.currentTimeMillis()
+if (msg == lastLogMsg && nowMs - lastLogMs < 10000) return
+lastLogMsg = msg; lastLogMs = nowMs
 try {
 val f = File(ctx.filesDir, "net.log")
 val line = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.CHINA)
@@ -175,9 +184,21 @@ if ((chatId == CHANNEL_ID || chatId == DISCUSSION_ID) && authState == "READY") {
 scheduleReload()
 }
 }
-is TdApi.UpdateMessageContent, is TdApi.UpdateMessageEdited,
-is TdApi.UpdateDeleteMessages, is TdApi.UpdateChatLastMessage -> {
-if (authState == "READY") scheduleReload()
+is TdApi.UpdateMessageContent -> {
+if (authState == "READY" &&
+(obj.chatId == CHANNEL_ID || obj.chatId == DISCUSSION_ID)) scheduleReload()
+}
+is TdApi.UpdateMessageEdited -> {
+if (authState == "READY" &&
+(obj.chatId == CHANNEL_ID || obj.chatId == DISCUSSION_ID)) scheduleReload()
+}
+is TdApi.UpdateDeleteMessages -> {
+if (authState == "READY" &&
+(obj.chatId == CHANNEL_ID || obj.chatId == DISCUSSION_ID)) scheduleReload()
+}
+is TdApi.UpdateChatLastMessage -> {
+if (authState == "READY" &&
+(obj.chatId == CHANNEL_ID || obj.chatId == DISCUSSION_ID)) scheduleReload()
 }
 is TdApi.UpdateFile -> {
 val f = obj.file
@@ -194,7 +215,7 @@ private fun scheduleReload() {
 if (reloadPending) return
 reloadPending = true
 Thread {
-Thread.sleep(1500)
+Thread.sleep(3000)
 reloadPending = false
 if (authState == "READY") loadFolders()
 }.start()
@@ -369,6 +390,12 @@ if (authState != "READY") {
 cb.onSync("还没登录 Telegram（$authState），连接状态：$connState")
 return
 }
+// 已有同步在跑就别再开新一轮（旧版更新事件每2秒触发一轮，gen 刷屏还互相打架）
+if (syncInProgress) return
+val nowMs = System.currentTimeMillis()
+if (nowMs - lastSyncStartMs < 8000) return
+lastSyncStartMs = nowMs
+syncInProgress = true
 val gen = ++syncGen
 syncState = "正在同步频道…（连接：$connState，网络：${networkDesc()}）"
 cb.onSync(syncState)
@@ -377,6 +404,7 @@ log("开始同步频道 gen=$gen 连接=$connState 网络=${networkDesc()} 代�
 Thread {
 Thread.sleep(20000)
 if (syncDoneGen < gen && syncGen == gen) {
+syncInProgress = false
 syncState = "同步超时（已等20秒）：连接状态「$connState」，手机网络 ${networkDesc()}，" +
 "代理 ${proxyDesc()}。VPN 要开全局或把本 App 加进分应用代理；" +
 "或在设置填 SOCKS5 代理（127.0.0.1 + 代理软件的 SOCKS5 端口）。点刷新重试"
@@ -388,19 +416,24 @@ loadFoldersAttempt(gen, 1)
 }
 
 private fun loadFoldersAttempt(gen: Int, attempt: Int) {
-// 旧版死等 GetChats/GetChat 成功，任一报错链就断了、界面永远同步中。
-// 现在每一步报错都继续往下走，最后以 GetChatHistory 为准，失败自动重试。
+// LoadChats 返回 404 Not Found 是 TDLib 的正常信号：聊天列表已全部加载完，
+// 不是失败（Guo v2.0.3 日志就是这个，网络其实已连接）。当成功处理、静默，
+// 继续 GetChat 频道拉历史；其它错误也继续，以 GetChatHistory 为准。
 send(TdApi.LoadChats(TdApi.ChatListMain(), 100), {
+getChannelThenHistory(gen, attempt)
+}, { e ->
+if (e.code != 404) log("LoadChats ${e.code} ${e.message}（继续）")
+getChannelThenHistory(gen, attempt)
+}, quietError = true)
+}
+
+private fun getChannelThenHistory(gen: Int, attempt: Int) {
 send(TdApi.GetChat(CHANNEL_ID), {
 fetchHistory(gen, attempt, 0, mutableListOf())
-}, {
-log("GetChat 频道失败（继续拉历史）：${it.message}")
+}, { e ->
+log("GetChat 频道 ${e.code} ${e.message}（继续拉历史）")
 fetchHistory(gen, attempt, 0, mutableListOf())
-})
-}, {
-log("LoadChats 失败（继续）：${it.message}")
-fetchHistory(gen, attempt, 0, mutableListOf())
-})
+}, quietError = true)
 }
 
 private fun retryOrFail(gen: Int, attempt: Int, why: String) {
@@ -409,11 +442,12 @@ if (attempt < 3) {
 syncState = "同步第 $attempt 次没成功（$why），自动重试…连接：$connState"
 cb.onSync(syncState)
 Thread {
-Thread.sleep(2000L * attempt)
+Thread.sleep(5000L * attempt)
 if (gen == syncGen && authState == "READY") loadFoldersAttempt(gen, attempt + 1)
 }.start()
 } else {
 syncDoneGen = gen
+syncInProgress = false
 syncState = "同步失败：$why。连接状态「$connState」，手机网络 ${networkDesc()}，" +
 "代理 ${proxyDesc()}。检查 VPN 是否覆盖本 App，或设置里填 SOCKS5 代理后点刷新"
 log("同步失败 gen=$gen $why")
@@ -431,6 +465,7 @@ if (msgs.isEmpty()) {
 if (acc.isEmpty() && attempt < 3) retryOrFail(gen, attempt, "频道历史为空，聊天可能还没加载")
 else {
 syncDoneGen = gen
+syncInProgress = false
 finishFolders(acc)
 }
 return@send
@@ -438,10 +473,14 @@ return@send
 acc.addAll(msgs)
 if (msgs.size < 100 || acc.size >= 500) {
 syncDoneGen = gen
+syncInProgress = false
+log("频道历史拉到 ${acc.size} 条")
 finishFolders(acc)
 } else fetchHistory(gen, attempt, msgs.last().id, acc)
 }, { e ->
-retryOrFail(gen, attempt, "拉频道历史失败 ${e.code} ${e.message}")
+val hint = if (e.code == 404)
+"（频道找不到：登录的账号可能不在私密频道「小鹿网盘」里，要用建频道的那个账号登录）" else ""
+retryOrFail(gen, attempt, "拉频道历史失败 ${e.code} ${e.message}$hint")
 })
 }
 

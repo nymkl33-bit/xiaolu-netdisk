@@ -52,6 +52,13 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
     private var suppressNav = false
     private var folders: List<Folder> = emptyList()
     private var tab = 0
+    private var prevNavTab = 0
+    // 左右滑切标签：顺序按底部胶囊视觉从左到右（聊天/联系人/设置/发现圆钮）
+    private val tabOrder = listOf(0, 1, 3, 2)
+    private var touchDownX = 0f
+    private var touchDownY = 0f
+    private var touchDownMs = 0L
+    private var swipeConsuming = false
     private var filterTag: String? = null
     private var openFolderId: Long? = null
     private lateinit var tg: TgClient
@@ -138,6 +145,12 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         installCrashLogger()
+        // 系统导航栏与页面底色一致，避免胶囊下面横一条白条挡住胶囊；
+        // 关掉系统给导航栏加的对比度衬底（手势条区域会被刷成另一块颜色）
+        window.navigationBarColor = color(android.R.attr.colorBackground, Color.WHITE)
+        if (android.os.Build.VERSION.SDK_INT >= 29) {
+            window.isNavigationBarContrastEnforced = false
+        }
         tg = TgClient(this, this)
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -235,12 +248,17 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
         // 底部导航：Muse 悬浮胶囊白底，图标+文字，选中项灰色胶囊底
         val navWrap = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(dp(18), dp(6), dp(18), dp(16))
+            // 不裁剪子视图：胶囊阴影和选中跳动动画不被切掉
+            clipChildren = false
+            clipToPadding = false
+            setPadding(dp(18), dp(10), dp(18), dp(16))
             setBackgroundColor(color(android.R.attr.colorBackground, Color.WHITE))
         }
         nav = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            clipChildren = false
+            clipToPadding = false
             setPadding(dp(8), dp(8), dp(8), dp(8))
             background = android.graphics.drawable.GradientDrawable().apply {
                 cornerRadius = dp(32).toFloat()
@@ -626,11 +644,103 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
         }
     }
 
+    // 切换标签时新选中项跳一下：上弹 + 放大回落（带过冲），只在 tab 真变化时播，
+    // render 因同步/头像回调频繁重跑不会反复跳
+    private fun bounceNavItem(item: View) {
+        item.animate().cancel()
+        item.scaleX = 1f; item.scaleY = 1f; item.translationY = 0f
+        val up = -dp(7).toFloat()
+        android.animation.ObjectAnimator.ofFloat(item, "translationY", 0f, up, 0f).apply {
+            duration = 420
+            interpolator = android.view.animation.OvershootInterpolator(2.2f)
+            start()
+        }
+        android.animation.ObjectAnimator.ofFloat(item, "scaleX", 1f, 1.14f, 0.97f, 1f).apply {
+            duration = 420
+            interpolator = android.view.animation.OvershootInterpolator(2.2f)
+            start()
+        }
+        android.animation.ObjectAnimator.ofFloat(item, "scaleY", 1f, 1.14f, 0.97f, 1f).apply {
+            duration = 420
+            interpolator = android.view.animation.OvershootInterpolator(2.2f)
+            start()
+        }
+    }
+
+    // 切标签（胶囊点击与左右滑共用）：重置子页面状态，render 里胶囊选中项跳动联动
+    private fun switchTab(newTab: Int, slideDir: Int = 0) {
+        if (newTab == tab && openFolderId == null && contactsSection == null) return
+        tab = newTab
+        openFolderId = null
+        contactsSection = null
+        folderLimit = 30; contactLimit = 40; fileLimit = 60
+        if (tab == 0) filterTag = null
+        render()
+        if (slideDir != 0 && ::content.isInitialized) {
+            content.animate().cancel()
+            content.translationX = slideDir * dp(48).toFloat()
+            content.alpha = 0.35f
+            content.animate().translationX(0f).alpha(1f).setDuration(260)
+                .setInterpolator(android.view.animation.DecelerateInterpolator()).start()
+        }
+    }
+
+    // 左右滑切换标签页：横向位移明显大于纵向才判定，判定后给子视图发 CANCEL
+    // 并吞掉后续事件，避免滑的同时误点行/误滚列表；纵向滚动不受影响
+    override fun dispatchTouchEvent(ev: android.view.MotionEvent): Boolean {
+        when (ev.actionMasked) {
+            android.view.MotionEvent.ACTION_DOWN -> {
+                touchDownX = ev.x; touchDownY = ev.y
+                touchDownMs = ev.eventTime
+                swipeConsuming = false
+            }
+            android.view.MotionEvent.ACTION_MOVE -> {
+                if (!swipeConsuming) {
+                    val dx = ev.x - touchDownX
+                    val dy = ev.y - touchDownY
+                    if (kotlin.math.abs(dx) > dp(28) &&
+                        kotlin.math.abs(dx) > kotlin.math.abs(dy) * 1.8f) {
+                        swipeConsuming = true
+                        val cancel = android.view.MotionEvent.obtain(ev).apply {
+                            action = android.view.MotionEvent.ACTION_CANCEL
+                        }
+                        super.dispatchTouchEvent(cancel)
+                        cancel.recycle()
+                        return true
+                    }
+                } else return true
+            }
+            android.view.MotionEvent.ACTION_UP -> {
+                if (swipeConsuming) {
+                    swipeConsuming = false
+                    val dx = ev.x - touchDownX
+                    val dy = ev.y - touchDownY
+                    if (kotlin.math.abs(dx) > dp(64) &&
+                        kotlin.math.abs(dx) > kotlin.math.abs(dy) * 1.5f &&
+                        ev.eventTime - touchDownMs < 800) {
+                        val idx = tabOrder.indexOf(tab)
+                        // 左滑去下一个，右滑回上一个；到头停住不循环
+                        val next = if (dx < 0) idx + 1 else idx - 1
+                        if (next in tabOrder.indices) {
+                            switchTab(tabOrder[next], if (dx < 0) 1 else -1)
+                        }
+                    }
+                    return true
+                }
+            }
+            android.view.MotionEvent.ACTION_CANCEL -> swipeConsuming = false
+        }
+        return super.dispatchTouchEvent(ev)
+    }
+
     private fun renderInternal() {
         suppressNav = true
         val navTabOf = listOf(0, 1, 3, 2)
+        val tabChanged = tab != prevNavTab
+        prevNavTab = tab
         navItems.forEachIndexed { i, item ->
             val selected = navTabOf.getOrElse(i) { i } == tab
+            if (selected && tabChanged) bounceNavItem(item)
             item.background = when {
                 i == 3 -> android.graphics.drawable.GradientDrawable().apply {
                     shape = android.graphics.drawable.GradientDrawable.OVAL

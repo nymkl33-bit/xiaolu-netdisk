@@ -11,11 +11,17 @@ android {
         applicationId = "com.xiaolu.netdisk"
         minSdk = 24
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "2.0.0"
     }
 
     buildFeatures { buildConfig = true }
+
+    ndk { abiFilters += "arm64-v8a" }
+
+    packaging {
+        jniLibs { useLegacyPackaging = true }
+    }
 
     buildTypes {
         release {
@@ -37,5 +43,5 @@ android {
 }
 
 dependencies {
-    implementation("androidx.core:core-ktx:1.13.1")
+    // 无第三方依赖：TDLib 原生库在 jniLibs，Java 接口在源码 org.drinkless.tdlib
 }

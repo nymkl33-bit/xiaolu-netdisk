@@ -10,29 +10,31 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.text.InputType
 import android.view.Gravity
 import android.view.View
 import android.widget.*
-import androidx.core.content.FileProvider
 import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 
-data class TgFile(val id: Int, val name: String, val size: Long, val duration: Int, val kind: String, val link: String)
-data class Folder(val id: Int, val title: String, val tags: List<String>, val desc: String, val cover: String, val files: List<TgFile>)
-
-class MainActivity : Activity() {
+class MainActivity : Activity(), TgClient.Callback {
     private val repo = "nymkl33-bit/xiaolu-netdisk"
-    private val indexUrl = "https://raw.githubusercontent.com/$repo/main/data/index.json"
-    private val rawBase = "https://raw.githubusercontent.com/$repo/main/data/"
     private val ui = Handler(Looper.getMainLooper())
     private lateinit var content: LinearLayout
     private lateinit var status: TextView
+    private lateinit var refreshBtn: Button
     private var folders: List<Folder> = emptyList()
     private var tab = 0
     private var filterTag: String? = null
+    private var openFolderId: Long? = null
     private lateinit var navBtns: List<Button>
+    private lateinit var tg: TgClient
+    private var authState = "STARTING"
+    private var authHint = ""
+    private var connState = ""
+    private var meName = ""
 
     private val bg = Color.parseColor("#F4F5F7")
     private val card = Color.WHITE
@@ -42,6 +44,7 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        tg = TgClient(this, this)
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; setBackgroundColor(bg)
         }
@@ -54,13 +57,18 @@ class MainActivity : Activity() {
             typeface = Typeface.DEFAULT_BOLD
             layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
         })
-        header.addView(Button(this).apply {
+        refreshBtn = Button(this).apply {
             text = "刷新"; setTextColor(accent); background = pill(Color.parseColor("#E3F3FD"))
-            setOnClickListener { loadIndex(true) }
-        })
+            setOnClickListener {
+                if (authState == "READY") { status.text = "正在同步频道…"; tg.loadFolders() }
+                else toast("先登录 Telegram")
+            }
+        }
+        header.addView(refreshBtn)
         root.addView(header)
         status = TextView(this).apply {
             textSize = 13f; setTextColor(sub); setPadding(dp(18), 0, dp(18), dp(8))
+            text = "正在连接 Telegram…"
         }
         root.addView(status)
         val scroll = ScrollView(this).apply {
@@ -79,15 +87,91 @@ class MainActivity : Activity() {
             Button(this).apply {
                 text = label; textSize = 16f
                 layoutParams = LinearLayout.LayoutParams(0, dp(52), 1f)
-                setOnClickListener { tab = i; if (i == 0) filterTag = null; render() }
+                setOnClickListener {
+                    tab = i; openFolderId = null
+                    if (i == 0) filterTag = null
+                    render()
+                }
             }.also { nav.addView(it) }
         }
         root.addView(nav)
         setContentView(root)
-        loadIndex(false)
+        render()
+        tg.start()
         checkUpdate(false)
     }
 
+    // ---------- TgClient.Callback ----------
+    override fun onAuth(state: String, hint: String) {
+        ui.post {
+            authState = state
+            if (state == "READY") meName = hint else authHint = hint
+            status.text = when (state) {
+                "READY" -> "已登录${if (meName.isNotBlank()) " $meName" else ""} · 直连频道同步中…"
+                "WAIT_PHONE" -> "登录 Telegram 后直连小鹿网盘频道"
+                "WAIT_CODE" -> hint.ifBlank { "请输入验证码" }
+                "WAIT_PASSWORD" -> "请输入两步验证密码"
+                else -> connState.ifBlank { "Telegram 状态：$state" }
+            }
+            if (state == "CLOSED") {
+                folders = emptyList(); openFolderId = null
+                tg.start()
+            }
+            render()
+        }
+    }
+
+    override fun onFolders(folders: List<Folder>) {
+        ui.post {
+            this.folders = folders
+            status.text = "小鹿网盘频道 · ${folders.size} 个文件夹 · 实时同步"
+            render()
+        }
+    }
+
+    override fun onFiles(folder: Folder) {
+        ui.post {
+            status.text = "小鹿网盘频道 · ${folders.size} 个文件夹 · 实时同步"
+            render()
+        }
+    }
+
+    override fun onFile(fileId: Int, path: String, downloaded: Long, size: Long, completed: Boolean) {
+        ui.post {
+            var changed = false
+            for (f in folders) {
+                if (f.coverFileId == fileId && completed && path.isNotEmpty()) {
+                    f.coverPath = path; changed = true
+                }
+                for (file in f.files) {
+                    if (file.fileId == fileId) {
+                        file.downloaded = downloaded
+                        if (completed && path.isNotEmpty()) {
+                            file.localPath = path; file.downloading = false
+                        }
+                        changed = true
+                    }
+                }
+            }
+            if (changed) render()
+        }
+    }
+
+    override fun onError(msg: String) {
+        ui.post {
+            status.text = msg
+            toast(msg)
+        }
+    }
+
+    override fun onConnection(state: String) {
+        ui.post {
+            connState = state
+            if (authState != "READY") status.text = "Telegram $state"
+        }
+    }
+
+    // ---------- UI ----------
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
     private fun pill(c: Int) = GradientDrawable().apply {
         setColor(c); cornerRadius = dp(16).toFloat()
@@ -96,73 +180,101 @@ class MainActivity : Activity() {
         setColor(card); cornerRadius = dp(14).toFloat()
     }
 
-    private fun httpGet(url: String): String {
-        val conn = URL(url).openConnection() as HttpURLConnection
-        conn.connectTimeout = 15000; conn.readTimeout = 20000
-        conn.setRequestProperty("User-Agent", "XiaoluNetdisk/${BuildConfig.VERSION_NAME}")
-        conn.setRequestProperty("Accept", "application/vnd.github+json")
-        return conn.inputStream.bufferedReader().use { it.readText() }
-    }
-
-    private fun loadIndex(manual: Boolean) {
-        status.text = "正在同步频道索引…"
-        Thread {
-            var json: String? = null
-            try { json = httpGet(indexUrl + "?t=" + System.currentTimeMillis()) } catch (e: Exception) { }
-            if (json == null) {
-                val cache = File(filesDir, "index.json")
-                json = if (cache.exists()) cache.readText()
-                       else assets.open("index.json").bufferedReader().use { it.readText() }
-                ui.post { status.text = "网络不通，显示本地缓存" }
-            } else {
-                File(filesDir, "index.json").writeText(json)
-                ui.post { status.text = "已同步 · ${folders.size} 个文件夹" }
-            }
-            try {
-                folders = parseIndex(json)
-                ui.post {
-                    status.text = "小鹿网盘频道 · ${folders.size} 个文件夹"
-                    render()
-                    if (manual) toast("已刷新")
-                }
-            } catch (e: Exception) {
-                ui.post { status.text = "索引解析失败：${e.message}" }
-            }
-        }.start()
-    }
-
-    private fun parseIndex(json: String): List<Folder> {
-        val arr = JSONObject(json).getJSONArray("folders")
-        val out = mutableListOf<Folder>()
-        for (i in 0 until arr.length()) {
-            val f = arr.getJSONObject(i)
-            val tags = mutableListOf<String>()
-            val ta = f.optJSONArray("tags")
-            if (ta != null) for (j in 0 until ta.length()) tags.add(ta.getString(j))
-            val files = mutableListOf<TgFile>()
-            val fa = f.optJSONArray("files")
-            if (fa != null) for (j in 0 until fa.length()) {
-                val x = fa.getJSONObject(j)
-                files.add(TgFile(x.optInt("id"), x.optString("name"), x.optLong("size"),
-                    x.optInt("duration"), x.optString("kind"), x.optString("link")))
-            }
-            out.add(Folder(f.optInt("id"), f.optString("title"), tags,
-                f.optString("desc"), f.optString("cover"), files))
-        }
-        return out
-    }
-
     private fun render() {
+        if (!::content.isInitialized) return
         navBtns.forEachIndexed { i, b ->
             b.setTextColor(if (i == tab) Color.WHITE else sub)
             b.background = pill(if (i == tab) accent else Color.parseColor("#EEF0F3"))
         }
         content.removeAllViews()
-        when (tab) {
-            0 -> renderFolders()
-            1 -> renderTags()
+        if (authState != "READY" && tab != 2) {
+            renderLogin()
+            return
+        }
+        val open = folders.firstOrNull { it.msgId == openFolderId }
+        when {
+            tab == 0 && open != null -> renderFolderDetail(open)
+            tab == 0 -> renderFolders()
+            tab == 1 -> renderTags()
             else -> renderSettings()
         }
+    }
+
+    private fun input(hint: String, type: Int = InputType.TYPE_CLASS_TEXT): EditText =
+        EditText(this).apply {
+            this.hint = hint; textSize = 17f; setTextColor(ink)
+            inputType = type; background = cardBg()
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) }
+        }
+
+    private fun bigButton(text: String, primary: Boolean = true, onClick: () -> Unit) =
+        Button(this).apply {
+            this.text = text; textSize = 17f
+            setTextColor(if (primary) Color.WHITE else ink)
+            background = pill(if (primary) accent else Color.parseColor("#EEF0F3"))
+            layoutParams = LinearLayout.LayoutParams(-1, dp(56)).apply { bottomMargin = dp(12) }
+            setOnClickListener { onClick() }
+        }
+
+    private fun renderLogin() {
+        content.addView(TextView(this).apply {
+            text = "登录 Telegram"; textSize = 22f; setTextColor(ink)
+            typeface = Typeface.DEFAULT_BOLD; setPadding(dp(4), dp(8), 0, dp(6))
+        })
+        content.addView(TextView(this).apply {
+            text = "登录后直连「小鹿网盘」频道，频道发新文件夹这里实时出现。账号凭证只存在这台手机里。"
+            textSize = 14f; setTextColor(sub); setPadding(dp(4), 0, dp(4), dp(16))
+        })
+        when (authState) {
+            "WAIT_PHONE" -> {
+                val phone = input("手机号，带区号如 +8613800000000", InputType.TYPE_CLASS_PHONE)
+                content.addView(phone)
+                content.addView(bigButton("发送验证码") {
+                    val p = phone.text.toString().trim().replace(" ", "")
+                    if (p.length < 8) toast("手机号不对，带上 +86")
+                    else { status.text = "正在发送验证码…"; tg.setPhone(p) }
+                })
+            }
+            "WAIT_CODE" -> {
+                if (authHint.isNotBlank()) content.addView(TextView(this).apply {
+                    text = authHint; textSize = 14f; setTextColor(accent)
+                    setPadding(dp(4), 0, 0, dp(12))
+                })
+                val code = input("验证码", InputType.TYPE_CLASS_NUMBER)
+                content.addView(code)
+                content.addView(bigButton("登录") {
+                    val c = code.text.toString().trim()
+                    if (c.isBlank()) toast("填验证码") else tg.checkCode(c)
+                })
+                content.addView(bigButton("重新发送验证码", false) { tg.resendCode() })
+            }
+            "WAIT_PASSWORD" -> {
+                val pw = input(
+                    if (authHint.isNotBlank()) "两步验证密码（提示：$authHint）" else "两步验证密码",
+                    InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                )
+                content.addView(pw)
+                content.addView(bigButton("确认") { tg.checkPassword(pw.text.toString()) })
+            }
+            "WAIT_REGISTRATION" -> {
+                val first = input("名字")
+                val last = input("姓氏（可空）")
+                content.addView(first); content.addView(last)
+                content.addView(bigButton("完成注册") {
+                    tg.register(first.text.toString().trim(), last.text.toString().trim())
+                })
+            }
+            else -> {
+                content.addView(emptyText(
+                    if (authHint.isNotBlank()) authHint else "正在连接 Telegram…\n连不上就去设置里填代理"
+                ))
+            }
+        }
+        content.addView(TextView(this).apply {
+            text = "连不上？点下面「设置」填 SOCKS5 代理，或者先开手机上的代理软件 VPN 模式。"
+            textSize = 13f; setTextColor(sub); setPadding(dp(4), dp(10), dp(4), 0)
+        })
     }
 
     private fun renderFolders() {
@@ -172,7 +284,7 @@ class MainActivity : Activity() {
             setPadding(dp(4), dp(2), 0, dp(10))
         })
         if (list.isEmpty()) {
-            content.addView(emptyText("还没有文件夹\n去频道发一条封面+标题+标签，这里就会出现"))
+            content.addView(emptyText("还没有文件夹\n去频道发一条封面+标题+标签，这里实时出现"))
             return
         }
         for (f in list) content.addView(folderCard(f))
@@ -184,15 +296,21 @@ class MainActivity : Activity() {
             setPadding(dp(12), dp(12), dp(12), dp(12))
             layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) }
             isClickable = true
-            setOnClickListener { openFolder(f) }
+            setOnClickListener {
+                openFolderId = f.msgId
+                tg.loadFiles(f)
+                render()
+            }
         }
         val img = ImageView(this).apply {
             layoutParams = LinearLayout.LayoutParams(dp(84), dp(112))
             scaleType = ImageView.ScaleType.CENTER_CROP
             background = pill(Color.parseColor("#E3F3FD"))
         }
+        if (f.coverPath.isNotEmpty()) {
+            BitmapFactory.decodeFile(f.coverPath)?.let { img.setImageBitmap(it) }
+        }
         row.addView(img)
-        if (f.cover.isNotEmpty()) loadCover(f.cover, img)
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(14), dp(2), 0, 0)
@@ -206,52 +324,44 @@ class MainActivity : Activity() {
             textSize = 14f; setTextColor(accent); setPadding(0, dp(6), 0, 0)
         })
         col.addView(TextView(this).apply {
-            text = "${f.files.size} 个文件"; textSize = 14f; setTextColor(sub)
-            setPadding(0, dp(8), 0, 0)
+            text = if (f.filesLoaded) "${f.files.size} 个文件" else "读取留言中…"
+            textSize = 14f; setTextColor(sub); setPadding(0, dp(8), 0, 0)
         })
         row.addView(col)
         return row
     }
 
-    private fun loadCover(cover: String, img: ImageView) {
-        Thread {
-            try {
-                val cache = File(cacheDir, "cover_" + cover.replace("/", "_"))
-                if (!cache.exists()) {
-                    val bytes = URL(rawBase + cover).openStream().use { it.readBytes() }
-                    cache.writeBytes(bytes)
-                }
-                val bmp = BitmapFactory.decodeFile(cache.absolutePath)
-                if (bmp != null) ui.post { img.setImageBitmap(bmp) }
-            } catch (e: Exception) { }
-        }.start()
-    }
-
-    private fun openFolder(f: Folder) {
-        content.removeAllViews()
-        val back = Button(this).apply {
-            text = "‹ 返回文件夹"; setTextColor(accent); background = pill(Color.parseColor("#E3F3FD"))
+    private fun renderFolderDetail(f: Folder) {
+        content.addView(Button(this).apply {
+            text = "‹ 返回文件夹"; setTextColor(accent)
+            background = pill(Color.parseColor("#E3F3FD"))
             layoutParams = LinearLayout.LayoutParams(-2, dp(48)).apply { bottomMargin = dp(12) }
-            setOnClickListener { render() }
-        }
-        content.addView(back)
+            setOnClickListener { openFolderId = null; render() }
+        })
         content.addView(TextView(this).apply {
             text = f.title; textSize = 22f; setTextColor(ink); typeface = Typeface.DEFAULT_BOLD
         })
         content.addView(TextView(this).apply {
-            text = f.tags.joinToString("  ") { "#$it" } + "   ·   ${f.files.size} 个文件"
+            text = f.tags.joinToString("  ") { "#$it" } +
+                "   ·   ${if (f.filesLoaded) "${f.files.size} 个文件" else "读取留言中…"}"
             textSize = 14f; setTextColor(sub); setPadding(0, dp(4), 0, dp(14))
         })
+        if (f.filesLoaded && f.files.isEmpty()) {
+            content.addView(emptyText("留言区还没有文件"))
+            return
+        }
         for ((idx, file) in f.files.withIndex()) {
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
                 background = cardBg(); setPadding(dp(14), dp(14), dp(14), dp(14))
                 layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) }
                 isClickable = true
-                setOnClickListener { openLink(file.link) }
+                setOnClickListener { onFileTap(file) }
             }
             row.addView(TextView(this).apply {
-                text = if (file.kind == "video") "▶" else "▣"
+                text = when (file.kind) {
+                    "video" -> "▶"; "photo" -> "▣"; "audio" -> "♪"; "text" -> "≡"; else -> "▤"
+                }
                 textSize = 20f; setTextColor(accent); gravity = Gravity.CENTER
                 layoutParams = LinearLayout.LayoutParams(dp(40), -2)
             })
@@ -262,16 +372,66 @@ class MainActivity : Activity() {
             col.addView(TextView(this).apply {
                 text = file.name; textSize = 16f; setTextColor(ink)
             })
-            col.addView(TextView(this).apply {
-                text = listOf(fmtSize(file.size), fmtDur(file.duration))
+            val subText = when {
+                file.localPath.isNotEmpty() -> "已下载 · 点开播放"
+                file.downloading && file.size > 0 ->
+                    "下载中 ${file.downloaded * 100 / file.size}% · ${fmtSize(file.downloaded)}/${fmtSize(file.size)}"
+                file.downloading -> "下载中 ${fmtSize(file.downloaded)}"
+                else -> listOf(fmtSize(file.size), fmtDur(file.duration))
                     .filter { it.isNotEmpty() }.joinToString("  ·  ")
-                textSize = 13f; setTextColor(sub); setPadding(0, dp(3), 0, 0)
+            }
+            col.addView(TextView(this).apply {
+                text = subText; textSize = 13f; setTextColor(sub); setPadding(0, dp(3), 0, 0)
             })
             row.addView(col)
+            row.addView(Button(this).apply {
+                text = "TG"; textSize = 13f; setTextColor(accent)
+                background = pill(Color.parseColor("#E3F3FD"))
+                layoutParams = LinearLayout.LayoutParams(dp(52), dp(40))
+                setOnClickListener {
+                    openLink("https://t.me/c/${-TgClient.DISCUSSION_ID - 1000000000000}/${file.msgId}")
+                }
+            })
             row.addView(TextView(this).apply {
                 text = "${idx + 1}"; textSize = 14f; setTextColor(sub)
+                setPadding(dp(8), 0, 0, 0)
             })
             content.addView(row)
+        }
+    }
+
+    private fun onFileTap(file: TgFile) {
+        when {
+            file.kind == "text" || file.fileId == 0 ->
+                openLink("https://t.me/c/${-TgClient.DISCUSSION_ID - 1000000000000}/${file.msgId}")
+            file.localPath.isNotEmpty() && File(file.localPath).exists() -> playLocal(file)
+            file.downloading -> {
+                tg.cancelDownload(file.fileId)
+                file.downloading = false
+                toast("已暂停下载")
+                render()
+            }
+            else -> {
+                file.downloading = true
+                toast("开始下载，下载完点开播放；想边下边看点右边 TG")
+                tg.download(file.fileId)
+                render()
+            }
+        }
+    }
+
+    private fun playLocal(file: TgFile) {
+        try {
+            val uri = XiaoluFileProvider.uriFor(File(file.localPath))
+            val mime = when (file.kind) {
+                "video" -> "video/*"; "audio" -> "audio/*"; "photo" -> "image/*"; else -> "*/*"
+            }
+            startActivity(Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, mime)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            })
+        } catch (e: Exception) {
+            toast("打不开，点右边 TG 播放")
         }
     }
 
@@ -285,26 +445,58 @@ class MainActivity : Activity() {
                 background = cardBg(); gravity = Gravity.CENTER_VERTICAL or Gravity.START
                 setPadding(dp(18), 0, dp(18), 0)
                 layoutParams = LinearLayout.LayoutParams(-1, dp(60)).apply { bottomMargin = dp(10) }
-                setOnClickListener { filterTag = tag; tab = 0; render() }
+                setOnClickListener { filterTag = tag; tab = 0; openFolderId = null; render() }
             })
         }
     }
 
     private fun renderSettings() {
         content.addView(infoCard("版本", "v${BuildConfig.VERSION_NAME}（${BuildConfig.VERSION_CODE}）"))
-        content.addView(infoCard("频道", "小鹿网盘 · 频道消息=文件夹，留言=文件"))
-        content.addView(Button(this).apply {
-            text = "检查更新（GitHub）"; textSize = 17f; setTextColor(Color.WHITE)
-            background = pill(accent)
-            layoutParams = LinearLayout.LayoutParams(-1, dp(56)).apply { bottomMargin = dp(12) }
-            setOnClickListener { checkUpdate(true) }
+        content.addView(infoCard(
+            "Telegram 账号",
+            if (authState == "READY") "已登录 ${meName.ifBlank { "" }} · 直连频道实时同步"
+            else "未登录（$authState）"
+        ))
+        content.addView(infoCard("频道", "小鹿网盘 · 频道消息=文件夹，留言=文件，标签=分类"))
+        // 代理
+        val p = getSharedPreferences("proxy", MODE_PRIVATE)
+        content.addView(TextView(this).apply {
+            text = "SOCKS5 代理（连不上 Telegram 时填）"
+            textSize = 15f; setTextColor(sub); setPadding(dp(4), dp(6), 0, dp(10))
         })
-        content.addView(Button(this).apply {
-            text = "同步频道索引"; textSize = 17f; setTextColor(ink)
-            background = cardBg()
-            layoutParams = LinearLayout.LayoutParams(-1, dp(56))
-            setOnClickListener { loadIndex(true) }
+        val host = input("代理地址，如 127.0.0.1").apply {
+            setText(p.getString("host", ""))
+        }
+        val port = input("端口，如 7890", InputType.TYPE_CLASS_NUMBER).apply {
+            val v = p.getInt("port", 0); if (v > 0) setText(v.toString())
+        }
+        val user = input("用户名（可空）").apply { setText(p.getString("user", "")) }
+        val pass = input(
+            "密码（可空）",
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        ).apply { setText(p.getString("pass", "")) }
+        content.addView(host); content.addView(port); content.addView(user); content.addView(pass)
+        content.addView(bigButton("保存并启用代理") {
+            val h = host.text.toString().trim()
+            val pt = port.text.toString().trim().toIntOrNull() ?: 0
+            if (h.isBlank() || pt <= 0) toast("代理地址和端口填完整")
+            else {
+                tg.saveProxy(true, h, pt, user.text.toString().trim(), pass.text.toString())
+                toast("代理已启用")
+            }
         })
+        content.addView(bigButton("停用代理", false) {
+            tg.saveProxy(false, host.text.toString().trim(),
+                port.text.toString().trim().toIntOrNull() ?: 0,
+                user.text.toString().trim(), pass.text.toString())
+            toast("代理已停用")
+        })
+        content.addView(bigButton("检查更新（GitHub）") { checkUpdate(true) })
+        if (authState == "READY") {
+            content.addView(bigButton("退出 Telegram 登录", false) {
+                tg.logOut(); toast("正在退出…")
+            })
+        }
     }
 
     private fun infoCard(title: String, body: String): View {
@@ -342,35 +534,34 @@ class MainActivity : Activity() {
     }
     private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
 
-    // ---- GitHub 更新：Releases 优先，无 APK 附件时走仓库 version.json + apk.b64 ----
+    // ---- GitHub 更新：version.json + apk.b64（可分片 parts）----
+    private fun httpGet(url: String): String {
+        val conn = URL(url).openConnection() as HttpURLConnection
+        conn.connectTimeout = 15000; conn.readTimeout = 30000
+        conn.setRequestProperty("User-Agent", "XiaoluNetdisk/${BuildConfig.VERSION_NAME}")
+        return conn.inputStream.bufferedReader().use { it.readText() }
+    }
+
     private fun checkUpdate(manual: Boolean) {
         if (manual) toast("正在检查更新…")
         Thread {
-            var tag = ""; var apkUrl = ""
             try {
-                val rel = JSONObject(httpGet("https://api.github.com/repos/$repo/releases/latest"))
-                tag = rel.optString("tag_name").removePrefix("v")
-                val assets = rel.optJSONArray("assets")
-                if (assets != null) for (i in 0 until assets.length()) {
-                    val a = assets.getJSONObject(i)
-                    if (a.optString("name").endsWith(".apk")) apkUrl = a.optString("browser_download_url")
+                val v = JSONObject(
+                    httpGet("https://raw.githubusercontent.com/$repo/main/version.json?t=" + System.currentTimeMillis())
+                )
+                val tag = v.optString("version")
+                val parts = mutableListOf<String>()
+                val arr = v.optJSONArray("parts")
+                if (arr != null) for (i in 0 until arr.length()) parts.add(arr.getString(i))
+                if (parts.isEmpty() && v.optString("apk").isNotEmpty()) parts.add(v.optString("apk"))
+                ui.post {
+                    if (tag.isNotEmpty() && isNewer(tag, BuildConfig.VERSION_NAME) && parts.isNotEmpty()) {
+                        status.text = "有新版本 v$tag，点设置里检查更新下载"
+                        if (manual) downloadAndInstall(parts, tag) else toast("有新版本 v$tag")
+                    } else if (manual) toast("已是最新版 v${BuildConfig.VERSION_NAME}")
                 }
-            } catch (e: Exception) { }
-            if (apkUrl.isEmpty()) {
-                try {
-                    val v = JSONObject(httpGet("https://raw.githubusercontent.com/$repo/main/version.json?t=" + System.currentTimeMillis()))
-                    tag = v.optString("version")
-                    apkUrl = v.optString("apk")
-                } catch (e: Exception) {
-                    if (manual) ui.post { toast("检查更新失败：${e.message}") }
-                    return@Thread
-                }
-            }
-            ui.post {
-                if (tag.isNotEmpty() && isNewer(tag, BuildConfig.VERSION_NAME) && apkUrl.isNotEmpty()) {
-                    status.text = "有新版本 v$tag，点设置里检查更新下载"
-                    if (manual) downloadAndInstall(apkUrl, tag) else toast("有新版本 v$tag")
-                } else if (manual) toast("已是最新版 v${BuildConfig.VERSION_NAME}")
+            } catch (e: Exception) {
+                if (manual) ui.post { toast("检查更新失败：${e.message}") }
             }
         }.start()
     }
@@ -385,23 +576,27 @@ class MainActivity : Activity() {
         return false
     }
 
-    private fun downloadAndInstall(url: String, tag: String) {
+    private fun downloadAndInstall(parts: List<String>, tag: String) {
         toast("正在下载 v$tag…")
         Thread {
             try {
                 val dir = File(cacheDir, "updates").apply { mkdirs() }
                 val apk = File(dir, "xiaolu-netdisk-$tag.apk")
-                val bytes = URL(url).openStream().use { it.readBytes() }
-                if (url.endsWith(".b64")) {
-                    apk.writeBytes(android.util.Base64.decode(String(bytes).trim(), android.util.Base64.DEFAULT))
-                } else apk.writeBytes(bytes)
+                val sb = StringBuilder()
+                for ((i, url) in parts.withIndex()) {
+                    ui.post { status.text = "下载更新 ${i + 1}/${parts.size}…" }
+                    sb.append(URL(url).openStream().bufferedReader().use { it.readText() }.trim())
+                }
+                apk.writeBytes(
+                    android.util.Base64.decode(sb.toString(), android.util.Base64.DEFAULT)
+                )
                 ui.post {
-                    val uri = FileProvider.getUriForFile(this, "com.xiaolu.netdisk.fileprovider", apk)
-                    val intent = Intent(Intent.ACTION_VIEW).apply {
+                    status.text = "更新已下载，正在安装 v$tag"
+                    val uri = XiaoluFileProvider.uriFor(apk)
+                    startActivity(Intent(Intent.ACTION_VIEW).apply {
                         setDataAndType(uri, "application/vnd.android.package-archive")
                         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-                    }
-                    startActivity(intent)
+                    })
                 }
             } catch (e: Exception) {
                 ui.post { toast("下载失败：${e.message}") }

@@ -1,0 +1,94 @@
+#!/bin/bash
+# 手动打包（不用 Gradle daemon）：aapt2 + kotlinc/javac + d8 + zipalign + apksigner
+# 前置：JDK17、Android SDK platform-34/build-tools 34、kotlin-compiler 1.9.24
+# 环境变量：JAVA_HOME, ANDROID_HOME, KOTLINC_HOME
+set -e
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+TC=${TOOLCHAIN:-$HOME/workspace/android-toolchain}
+export JAVA_HOME=${JAVA_HOME:-$TC/jdk}
+export ANDROID_HOME=${ANDROID_HOME:-$TC/android-sdk}
+export PATH=$JAVA_HOME/bin:$PATH
+KOTLINC=${KOTLINC_HOME:-$TC/kotlinc}/bin/kotlinc
+BT=$ANDROID_HOME/build-tools/34.0.0
+ANDROID_JAR=$ANDROID_HOME/platforms/android-34/android.jar
+VERSION_CODE=2
+VERSION_NAME=2.0.0
+OUT=$ROOT/build-manual
+rm -rf "$OUT"
+mkdir -p "$OUT/gen" "$OUT/classes" "$OUT/dex" "$OUT/apk/lib/arm64-v8a" "$OUT/apk/assets"
+
+# manifest 注入 package/版本/sdk（源码 manifest 保持 AGP 风格）
+python3 - "$ROOT" "$OUT" "$VERSION_CODE" "$VERSION_NAME" <<'PY'
+import sys
+root, out, vc, vn = sys.argv[1:5]
+s = open(f"{root}/app/src/main/AndroidManifest.xml").read()
+s = s.replace('<manifest xmlns:android="http://schemas.android.com/apk/res/android">',
+ f'''<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.xiaolu.netdisk"
+    android:versionCode="{vc}"
+    android:versionName="{vn}">
+    <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="34" />''')
+open(f"{out}/AndroidManifest.xml", "w").write(s)
+PY
+
+echo "== aapt2 compile/link =="
+"$BT/aapt2" compile --dir "$ROOT/app/src/main/res" -o "$OUT/res.zip"
+"$BT/aapt2" link -o "$OUT/base.apk" -I "$ANDROID_JAR" \
+  --manifest "$OUT/AndroidManifest.xml" \
+  --java "$OUT/gen" \
+  "$OUT/res.zip"
+
+echo "== BuildConfig =="
+mkdir -p "$OUT/gen/com/xiaolu/netdisk"
+cat > "$OUT/gen/com/xiaolu/netdisk/BuildConfig.java" <<EOF
+package com.xiaolu.netdisk;
+public final class BuildConfig {
+    public static final boolean DEBUG = true;
+    public static final String APPLICATION_ID = "com.xiaolu.netdisk";
+    public static final String BUILD_TYPE = "debug";
+    public static final int VERSION_CODE = $VERSION_CODE;
+    public static final String VERSION_NAME = "$VERSION_NAME";
+}
+EOF
+
+echo "== kotlinc + javac =="
+find "$ROOT/app/src/main/java" "$OUT/gen" -name '*.kt' -o -name '*.java' > "$OUT/sources.txt"
+wc -l "$OUT/sources.txt"
+"$KOTLINC" -cp "$ANDROID_JAR" -d "$OUT/classes" @"$OUT/sources.txt" -jvm-target 17 -nowarn
+
+echo "== d8 =="
+KOTLIN_STDLIB=$(dirname "$KOTLINC")/../lib/kotlin-stdlib.jar
+# d8 需要 class 文件列表（目录也可以）
+"$BT/d8" --min-api 24 --lib "$ANDROID_JAR" --output "$OUT/dex" \
+  $(find "$OUT/classes" -name '*.class') "$KOTLIN_STDLIB"
+ls -lh "$OUT/dex"
+
+echo "== assemble apk =="
+cd "$OUT"
+unzip -q -o base.apk -d apk-extract
+cp apk-extract/AndroidManifest.xml apk/
+cp apk-extract/resources.arsc apk/ 2>/dev/null || true
+cp -r apk-extract/res apk/ 2>/dev/null || true
+cp dex/*.dex apk/
+cp "$ROOT/app/src/main/jniLibs/arm64-v8a/libtdjni.so" apk/lib/arm64-v8a/
+cp "$ROOT/app/src/main/assets/index.json" apk/assets/ 2>/dev/null || true
+cd apk
+zip -q -r -9 "$OUT/unsigned.apk" . -x 'lib/*'
+# .so 压缩存放（extractNativeLibs=false 时系统直接映射压缩包内库需对齐，zipalign 处理）
+zip -q -9 "$OUT/unsigned.apk" lib/arm64-v8a/libtdjni.so
+cd "$OUT"
+"$BT/zipalign" -f -p 4 unsigned.apk aligned.apk
+
+echo "== sign (debug keystore) =="
+KEYSTORE=${KEYSTORE:-$TC/debug.keystore}
+if [ ! -f "$KEYSTORE" ]; then
+  "$JAVA_HOME/bin/keytool" -genkeypair -keystore "$KEYSTORE" -storepass android \
+    -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 \
+    -dname "CN=Android Debug,O=Android,C=US"
+fi
+mkdir -p "$ROOT/app/build/outputs/apk/debug"
+"$BT/apksigner" sign --ks "$KEYSTORE" --ks-pass pass:android --key-pass pass:android \
+  --out "$ROOT/app/build/outputs/apk/debug/app-debug.apk" aligned.apk
+"$BT/apksigner" verify --print-certs "$ROOT/app/build/outputs/apk/debug/app-debug.apk" | head -3
+ls -lh "$ROOT/app/build/outputs/apk/debug/app-debug.apk"
+echo "APK_BUILD_DONE"

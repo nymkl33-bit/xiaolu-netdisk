@@ -59,25 +59,64 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
     private var connState = "未连接"
     private var syncState = ""
     private var meName = ""
-    private val coverCache = object : android.util.LruCache<String, android.graphics.Bitmap>(8 * 1024) {
+    private val coverCache = object : android.util.LruCache<String, android.graphics.Bitmap>(4 * 1024) {
         override fun sizeOf(key: String, value: android.graphics.Bitmap) = value.byteCount / 1024
     }
     private var lastFileRenderMs = 0L
+    private var folderLimit = 30
+    private var contactLimit = 40
+    private var fileLimit = 60
+    private var renderPending = false
+    private val requestedPhotos = mutableSetOf<Int>()
 
-    // 封面采样解码（目标 252x336）+ LruCache，避免全尺寸图反复进内存 OOM
-    private fun decodeCover(path: String): android.graphics.Bitmap? {
-        coverCache.get(path)?.let { return it }
+    // 合并渲染：头像/封面/进度回调再密也只重建一次界面（旧版每个回调全量重建，内存 churn）
+    private fun scheduleRender(delayMs: Long = 400) {
+        if (renderPending) return
+        renderPending = true
+        ui.postDelayed({ renderPending = false; render() }, delayMs)
+    }
+
+    private fun memSnapshot(): String {
+        val rt = Runtime.getRuntime()
+        val used = (rt.totalMemory() - rt.freeMemory()) / 1048576
+        return "堆 max=${rt.maxMemory() / 1048576}MB used=${used}MB " +
+            "native=${android.os.Debug.getNativeHeapAllocatedSize() / 1048576}MB " +
+            "图片缓存=${coverCache.size() / 1024}MB 文件夹=${folders.size} " +
+            "联系人=${contactGroups.size + contactChannels.size + contactBots.size}"
+    }
+    private fun logMem(stage: String) {
+        try { tg.log("内存[$stage] " + memSnapshot()) } catch (_: Throwable) {}
+    }
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        coverCache.evictAll()
+        logMem("trim$level")
+    }
+    override fun onLowMemory() {
+        super.onLowMemory()
+        coverCache.evictAll()
+        logMem("lowMemory")
+    }
+
+    // 按显示尺寸采样解码 + LruCache。旧版头像也按封面 252x336 解、方图采样条件
+    // 两个维度都要够导致 640 方图整张进内存（单张近 1MB），联系人一多就爆。
+    private fun decodeCover(path: String, reqW: Int = 168, reqH: Int = 224): android.graphics.Bitmap? {
+        val key = "$path@$reqW"
+        coverCache.get(key)?.let { return it }
         return try {
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeFile(path, bounds)
             var sample = 1
-            while (bounds.outWidth / (sample * 2) >= 252 && bounds.outHeight / (sample * 2) >= 336) sample *= 2
+            while (bounds.outWidth / (sample * 2) >= reqW &&
+                bounds.outHeight / (sample * 2) >= reqH) sample *= 2
             val bmp = BitmapFactory.decodeFile(path, BitmapFactory.Options().apply {
                 inSampleSize = sample
                 inPreferredConfig = android.graphics.Bitmap.Config.RGB_565
             })
-            if (bmp != null) coverCache.put(path, bmp)
+            if (bmp != null) coverCache.put(key, bmp)
             bmp
+        } catch (_: OutOfMemoryError) {
+            coverCache.evictAll(); logMem("decodeOOM"); null
         } catch (_: Throwable) { null }
     }
 
@@ -158,7 +197,8 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
                 searchQuery = e?.toString()?.trim() ?: ""
                 if (tab == 3) tab = 0
                 openFolderId = null
-                render()
+                folderLimit = 30; contactLimit = 40
+                scheduleRender(250)
             }
             override fun beforeTextChanged(c: CharSequence?, a: Int, b: Int, d: Int) {}
             override fun onTextChanged(c: CharSequence?, a: Int, b: Int, d: Int) {}
@@ -208,6 +248,7 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
                     }
                     openFolderId = null
                     contactsSection = null
+                    folderLimit = 30; contactLimit = 40; fileLimit = 60
                     if (tab == 0) filterTag = null
                     render()
                 }
@@ -236,7 +277,8 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
     private fun logCrash(e: Throwable) {
         try {
             File(filesDir, "crash.log").writeText(
-                java.util.Date().toString() + "\n" +
+                java.util.Date().toString() + " " +
+                try { memSnapshot() } catch (_: Throwable) { "" } + "\n" +
                 android.util.Log.getStackTraceString(e).take(4000)
             )
         } catch (_: Throwable) {}
@@ -258,7 +300,8 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
             authState == "WAIT_PASSWORD" -> "请输入两步验证密码 · 连接：$connState"
             else -> "Telegram $authState · 连接：$connState · 网络：${tg.networkDesc()}"
         }
-        val busy = syncState.contains("同步") || syncState.contains("读取") ||
+        val busy = syncState.startsWith("正在") || syncState.contains("自动重试") ||
+            syncState.contains("正在测试代理") ||
             (authState != "READY" && connState != "已连接")
         syncProgress.visibility = if (busy) View.VISIBLE else View.GONE
     }
@@ -267,7 +310,7 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
     override fun onAuth(state: String, hint: String) {
         ui.post {
             authState = state
-            if (state == "READY") { meName = hint; tg.loadContacts() } else authHint = hint
+            if (state == "READY") { meName = hint; tg.loadContacts(); logMem("ready") } else authHint = hint
             updateStatus()
             if (state == "CLOSED") {
                 folders = emptyList(); openFolderId = null
@@ -281,7 +324,8 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
         ui.post {
             this.folders = folders
             updateStatus()
-            render()
+            logMem("folders")
+            scheduleRender(200)
         }
     }
 
@@ -290,19 +334,29 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
     ) {
         ui.post {
             contactGroups = groups; contactChannels = channels; contactBots = bots
-            if (tab == 1) render()
+            logMem("contacts")
+            if (tab == 1) scheduleRender()
         }
     }
 
     override fun onFiles(folder: Folder) {
-        ui.post { render() }
+        ui.post {
+            if (openFolderId == folder.msgId || tab == 0 || tab == 2) scheduleRender(600)
+        }
     }
 
     override fun onSync(state: String) {
         ui.post {
             syncState = state
             updateStatus()
-            if (tab == 3 || folders.isEmpty()) render()
+            if (state.startsWith("同步完成") || state.startsWith("同步失败") ||
+                state.startsWith("同步超时")) {
+                logMem("syncEnd")
+                ui.postDelayed({
+                    if (syncState == state) { syncState = ""; updateStatus() }
+                }, 6000)
+            }
+            if (tab == 3 || folders.isEmpty()) scheduleRender()
         }
     }
 
@@ -329,10 +383,17 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
                 }
             }
             if (changed) {
-                val now = System.currentTimeMillis()
-                if (completed || now - lastFileRenderMs > 800) {
-                    lastFileRenderMs = now
-                    render()
+                // 只在相关页面可见时重建：联系人头像只刷联系人页，封面只刷聊天/发现，
+                // 下载进度只刷打开的文件夹。旧版不管在哪页每个文件回调都全量重建。
+                val relevant = (tab == 1 && contactsSection != null) ||
+                    ((tab == 0 || tab == 2) && openFolderId == null) ||
+                    openFolderId != null
+                if (relevant) {
+                    val now = System.currentTimeMillis()
+                    if (completed || now - lastFileRenderMs > 800) {
+                        lastFileRenderMs = now
+                        scheduleRender(if (completed) 300 else 100)
+                    }
                 }
             }
         }
@@ -349,7 +410,7 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
         ui.post {
             connState = state
             updateStatus()
-            if (tab == 3) render()
+            if (tab == 3) scheduleRender(800)
         }
     }
 
@@ -374,6 +435,37 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
             if (onClick != null) {
                 isClickable = true; isFocusable = true
                 setOnClickListener { onClick() }
+            }
+        }
+
+    // Muse App 行式卡片：无边框、白底大圆角、大留白，左图标右标题副标题、右端竖三点
+    private fun rowCard(onClick: (() -> Unit)? = null): MaterialCardView =
+        MaterialCardView(this).apply {
+            radius = dp(20).toFloat()
+            cardElevation = 0f
+            strokeWidth = 0
+            setCardBackgroundColor(cSurface)
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) }
+            if (onClick != null) {
+                isClickable = true; isFocusable = true
+                setOnClickListener { onClick() }
+            }
+        }
+
+    private fun moreButton(items: List<Pair<String, () -> Unit>>): ImageButton =
+        ImageButton(this).apply {
+            setImageResource(R.drawable.ic_more)
+            contentDescription = "更多"
+            setBackgroundResource(android.R.drawable.list_selector_background)
+            imageTintList = ColorStateList.valueOf(cOnSurfaceVariant)
+            layoutParams = LinearLayout.LayoutParams(dp(40), dp(48))
+            setOnClickListener { anchor ->
+                val menu = android.widget.PopupMenu(this@MainActivity, anchor)
+                items.forEachIndexed { i, (label, _) -> menu.menu.add(0, i, i, label) }
+                menu.setOnMenuItemClickListener { mi ->
+                    items.getOrNull(mi.itemId)?.second?.invoke(); true
+                }
+                menu.show()
             }
         }
 
@@ -465,6 +557,18 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
     // ---------- 页面 ----------
     private fun render() {
         if (!::content.isInitialized) return
+        try { renderInternal() } catch (_: OutOfMemoryError) {
+            coverCache.evictAll()
+            logMem("renderOOM")
+            try {
+                content.removeAllViews()
+                content.addView(emptyState(R.drawable.ic_folder,
+                    "内存不足，已清图片缓存。点底部标签重试，或在设置里看连接日志"))
+            } catch (_: Throwable) {}
+        }
+    }
+
+    private fun renderInternal() {
         suppressNav = true
         nav.selectedItemId = when (tab) {
             1 -> R.id.nav_tags
@@ -586,35 +690,40 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
             })
             return
         }
-        for (f in list) content.addView(folderCard(f))
+        for (f in list.take(folderLimit)) content.addView(folderCard(f))
+        if (list.size > folderLimit) content.addView(
+            bigButton("显示更多（还有 ${list.size - folderLimit} 个）", BtnKind.OUTLINED) {
+                folderLimit += 30; render()
+            })
     }
 
     private fun folderCard(f: Folder): View {
-        val cardView = card {
+        val open = {
             openFolderId = f.msgId
             tg.loadFiles(f)
             render()
         }
+        val cardView = rowCard(open)
         val row = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(dp(14), dp(14), dp(14), dp(14))
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(18), dp(16), dp(8), dp(16))
         }
         val coverCard = MaterialCardView(this).apply {
-            radius = dp(16).toFloat()
+            radius = dp(14).toFloat()
             cardElevation = 0f
             strokeWidth = 0
             setCardBackgroundColor(cPrimaryContainer)
-            layoutParams = LinearLayout.LayoutParams(dp(84), dp(112))
+            layoutParams = LinearLayout.LayoutParams(dp(56), dp(56))
         }
         val img = ImageView(this).apply {
             layoutParams = FrameLayout.LayoutParams(-1, -1)
             scaleType = ImageView.ScaleType.CENTER_CROP
             setImageResource(R.drawable.ic_folder)
             imageTintList = ColorStateList.valueOf(cOnPrimaryContainer)
-            setPadding(dp(24), dp(24), dp(24), dp(24))
+            setPadding(dp(15), dp(15), dp(15), dp(15))
         }
         if (f.coverPath.isNotEmpty()) {
-            decodeCover(f.coverPath)?.let {
+            decodeCover(f.coverPath, 112, 112)?.let {
                 img.setImageBitmap(it)
                 img.imageTintList = null
                 img.setPadding(0, 0, 0, 0)
@@ -624,20 +733,31 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
         row.addView(coverCard)
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(2), 0, 0)
+            setPadding(dp(16), 0, dp(4), 0)
             layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
         }
         col.addView(text(
-            f.title, com.google.android.material.R.style.TextAppearance_Material3_TitleLarge
-        ))
-        if (f.tags.isNotEmpty()) col.addView(tagChips(f.tags).apply {
-            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) }
-        })
+            f.title, com.google.android.material.R.style.TextAppearance_Material3_TitleMedium
+        ).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END })
+        val sub = listOf(
+            f.tags.joinToString(" ") { "#$it" },
+            if (f.filesLoaded) "${f.files.size} 个文件" else "读取留言中…"
+        ).filter { it.isNotEmpty() }.joinToString(" · ")
         col.addView(text(
-            if (f.filesLoaded) "${f.files.size} 个文件" else "读取留言中…",
-            com.google.android.material.R.style.TextAppearance_Material3_BodyMedium, cOnSurfaceVariant
-        ).apply { setPadding(0, dp(8), 0, 0) })
+            sub, com.google.android.material.R.style.TextAppearance_Material3_BodyMedium,
+            cOnSurfaceVariant
+        ).apply {
+            setPadding(0, dp(3), 0, 0); maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+        })
         row.addView(col)
+        row.addView(moreButton(listOf(
+            "打开文件夹" to open,
+            "在 Telegram 打开频道" to {
+                openLink("https://t.me/c/${-TgClient.CHANNEL_ID - 1000000000000}")
+            },
+            "重新同步" to { tg.pushNetworkType(); tg.loadFolders() }
+        )))
         cardView.addView(row)
         return cardView
     }
@@ -662,9 +782,13 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
             content.addView(emptyState(R.drawable.ic_doc, "留言区还没有文件"))
             return
         }
-        for ((idx, file) in f.files.withIndex()) {
+        for ((idx, file) in f.files.take(fileLimit).withIndex()) {
             content.addView(fileCard(idx, file))
         }
+        if (f.files.size > fileLimit) content.addView(
+            bigButton("显示更多（还有 ${f.files.size - fileLimit} 个）", BtnKind.OUTLINED) {
+                fileLimit += 60; render()
+            })
     }
 
     private fun fileCard(idx: Int, file: TgFile): View {
@@ -795,7 +919,11 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
         val rec = if (searchQuery.isEmpty()) folders else folders.filter {
             it.title.contains(searchQuery, true) || it.tags.any { t -> t.contains(searchQuery, true) }
         }
-        for (f in rec.asReversed()) content.addView(folderCard(f))
+        for (f in rec.asReversed().take(folderLimit)) content.addView(folderCard(f))
+        if (rec.size > folderLimit) content.addView(
+            bigButton("显示更多（还有 ${rec.size - folderLimit} 个）", BtnKind.OUTLINED) {
+                folderLimit += 30; render()
+            })
         val counts = linkedMapOf<String, Int>()
         for (f in folders) for (t in f.tags) counts[t] = (counts[t] ?: 0) + 1
         if (counts.isNotEmpty()) {
@@ -822,7 +950,7 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
             setPadding(pad, pad, pad, pad)
         }
         if (photoPath.isNotEmpty()) {
-            decodeCover(photoPath)?.let {
+            decodeCover(photoPath, 104, 104)?.let {
                 img.setImageBitmap(it)
                 img.imageTintList = null
                 img.setPadding(0, 0, 0, 0)
@@ -835,27 +963,29 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
     private fun contactRow(
         name: String, sub: String, photoPath: String, icon: Int, onClick: () -> Unit
     ): View {
-        val cardView = card(onClick)
+        val cardView = rowCard(onClick)
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(14), dp(12), dp(14), dp(12))
+            setPadding(dp(18), dp(16), dp(8), dp(16))
         }
         row.addView(squareAvatar(photoPath, icon))
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(14), 0, 0, 0)
+            setPadding(dp(16), 0, dp(4), 0)
             layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
         }
         col.addView(text(
             name, com.google.android.material.R.style.TextAppearance_Material3_TitleMedium
-        ))
+        ).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END })
         if (sub.isNotEmpty()) col.addView(text(
-            sub, com.google.android.material.R.style.TextAppearance_Material3_BodySmall, cOnSurfaceVariant
-        ).apply { setPadding(0, dp(2), 0, 0) })
+            sub, com.google.android.material.R.style.TextAppearance_Material3_BodyMedium,
+            cOnSurfaceVariant
+        ).apply {
+            setPadding(0, dp(3), 0, 0); maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+        })
         row.addView(col)
-        row.addView(text(
-            "›", com.google.android.material.R.style.TextAppearance_Material3_TitleLarge, cOnSurfaceVariant
-        ))
+        row.addView(moreButton(listOf("打开" to onClick)))
         cardView.addView(row)
         return cardView
     }
@@ -863,9 +993,8 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
     private fun renderContacts() {
         val section = contactsSection
         if (section == null) {
-            if (contactGroups.isEmpty() && contactChannels.isEmpty() && contactBots.isEmpty()) {
-                tg.loadContacts()
-            }
+            // 不在这里自动拉：旧版三类为空时每次 render 都重拉 200 个聊天，无限循环。
+            // 登录时已拉一次，手动刷新走下面按钮。
             content.addView(contactRow("群组", "${contactGroups.size} 个群组", "", R.drawable.ic_contacts) {
                 contactsSection = "groups"; render()
             })
@@ -909,12 +1038,18 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
         if (shown.isEmpty()) {
             content.addView(emptyState(icon, "暂无$title\n同步聊天列表后会出现"))
             content.addView(bigButton("重新同步", BtnKind.FILLED, R.drawable.ic_refresh) {
-                tg.loadContacts()
+                tg.loadContacts(force = true)
             })
             return
         }
-        for (e in shown) {
-            if (e.photoPath.isEmpty() && e.photoFileId != 0) tg.download(e.photoFileId, 8)
+        var avatarRequests = 0
+        for (e in shown.take(contactLimit)) {
+            // 头像懒下载：只下当前页、去重、单轮最多 20 个，不再整表一起下
+            if (e.photoPath.isEmpty() && e.photoFileId != 0 &&
+                requestedPhotos.add(e.photoFileId) && avatarRequests < 20) {
+                avatarRequests++
+                tg.download(e.photoFileId, 8)
+            }
             val sub = when {
                 e.username.isNotEmpty() -> "@${e.username}"
                 e.chatId == TgClient.CHANNEL_ID -> "小鹿网盘 · 点开看文件夹"
@@ -933,6 +1068,10 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
                 }
             })
         }
+        if (shown.size > contactLimit) content.addView(
+            bigButton("显示更多（还有 ${shown.size - contactLimit} 个）", BtnKind.OUTLINED) {
+                contactLimit += 40; render()
+            })
     }
 
     private fun renderSettings() {
@@ -945,6 +1084,7 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
             else "未登录（$authState）"
         ))
         content.addView(infoCard("频道", "小鹿网盘 · 频道消息=文件夹，留言=文件，标签=分类"))
+        content.addView(infoCard("内存", memSnapshot()))
         content.addView(infoCard(
             "连接状态",
             "Telegram：$connState\n手机网络：${tg.networkDesc()}\n代理：${tg.proxyDesc()}" +

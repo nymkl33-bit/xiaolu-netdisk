@@ -23,7 +23,8 @@ var photoPath: String = "", val username: String = ""
 data class Folder(
 val msgId: Long, val title: String, val tags: List<String>, val desc: String,
 val coverFileId: Int, var coverPath: String = "",
-var files: List<TgFile> = emptyList(), var filesLoaded: Boolean = false
+var files: List<TgFile> = emptyList(), var filesLoaded: Boolean = false,
+var filesLoading: Boolean = false, var lastFilesMs: Long = 0
 )
 
 /**
@@ -61,6 +62,11 @@ private set
 @Volatile private var syncInProgress = false
 @Volatile private var lastSyncStartMs = 0L
 @Volatile private var lastLogMsg = ""
+@Volatile private var lastNetworkKey = ""
+@Volatile private var lastAutoReloadMs = 0L
+@Volatile private var contactsLoadedOnce = false
+@Volatile private var lastContactsMs = 0L
+@Volatile private var lastFoldersSig = ""
 @Volatile private var lastLogMs = 0L
 
 private var client: Client? = null
@@ -150,6 +156,9 @@ caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> TdApi.NetworkTypeMo
 else -> TdApi.NetworkTypeOther()
 }
 } catch (_: Throwable) { TdApi.NetworkTypeOther() }
+val key = type.javaClass.simpleName + "|" + networkDesc()
+if (key == lastNetworkKey) return
+lastNetworkKey = key
 log("网络类型 ${networkDesc()} -> ${type.javaClass.simpleName}")
 send(TdApi.SetNetworkType(type), {}, {})
 }
@@ -202,10 +211,6 @@ is TdApi.UpdateDeleteMessages -> {
 if (authState == "READY" &&
 (obj.chatId == CHANNEL_ID || obj.chatId == DISCUSSION_ID)) scheduleReload()
 }
-is TdApi.UpdateChatLastMessage -> {
-if (authState == "READY" &&
-(obj.chatId == CHANNEL_ID || obj.chatId == DISCUSSION_ID)) scheduleReload()
-}
 is TdApi.UpdateFile -> {
 val f = obj.file
 cb.onFile(
@@ -218,7 +223,10 @@ f.local?.isDownloadingCompleted == true
 }
 
 private fun scheduleReload() {
-if (reloadPending) return
+if (reloadPending || syncInProgress) return
+val now = System.currentTimeMillis()
+if (now - lastAutoReloadMs < 30000) return
+lastAutoReloadMs = now
 reloadPending = true
 Thread {
 Thread.sleep(3000)
@@ -287,6 +295,8 @@ meName += " @${u.usernames.activeUsernames[0]}"
 }
 cb.onAuth("READY", meName)
 }
+send(TdApi.SetOption("ignore_inline_thumbnails", TdApi.OptionValueBoolean(true)), {}, {}, quietError = true)
+send(TdApi.SetOption("disable_animated_emoji", TdApi.OptionValueBoolean(true)), {}, {}, quietError = true)
 loadFolders()
 }
 is TdApi.AuthorizationStateLoggingOut -> {
@@ -392,8 +402,11 @@ cb.onSync("代理已停用，走直连/VPN")
 
 // ---- 联系人归档：群组 / 频道 / Bot（TDLib 聊天列表分类）----
 @Volatile private var contactsLoading = false
-fun loadContacts() {
+fun loadContacts(force: Boolean = false) {
 if (authState != "READY" || contactsLoading) return
+val now = System.currentTimeMillis()
+if (!force && contactsLoadedOnce && now - lastContactsMs < 60000) return
+lastContactsMs = now
 contactsLoading = true
 send(TdApi.LoadChats(TdApi.ChatListMain(), 200), { fetchChatList() },
 { fetchChatList() }, quietError = true)
@@ -407,6 +420,7 @@ val channels = mutableListOf<ContactEntry>()
 val bots = mutableListOf<ContactEntry>()
 if (ids.isEmpty()) {
 contactsLoading = false
+contactsLoadedOnce = true
 cb.onContacts(groups, channels, bots)
 return@send
 }
@@ -414,7 +428,8 @@ var remaining = ids.size
 fun done() {
 if (--remaining == 0) {
 contactsLoading = false
-log("联系人归档：群组 ${groups.size} 频道 ${channels.size} Bot ${bots.size}")
+contactsLoadedOnce = true
+log("联系人归档：群组 ${groups.size} 频道 ${channels.size} Bot ${bots.size}（聊天总数 ${ids.size}）")
 cb.onContacts(groups, channels, bots)
 }
 }
@@ -449,6 +464,7 @@ else -> done()
 }
 }, { e ->
 contactsLoading = false
+contactsLoadedOnce = true
 log("联系人列表失败 ${e.code} ${e.message}")
 }, quietError = true)
 }
@@ -473,6 +489,7 @@ log("开始同步频道 gen=$gen 连接=$connState 网络=${networkDesc()} 代�
 Thread {
 Thread.sleep(20000)
 if (syncDoneGen < gen && syncGen == gen) {
+syncGen++
 syncInProgress = false
 syncState = "同步超时（已等20秒）：连接状态「$connState」，手机网络 ${networkDesc()}，" +
 "代理 ${proxyDesc()}。VPN 要开全局或把本 App 加进分应用代理；" +
@@ -488,12 +505,7 @@ private fun loadFoldersAttempt(gen: Int, attempt: Int) {
 // LoadChats 返回 404 Not Found 是 TDLib 的正常信号：聊天列表已全部加载完，
 // 不是失败（Guo v2.0.3 日志就是这个，网络其实已连接）。当成功处理、静默，
 // 继续 GetChat 频道拉历史；其它错误也继续，以 GetChatHistory 为准。
-send(TdApi.LoadChats(TdApi.ChatListMain(), 100), {
 getChannelThenHistory(gen, attempt)
-}, { e ->
-if (e.code != 404) log("LoadChats ${e.code} ${e.message}（继续）")
-getChannelThenHistory(gen, attempt)
-}, quietError = true)
 }
 
 private fun getChannelThenHistory(gen: Int, attempt: Int) {
@@ -527,7 +539,9 @@ cb.onSync(syncState)
 private fun fetchHistory(
 gen: Int, attempt: Int, fromId: Long, acc: MutableList<TdApi.Message>
 ) {
+if (gen != syncGen) return
 send(TdApi.GetChatHistory(CHANNEL_ID, fromId, 0, 100, false), { obj ->
+if (gen != syncGen) return@send
 val msgs = (obj as? TdApi.Messages)?.messages?.toList() ?: emptyList()
 if (msgs.isEmpty()) {
 // 频道明明有消息却拉到空，多半是聊天还没加载完，重试而不是当成空频道
@@ -540,7 +554,7 @@ finishFolders(acc)
 return@send
 }
 acc.addAll(msgs)
-if (msgs.size < 100 || acc.size >= 500) {
+if (msgs.size < 100 || acc.size >= 500 || msgs.last().id == fromId) {
 syncDoneGen = gen
 syncInProgress = false
 log("频道历史拉到 ${acc.size} 条")
@@ -566,6 +580,7 @@ if (old!= null) {
 folder.coverPath = old.coverPath
 folder.files = old.files
 folder.filesLoaded = old.filesLoaded
+folder.lastFilesMs = old.lastFilesMs
 }
 out.add(folder)
 } catch (e: Throwable) {
@@ -574,15 +589,19 @@ out.add(folder)
 log("文件夹解析失败 msg=${m.id} ${e.javaClass.simpleName}: ${e.message}")
 }
 }
-out.sortByDescending { it.msgId}
+out.sortByDescending { it.msgId }
+val sig = out.joinToString(",") { "${it.msgId}:${it.title}:${it.coverFileId}" }
+val unchanged = sig == lastFoldersSig && out.isNotEmpty()
+lastFoldersSig = sig
 foldersById.clear()
 out.forEach { foldersById[it.msgId] = it}
 syncState = "同步完成 · ${out.size} 个文件夹 · 连接：$connState"
 log(syncState)
 cb.onSync(syncState)
+if (unchanged) { log("文件夹无变化，跳过界面重建"); return }
 cb.onFolders(out)
-// 封面下载 + 每个文件夹的留言文件数
-for (f in out) {
+// 封面下载 + 留言文件数只预拉前 30 个，其余点开再拉（懒加载省内存）
+for (f in out.take(30)) {
 if (f.coverFileId!= 0 && f.coverPath.isEmpty()) download(f.coverFileId, 1)
 loadFiles(f, quiet = true)
 }
@@ -590,6 +609,14 @@ loadFiles(f, quiet = true)
 
 // ---- 留言 = 文件 ----
 fun loadFiles(folder: Folder, quiet: Boolean = false) {
+if (folder.filesLoading) return
+val now = System.currentTimeMillis()
+if (folder.filesLoaded && now - folder.lastFilesMs < 30000) {
+if (!quiet) cb.onFiles(folder)
+return
+}
+folder.filesLoading = true
+folder.lastFilesMs = now
 fetchThread(folder, 0, mutableListOf(), quiet)
 }
 
@@ -603,10 +630,11 @@ if (msgs.isEmpty()) {
 finishFiles(folder, acc, quiet); return@send
 }
 acc.addAll(msgs)
-if (msgs.size < 100 || acc.size >= 1000) finishFiles(folder, acc, quiet)
+if (msgs.size < 100 || acc.size >= 1000 || msgs.last().id == fromId) finishFiles(folder, acc, quiet)
 else fetchThread(folder, msgs.last().id, acc, quiet)
 }, { e ->
 log("拉留言失败 folder=${folder.msgId} ${e.code} ${e.message}")
+folder.filesLoading = false
 folder.filesLoaded = true
 if (!quiet) cb.onError("留言读取失败：${e.message}，连接状态 $connState，点文件夹重试")
 cb.onFiles(folder)
@@ -631,6 +659,7 @@ f.localPath = it.localPath; f.downloaded = it.downloaded
 }
 folder.files = files
 folder.filesLoaded = true
+folder.filesLoading = false
 cb.onFiles(folder)
 }
 
@@ -659,9 +688,11 @@ else -> null
 
 private fun coverFileIdOf(content: TdApi.MessageContent?): Int = when (content) {
 is TdApi.MessagePhoto -> content.photo?.sizes
-?.maxByOrNull { it.width}?.photo?.id?: 0
+?.let { sizes -> (sizes.filter { it.width >= 252 }.minByOrNull { it.width }
+?: sizes.maxByOrNull { it.width })?.photo?.id } ?: 0
 is TdApi.MessageVideo -> content.cover?.sizes
-?.maxByOrNull { it.width}?.photo?.id
+?.let { sizes -> (sizes.filter { it.width >= 252 }.minByOrNull { it.width }
+?: sizes.maxByOrNull { it.width })?.photo?.id }
 ?: content.video?.thumbnail?.file?.id?: 0
 is TdApi.MessageDocument -> content.document?.thumbnail?.file?.id?: 0
 is TdApi.MessageAnimation -> content.animation?.thumbnail?.file?.id?: 0

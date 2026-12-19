@@ -1035,8 +1035,16 @@ contactPrivates = tg.currentPrivates()
         ui.post {
             if (openThreadChatId != chatId || openThreadMsgId != msgId) return@post
             if (error != null) {
-                toast(error)
-                finishExitThread()
+                // 延迟失败回调不许关掉已有评论/明明有评论数的页：
+                // 评论拉到了过几秒又被弹退出就是这个竞态。
+                if (threadMsgs.isNotEmpty() || (threadRootMsg?.replyCount ?: 0) > 0) {
+                    toast(error)
+                    threadLoading = false
+                    scheduleRender(60, urgent = true)
+                } else {
+                    toast(error)
+                    finishExitThread()
+                }
                 return@post
             }
             val delta = msgs.size - threadMsgs.size
@@ -1297,13 +1305,16 @@ contactPrivates = tg.currentPrivates()
         if (!::content.isInitialized) return
         // 同页重建先等滚动停稳：滚动中 removeAllViews 全量重建气泡，
         // 旧树摘掉、新树还没布局的那一帧与惯性滚动叠在一起，
-        // 就是滚动时气泡重叠闪烁。历史批次等 urgent 渲染不等。
-        if (!transitionRender && !renderUrgent && displayedPageKey != null &&
+        // 就是滚动时气泡重叠闪烁。urgent（历史批次/评论/新消息）
+        // 也不许绕过——旧版 urgent 直接重建，滚动中历史批次和
+        // 文件回调一到就闪；scheduleRender 里 urgent 标记还会
+        // 污染已排队的普通渲染。切页（displayed 与目标不同）不等。
+        if (!transitionRender && displayedPageKey != null &&
             displayedPageKey == pageKey() &&
-            System.currentTimeMillis() - lastScrollMs < 220) {
+            System.currentTimeMillis() - lastScrollMs < 260) {
             if (!renderDeferred) {
                 renderDeferred = true
-                ui.postDelayed({ renderDeferred = false; render() }, 240)
+                ui.postDelayed({ renderDeferred = false; render() }, 140)
             }
             return
         }
@@ -3016,7 +3027,7 @@ contactPrivates = tg.currentPrivates()
         renderForTransition()
         animateThreadIn {
             // 推挤落稳再拉评论，动画期间不全量重建抢主线程
-            if (openThreadMsgId == m.id) tg.openComments(chatId, m.id)
+            if (openThreadMsgId == m.id) tg.openComments(chatId, m.id, m.replyCount)
         }
     }
 
@@ -3524,9 +3535,11 @@ contactPrivates = tg.currentPrivates()
             "emoji", "dice" -> bubble.addView(bubbleText(m.text, 44f))
             else -> bubble.addView(bubbleText(m.text.ifBlank { "[消息]" }))
         }
-        // 评论入口：频道帖（或已有回复的群消息）气泡底部「评论 N」，
-        // 点开进留言区。评论页里不再嵌套入口。
-        if (!inThread && (m.isChannelPost || m.replyCount > 0)) {
+        // 评论入口：replyCount>=0 表示 TDLib 给了留言串信息
+        // （频道开了评论，哪怕 0 条；或群消息已有回复）。
+        // 没开评论区的频道 replyInfo 为空（-1），不给评论按钮——
+        // 旧版所有频道帖都给按钮，点进去必然打不开被弹回来。
+        if (!inThread && m.replyCount >= 0) {
             val fg = if (m.outgoing && !noBubble) cOnPrimary else cOnSurfaceVariant
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL

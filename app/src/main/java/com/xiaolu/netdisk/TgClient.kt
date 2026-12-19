@@ -146,6 +146,12 @@ private val historyMsgs = mutableListOf<ChatMsg>()
 @Volatile private var threadChatId: Long = 0
 @Volatile private var threadId: Long = 0
 @Volatile private var threadGen = 0
+// 留言串信息已拿到 = 频道确实开启评论。之后历史拉取再失败也只是
+// 加载失败/还没建串，绝不能再报「未开启评论」把评论页关掉——
+// 旧版两个请求并发，历史先失败重试耗尽就发 error 退出，
+// GetMessageThread 明明成功了也救不回来（评论拉到了还被弹退出同理）。
+@Volatile private var threadInfoOk = false
+@Volatile private var threadExpectedCount = -1
 private val threadMsgs = mutableListOf<ChatMsg>()
 @Volatile private var lastUnknownChatReloadMs = 0L
 fun currentPrivates(): List<ContactEntry> = cachedPrivates
@@ -1305,37 +1311,58 @@ synchronized(threadMsgs) { threadMsgs.any { it.id == reply.messageId } })
 private fun publishComments(loadComplete: Boolean, error: String? = null) {
 if (openThreadMsgId == 0L) return
 val msgs = synchronized(threadMsgs) { threadMsgs.sortedBy { it.id } }
-cb.onComments(openThreadChatId, openThreadMsgId, msgs, loadComplete, error)
+// 已有评论时任何延迟失败都不许再带 error 关页（竞态最后一道闸）
+val safeError = if (msgs.isNotEmpty()) null else error
+cb.onComments(openThreadChatId, openThreadMsgId, msgs, loadComplete, safeError)
 }
 
-fun openComments(chatId: Long, msgId: Long) {
+fun openComments(chatId: Long, msgId: Long, expectedCount: Int = -1) {
 openThreadChatId = chatId
 openThreadMsgId = msgId
 threadChatId = 0
 threadId = 0
+threadInfoOk = false
+threadExpectedCount = expectedCount
 val gen = ++threadGen
 synchronized(threadMsgs) { threadMsgs.clear() }
-// 先拿留言串信息（发评论要用讨论群 id + 串根 id），历史同时拉不互相等
+// 先拿留言串信息再拉历史，不并发竞态：旧版两请求同时发，
+// 历史在讨论群还没打开/串还没建时失败，重试耗尽就报
+// 「未开启评论」把页关了，哪怕 GetMessageThread 已成功、
+// 帖子明明有评论数。拿到串信息后用讨论群坐标拉历史，
+// 频道坐标作兜底；拿不到串信息也先用频道坐标试历史。
 send(TdApi.GetMessageThread(chatId, msgId), { obj ->
 if (gen != threadGen || openThreadMsgId != msgId) return@send
-val info = obj as? TdApi.MessageThreadInfo ?: return@send
+val info = obj as? TdApi.MessageThreadInfo
+if (info == null) {
+fetchCommentsPage(chatId, msgId, gen, chatId, msgId, 0, linkedMapOf(), 0, false)
+return@send
+}
+threadInfoOk = true
 threadChatId = info.chatId
 threadId = info.messageThreadId
+info.replyInfo?.replyCount?.let {
+if (it > threadExpectedCount) threadExpectedCount = it
+}
 log("评论区 thread chat=${info.chatId} threadId=${info.messageThreadId} " +
 "评论数=${info.replyInfo?.replyCount}")
 send(TdApi.OpenChat(info.chatId), {}, {}, quietError = true)
+fetchCommentsPage(chatId, msgId, gen, info.chatId, info.messageThreadId,
+0, linkedMapOf(), 0, true)
 }, { e ->
+if (gen != threadGen || openThreadMsgId != msgId) return@send
 log("拿留言串信息失败 chat=$chatId msg=$msgId ${e.code} ${e.message}")
+fetchCommentsPage(chatId, msgId, gen, chatId, msgId, 0, linkedMapOf(), 0, false)
 }, quietError = true)
-fetchCommentsPage(chatId, msgId, gen, 0, linkedMapOf(), 0)
 }
 
 private fun fetchCommentsPage(
-chatId: Long, msgId: Long, gen: Int, fromId: Long,
-acc: LinkedHashMap<Long, ChatMsg>, noNewRetries: Int
+chatId: Long, msgId: Long, gen: Int,
+histChatId: Long, histMsgId: Long, fromId: Long,
+acc: LinkedHashMap<Long, ChatMsg>, noNewRetries: Int,
+canFallback: Boolean
 ) {
 if (gen != threadGen || openThreadMsgId != msgId) return
-send(TdApi.GetMessageThreadHistory(chatId, msgId, fromId, 0, 100), { obj ->
+send(TdApi.GetMessageThreadHistory(histChatId, histMsgId, fromId, 0, 100), { obj ->
 if (gen != threadGen || openThreadMsgId != msgId) return@send
 val page = (obj as? TdApi.Messages)?.messages?.toList() ?: emptyList()
 var added = 0
@@ -1358,32 +1385,46 @@ val oldest = acc.keys.minOrNull() ?: 0L
 when {
 acc.size >= 300 -> finishCommentsLoad(gen)
 added > 0 && page.size >= 100 ->
-fetchCommentsPage(chatId, msgId, gen, oldest, acc, 0)
+fetchCommentsPage(chatId, msgId, gen, histChatId, histMsgId, oldest, acc, 0, canFallback)
 added > 0 -> finishCommentsLoad(gen)
-noNewRetries < 4 -> {
-// 这批没新条：可能真没评论，也可能服务器评论还没拉到本地，
-// 延迟再问几轮（和消息历史同理）；界面先显示已到的。
+// 没新条：有评论数却拉不到时多等几轮服务器落地；
+// 确认没评论（串信息说 0 条/入口无计数）就尽快显示暂无评论。
+noNewRetries < if (threadExpectedCount > 0) 6 else 1 -> {
 if (acc.isEmpty() && noNewRetries == 0) publishComments(false)
 Thread {
 Thread.sleep(800)
 if (gen == threadGen && openThreadMsgId == msgId)
-fetchCommentsPage(chatId, msgId, gen, oldest, acc, noNewRetries + 1)
+fetchCommentsPage(chatId, msgId, gen, histChatId, histMsgId, oldest, acc, noNewRetries + 1, canFallback)
 }.start()
 }
+// 讨论群坐标拉不到就换频道坐标再试一轮，反之亦然
+canFallback && acc.isEmpty() ->
+fetchCommentsPage(chatId, msgId, gen, chatId, msgId, 0, acc, 0, false)
 else -> finishCommentsLoad(gen)
 }
 }, { e ->
 if (gen != threadGen || openThreadMsgId != msgId) return@send
-log("拉评论失败 chat=$chatId msg=$msgId ${e.code} ${e.message}")
-if (acc.isEmpty() && noNewRetries < 2) {
+log("拉评论失败 histChat=$histChatId histMsg=$histMsgId ${e.code} ${e.message} " +
+"infoOk=$threadInfoOk 期望评论数=$threadExpectedCount 已拉=${acc.size}")
+when {
+// 已经拉到评论：延迟失败绝不关页，按已拉到的完成
+acc.isNotEmpty() -> finishCommentsLoad(gen)
+noNewRetries < 3 -> {
 Thread {
-Thread.sleep(1000)
+Thread.sleep(800L * (noNewRetries + 1))
 if (gen == threadGen && openThreadMsgId == msgId)
-fetchCommentsPage(chatId, msgId, gen, fromId, acc, noNewRetries + 1)
+fetchCommentsPage(chatId, msgId, gen, histChatId, histMsgId, fromId, acc, noNewRetries + 1, canFallback)
 }.start()
-} else if (acc.isEmpty()) {
-publishComments(true, "评论区打不开，频道可能未开启评论")
-} else finishCommentsLoad(gen)
+}
+canFallback ->
+fetchCommentsPage(chatId, msgId, gen, chatId, msgId, 0, acc, 0, false)
+// 串信息已拿到 = 评论已开启，只是还没建串/历史没落地：
+// 显示暂无评论、输入框照常发第一条，不报未开启、不退出
+threadInfoOk -> finishCommentsLoad(gen)
+// 有评论数却两条路都拉不到：是加载失败不是未开启，留在页上
+threadExpectedCount > 0 -> publishComments(true, "评论加载失败，稍后重试")
+else -> publishComments(true, "评论区打不开，频道可能未开启评论")
+}
 }, quietError = true)
 }
 
@@ -1401,6 +1442,8 @@ openThreadChatId = 0
 openThreadMsgId = 0
 threadChatId = 0
 threadId = 0
+threadInfoOk = false
+threadExpectedCount = -1
 threadGen++
 synchronized(threadMsgs) { threadMsgs.clear() }
 if (wasThreadChat != 0L && wasThreadChat != openHistoryChatId)
@@ -1421,6 +1464,7 @@ if (info == null || openThreadMsgId != msgId) {
 cb.onError("评论发送失败，频道可能未开启评论")
 return@send
 }
+threadInfoOk = true
 threadChatId = info.chatId
 threadId = info.messageThreadId
 doSendComment(t, 0)

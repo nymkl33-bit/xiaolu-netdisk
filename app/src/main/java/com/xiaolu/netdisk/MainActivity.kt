@@ -120,6 +120,7 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
     private lateinit var searchBar: TextInputLayout
     private lateinit var headerSearchBtn: ImageButton
     private lateinit var headerAddBtn: ImageButton
+    private lateinit var headerLeftSpacer: View
     private var searchQuery = ""
     // 全局搜索三段结果（未添加/已添加/聊天记录），query 对不上就是还在搜
     private var searchResultQuery = ""
@@ -359,9 +360,10 @@ chatFolders = tg.currentChatFolders()
             setOnClickListener { goBack() }
         }
         header.addView(headerBack)
-        header.addView(View(this).apply {
+        headerLeftSpacer = View(this).apply {
             layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
-        })
+        }
+        header.addView(headerLeftSpacer)
         headerTitle = TextView(this).apply {
             text = "聊天"
             gravity = Gravity.CENTER
@@ -419,7 +421,6 @@ chatFolders = tg.currentChatFolders()
         searchEdit.addTextChangedListener(object : android.text.TextWatcher {
             override fun afterTextChanged(e: android.text.Editable?) {
                 searchQuery = e?.toString()?.trim() ?: ""
-                if (tab == 3) tab = 0
                 openFolderId = null
                 folderLimit = 30; contactLimit = 100
                 // 聊天页搜索走全局三段（未添加/已添加/聊天记录），防抖 350ms
@@ -1520,20 +1521,31 @@ chatFolders = tg.currentChatFolders()
             if (cid == null || !::tg.isInitialized || tg.canPostIn(cid)) View.VISIBLE else View.GONE
     }
 
-    // 顶栏按钮按页：聊天页不要加号；联系人页不要搜索、加号是新建。
-    // 用 INVISIBLE 占位，标题始终居中不偏。
+    // 顶栏按钮按页：聊天页不要加号、搜索靠右贴边；联系人页不要搜索、
+    // 加号是新建；设置页不要加号、留搜索（搜设置名字）。
+    // 左边占位宽度跟着右边按钮数走，标题始终居中不偏。
     private fun updateHeaderButtons() {
         if (!::headerSearchBtn.isInitialized) return
         val chatListPage = tab == 0 && !showFolders && openFolderId == null
+        val noAdd = chatListPage || tab == 3
         headerSearchBtn.visibility =
             if (tab == 1) View.INVISIBLE else View.VISIBLE
         headerAddBtn.visibility =
-            if (chatListPage) View.INVISIBLE else View.VISIBLE
+            if (noAdd) View.GONE else View.VISIBLE
+        if (::headerLeftSpacer.isInitialized) {
+            // 右边占几个按钮位，左边就补几个（返回箭头占一个）
+            val rightSlots = if (noAdd) 1 else 2
+            headerLeftSpacer.layoutParams =
+                LinearLayout.LayoutParams(dp(44 * (rightSlots - 1)), dp(44))
+        }
         if (::searchBar.isInitialized) {
             if (tab == 1) searchBar.visibility = View.GONE
             else if (searchQuery.isNotEmpty()) searchBar.visibility = View.VISIBLE
-            searchBar.hint = if (chatListPage) "搜索账号或聊天记录"
-                else "搜索文件夹或标签"
+            searchBar.hint = when {
+                chatListPage -> "搜索账号或聊天记录"
+                tab == 3 -> "搜索设置"
+                else -> "搜索文件夹或标签"
+            }
         }
     }
 
@@ -2078,7 +2090,7 @@ chatFolders = tg.currentChatFolders()
             tab == 1 && contactsSection == null -> "contacts:home"
             tab == 1 -> "contacts:$contactsSection"
             tab == 2 -> "discover:$searchQuery"
-            else -> "settings"
+            else -> "settings:$searchQuery"
         }
     }
 
@@ -4672,6 +4684,7 @@ chatFolders = tg.currentChatFolders()
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            tag = label
             setPadding(dp(18), dp(14), dp(14), dp(14))
             if (onClick != null) {
                 isClickable = true; isFocusable = true
@@ -4714,6 +4727,7 @@ chatFolders = tg.currentChatFolders()
     }
 
     private fun settingsDivider(): View = View(this).apply {
+        tag = "settings-divider"
         setBackgroundColor(Color.rgb(240, 240, 240))
         layoutParams = LinearLayout.LayoutParams(-1, maxOf(1, dp(1))).apply {
             leftMargin = dp(63); rightMargin = dp(18)
@@ -4810,6 +4824,7 @@ chatFolders = tg.currentChatFolders()
         })
         profileRow.addView(profileCol)
         profile.addView(profileRow)
+        profile.tag = "profile:${tg.meDisplayName} ${tg.mePhone} ${tg.meUsername}"
         content.addView(profile)
 
         // 账号与频道
@@ -4937,6 +4952,41 @@ chatFolders = tg.currentChatFolders()
                     .show()
             })
             content.addView(dangerCard)
+        }
+
+        // 设置搜索：按设置名字过滤，只留名字里有搜索词的行，
+        // 整张卡没匹配就整卡藏掉；资料卡按名字/电话/账号匹配
+        val q = searchQuery.trim()
+        if (q.isNotEmpty()) {
+            var anyVisible = false
+            for (i in 0 until content.childCount) {
+                val card = content.getChildAt(i) as? LinearLayout ?: continue
+                val cardTag = card.tag as? String
+                if (cardTag != null && cardTag.startsWith("profile:")) {
+                    val show = cardTag.contains(q, true)
+                    card.visibility = if (show) View.VISIBLE else View.GONE
+                    if (show) anyVisible = true
+                    continue
+                }
+                var cardVisible = false
+                for (j in 0 until card.childCount) {
+                    val label = card.getChildAt(j).tag as? String
+                    if (label != null && label != "settings-divider" &&
+                        label.contains(q, true)) cardVisible = true
+                }
+                for (j in 0 until card.childCount) {
+                    val child = card.getChildAt(j)
+                    val label = child.tag as? String
+                    // 无标签的是代理输入框：卡里有匹配行就一起留着能填
+                    val show = if (label == null) cardVisible
+                        else label != "settings-divider" && label.contains(q, true)
+                    child.visibility = if (show) View.VISIBLE else View.GONE
+                }
+                card.visibility = if (cardVisible) View.VISIBLE else View.GONE
+                if (cardVisible) anyVisible = true
+            }
+            if (!anyVisible) content.addView(emptyState(
+                R.drawable.ic_search, "没找到「$q」相关设置"))
         }
     }
 

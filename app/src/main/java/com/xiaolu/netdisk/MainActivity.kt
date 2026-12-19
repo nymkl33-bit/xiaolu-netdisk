@@ -2822,7 +2822,7 @@ contactPrivates = tg.currentPrivates()
     }
 
     // 聊天页：顶部固定「小鹿网盘」文件夹入口，下面是有新消息/主动发起的会话，
-    // 按最后消息时间倒序（新消息在上面），长按手动删除（只移出列表）
+    // 置顶在最上面，其余按最后消息时间倒序；长按菜单：置顶/归档/静音/删除或退出
     private fun renderChatList() {
         val chats = tg.currentChatList()
         val q = searchQuery
@@ -2844,7 +2844,7 @@ contactPrivates = tg.currentPrivates()
             content.addView(emptyState(
                 R.drawable.ic_chat,
                 if (q.isNotEmpty()) "没找到相关会话"
-                else "暂无会话\n有新消息的会话会出现在这里，一直留到长按删除\n静音的群组/频道不显示在这里"
+                else "暂无会话\n有新消息的会话会出现在这里，一直留到长按归档\n静音的群组/频道不显示在这里"
             ))
             return
         }
@@ -2869,25 +2869,14 @@ contactPrivates = tg.currentPrivates()
                 }
             }
             content.addView(contactRow(
-                e.name.ifBlank { "未命名" },
+                (if (e.pinned) "📌 " else "") + e.name.ifBlank { "未命名" },
                 e.lastMsgText.ifBlank {
                     if (e.username.isNotEmpty()) "@${e.username}" else ""
                 },
                 e.photoPath, icon,
                 unread = e.unreadCount, muted = e.muted,
                 timeText = fmtChatTime(e.lastMsgDate), rowTag = e.chatId,
-                onLongClick = {
-                    androidx.appcompat.app.AlertDialog.Builder(this)
-                        .setTitle(e.name.ifBlank { "未命名" })
-                        .setMessage("从聊天列表删除？只从这里移除，不删 Telegram 里的聊天；对方再发新消息会重新出现。")
-                        .setPositiveButton("删除") { _, _ ->
-                            tg.removeFromChatList(e.chatId)
-                            toast("已从聊天列表删除")
-                            render()
-                        }
-                        .setNegativeButton("取消", null)
-                        .show()
-                },
+                onLongClick = { showChatMenu(e) },
                 onClick = openChat
             ))
         }
@@ -3563,7 +3552,242 @@ contactPrivates = tg.currentPrivates()
             })
             bubble.addView(row)
         }
+        // 长按气泡弹菜单（编辑/复制/删除）；子视图（图片/文件/评论行）
+        // 也挂上，免得长按在媒体上被子视图吃掉没反应
+        fun attachLong(v: View) {
+            v.isLongClickable = true
+            v.setOnLongClickListener { showMessageMenu(m); true }
+            if (v is android.view.ViewGroup) {
+                for (i in 0 until v.childCount) attachLong(v.getChildAt(i))
+            }
+        }
+        attachLong(bubble)
         return bubble
+    }
+
+    private data class CardMenuItem(
+        val iconRes: Int, val label: String, val danger: Boolean = false,
+        val action: () -> Unit
+    )
+
+    // 长按菜单统一样式（Guo 截图）：大圆角白卡、图标行、危险项红色
+    // 分隔线，不用磨砂玻璃。消息长按和会话长按共用。
+    private fun showCardMenu(items: List<CardMenuItem>) {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+            background = android.graphics.drawable.GradientDrawable().apply {
+                cornerRadius = dp(28).toFloat()
+                setColor(Color.WHITE)
+                setStroke(maxOf(1, dp(1)), Color.rgb(232, 232, 232))
+            }
+            elevation = dp(10).toFloat()
+        }
+        val dialog = android.app.Dialog(this).apply {
+            requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
+            setContentView(card)
+            window?.setBackgroundDrawable(
+                android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+            window?.setDimAmount(0.25f)
+        }
+        var firstDanger = true
+        for (item in items) {
+            if (item.danger && firstDanger && card.childCount > 0) {
+                card.addView(View(this).apply {
+                    setBackgroundColor(Color.rgb(235, 235, 235))
+                    layoutParams = LinearLayout.LayoutParams(-1, maxOf(1, dp(1))).apply {
+                        leftMargin = dp(18); rightMargin = dp(18)
+                        topMargin = dp(6); bottomMargin = dp(6)
+                    }
+                })
+            }
+            if (item.danger) firstDanger = false
+            val fg = if (item.danger) Color.rgb(179, 38, 30)
+                else Color.rgb(28, 28, 30)
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(18), dp(15), dp(24), dp(15))
+                isClickable = true; isFocusable = true
+                layoutParams = LinearLayout.LayoutParams(dp(280), -2)
+                setOnClickListener { dialog.dismiss(); item.action() }
+            }
+            row.addView(ImageView(this).apply {
+                setImageResource(item.iconRes)
+                imageTintList = ColorStateList.valueOf(fg)
+                layoutParams = LinearLayout.LayoutParams(dp(25), dp(25))
+            })
+            row.addView(TextView(this).apply {
+                text = item.label
+                textSize = 17f
+                setTextColor(fg)
+                setPadding(dp(20), 0, 0, 0)
+                layoutParams = LinearLayout.LayoutParams(-2, -2)
+            })
+            card.addView(row)
+        }
+        dialog.show()
+    }
+
+    // 聊天页会话长按：置顶/取消置顶、归档（只从聊天页删）、
+    // 静音/取消静音、删除（私聊/Bot）或退出（群组/频道，红色）
+    private fun showChatMenu(e: ContactEntry) {
+        val isPrivate = e.scopeKind == "private"
+        showCardMenu(listOf(
+            CardMenuItem(R.drawable.ic_menu_pin,
+                if (e.pinned) "取消置顶" else "置顶") {
+                tg.togglePin(e.chatId, !e.pinned)
+                toast(if (e.pinned) "已取消置顶" else "已置顶")
+                scheduleRender(400)
+            },
+            CardMenuItem(R.drawable.ic_menu_archive, "归档") {
+                tg.removeFromChatList(e.chatId)
+                toast("已归档，只从聊天页移除")
+                render()
+            },
+            CardMenuItem(R.drawable.ic_menu_mute,
+                if (e.muted) "取消静音" else "静音") {
+                tg.toggleMute(e.chatId, !e.muted)
+                toast(if (e.muted) "已取消静音" else "已静音")
+                scheduleRender(400)
+            },
+            CardMenuItem(R.drawable.ic_menu_delete,
+                if (isPrivate) "删除" else "退出", danger = true) {
+                androidx.appcompat.app.AlertDialog.Builder(this)
+                    .setTitle(e.name.ifBlank { "未命名" })
+                    .setMessage(if (isPrivate)
+                        "删除这个聊天？Telegram 里的聊天记录会一起删掉。"
+                    else if (e.scopeKind == "channel")
+                        "退出这个频道？退出后不再接收它的消息。"
+                    else "退出这个群组？退出后不再接收它的消息。")
+                    .setPositiveButton(if (isPrivate) "删除" else "退出") { _, _ ->
+                        tg.deleteOrLeaveChat(e.chatId, e.scopeKind)
+                        toast(if (isPrivate) "已删除" else "已退出")
+                        scheduleRender(600)
+                    }
+                    .setNegativeButton("取消", null)
+                    .show()
+            }
+        ))
+    }
+
+    // 消息长按菜单：大圆角白卡、图标行、删除红色分隔线（Guo 截图样式），
+    // 不用磨砂玻璃。权限以 TDLib GetMessageProperties 为准：
+    // 能编辑才给「编辑」，能删才给「删除」，有文字/说明才给「复制」。
+    private fun showMessageMenu(m: ChatMsg) {
+        val chatId = if (m.chatId != 0L) m.chatId
+            else openChatId ?: return
+        tg.messageProperties(chatId, m.id) { canEdit, canDelAll, canDelSelf ->
+            ui.post {
+                if (isFinishing || isDestroyed) return@post
+                val copyText = when {
+                    m.kind == "text" -> m.text
+                    m.caption.isNotBlank() -> m.caption
+                    m.text.isNotBlank() && m.kind != "sticker" -> m.text
+                    else -> ""
+                }
+                val items = mutableListOf<Triple<Int, String, () -> Unit>>()
+                if (canEdit) items.add(Triple(R.drawable.ic_menu_edit, "编辑") {
+                    showEditMessageDialog(m, chatId)
+                })
+                if (copyText.isNotBlank()) items.add(
+                    Triple(R.drawable.ic_menu_copy, "复制") {
+                        val cm = getSystemService(Context.CLIPBOARD_SERVICE)
+                            as android.content.ClipboardManager
+                        cm.setPrimaryClip(
+                            android.content.ClipData.newPlainText("消息", copyText))
+                        toast("已复制")
+                    })
+                if (items.isEmpty() && !canDelAll && !canDelSelf) {
+                    toast("这条消息没有可操作项")
+                    return@post
+                }
+                val menuItems = items.map { (icon, label, action) ->
+                    CardMenuItem(icon, label, action = action)
+                }.toMutableList()
+                if (canDelAll || canDelSelf) {
+                    menuItems.add(CardMenuItem(
+                        R.drawable.ic_menu_delete, "删除", danger = true) {
+                        tg.deleteMessage(chatId, m.id, canDelAll)
+                    })
+                }
+                showCardMenu(menuItems)
+            }
+        }
+    }
+
+    // 编辑自己消息：文字改正文，媒体改说明；保存走 TDLib EditMessageText/Caption
+    private fun showEditMessageDialog(m: ChatMsg, chatId: Long) {
+        val isCaption = m.kind != "text"
+        val edit = EditText(this).apply {
+            setText(if (isCaption) m.caption else m.text)
+            setSelection(text.length)
+            textSize = 16f
+            setTextColor(Color.rgb(28, 28, 30))
+            hint = if (isCaption) "说明" else "消息"
+            inputType = InputType.TYPE_CLASS_TEXT or
+                InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+                InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+            minLines = 2; maxLines = 8
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+            background = android.graphics.drawable.GradientDrawable().apply {
+                cornerRadius = dp(16).toFloat()
+                setColor(Color.rgb(247, 246, 243))
+                setStroke(maxOf(1, dp(1)), Color.rgb(232, 232, 232))
+            }
+        }
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(18), dp(20), dp(14))
+            background = android.graphics.drawable.GradientDrawable().apply {
+                cornerRadius = dp(28).toFloat()
+                setColor(Color.WHITE)
+            }
+            addView(TextView(this@MainActivity).apply {
+                text = if (isCaption) "编辑说明" else "编辑消息"
+                textSize = 18f
+                setTextColor(Color.rgb(28, 28, 30))
+                setPadding(dp(2), 0, 0, dp(12))
+            })
+            addView(edit, LinearLayout.LayoutParams(dp(300), -2))
+        }
+        val dialog = android.app.Dialog(this).apply {
+            requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
+            setContentView(card)
+            window?.setBackgroundDrawable(
+                android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+            window?.setDimAmount(0.25f)
+            window?.setSoftInputMode(
+                android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE)
+        }
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+            setPadding(0, dp(12), 0, 0)
+        }
+        btnRow.addView(TextView(this).apply {
+            text = "取消"; textSize = 16f
+            setTextColor(Color.rgb(110, 110, 115))
+            setPadding(dp(16), dp(10), dp(16), dp(10))
+            isClickable = true
+            setOnClickListener { dialog.dismiss() }
+        })
+        btnRow.addView(TextView(this).apply {
+            text = "保存"; textSize = 16f
+            setTextColor(Color.rgb(28, 28, 30))
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            setPadding(dp(16), dp(10), dp(8), dp(10))
+            isClickable = true
+            setOnClickListener {
+                val t = edit.text.toString().trim()
+                if (!isCaption && t.isEmpty()) { toast("消息不能为空"); return@setOnClickListener }
+                dialog.dismiss()
+                tg.editMessage(chatId, m.id, t, isCaption)
+            }
+        })
+        card.addView(btnRow)
+        dialog.show()
+        edit.requestFocus()
     }
 
     private fun onChatMediaTap(m: ChatMsg) {

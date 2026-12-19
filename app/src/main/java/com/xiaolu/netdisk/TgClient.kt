@@ -30,7 +30,9 @@ var lastMsgId: Long = 0,
 var archived: Boolean = false,
 // 频道发言权：创建者或有发帖权限的管理员才 true，非管理员频道隐藏输入框
 var canPost: Boolean = true,
-var supergroupId: Long = 0
+var supergroupId: Long = 0,
+// 主列表置顶（聊天页置顶的排最上面）
+var pinned: Boolean = false
 )
 
 data class ChatMsg(
@@ -50,7 +52,9 @@ var sending: Boolean = false, var sendFailed: Boolean = false,
 var senderId: Long = 0, var senderIsChat: Boolean = false,
 var senderPhotoFileId: Int = 0, var senderPhotoPath: String = "",
 // 评论区：replyCount<0 表示没有留言串信息；频道帖气泡下显示「评论 N」入口
-var replyCount: Int = -1, var isChannelPost: Boolean = false
+var replyCount: Int = -1, var isChannelPost: Boolean = false,
+// 消息所在聊天（编辑/删除/查权限用；评论是讨论群 id，原帖是频道 id）
+var chatId: Long = 0
 )
 
 data class Folder(
@@ -190,6 +194,57 @@ removed[chatId] = entryOf(chatId)?.lastMsgDate ?: 0
 saveChatList(inIds, removed)
 cb.onChatUpdated(chatId)
 }
+// 置顶/取消置顶（主列表，TG 同步；聊天页置顶排最上面）
+fun togglePin(chatId: Long, pinned: Boolean) {
+send(TdApi.ToggleChatIsPinned(TdApi.ChatListMain(), chatId, pinned), {
+entryOf(chatId)?.pinned = pinned
+cb.onChatUpdated(chatId)
+}, { e ->
+log("置顶切换失败 chat=$chatId ${e.code} ${e.message}")
+cb.onError(if (pinned) "置顶失败，可能已达置顶上限" else "取消置顶失败")
+}, quietError = true)
+}
+
+// 静音/取消静音（单聊设置，TG 同步；静音群组/频道会从聊天页消失，私聊保留）
+fun toggleMute(chatId: Long, mute: Boolean) {
+val settings = TdApi.ChatNotificationSettings(
+false, if (mute) Int.MAX_VALUE else 0,
+true, 0, true, true, true, false, true, 0,
+true, true, true, false, true, false)
+send(TdApi.SetChatNotificationSettings(chatId, settings), {
+entryOf(chatId)?.let {
+it.muteUseDefault = false
+it.muteFor = if (mute) Int.MAX_VALUE else 0
+it.muted = mute
+}
+cb.onChatUpdated(chatId)
+}, { e ->
+log("静音切换失败 chat=$chatId ${e.code} ${e.message}")
+cb.onError(if (mute) "静音失败" else "取消静音失败")
+}, quietError = true)
+}
+
+// 删除/退出：私聊和 Bot 删聊天，群组/频道退出。删完从本地列表清掉。
+fun deleteOrLeaveChat(chatId: Long, scopeKind: String) {
+val query: TdApi.Function<*> = if (scopeKind == "private")
+TdApi.DeleteChat(chatId) else TdApi.LeaveChat(chatId)
+send(query, {
+log("已删除/退出 chat=$chatId kind=$scopeKind")
+val inIds = inChatIds(); val removed = removedChatDates()
+inIds.remove(chatId); removed.remove(chatId)
+saveChatList(inIds, removed)
+cachedGroups = cachedGroups.filter { it.chatId != chatId }
+cachedChannels = cachedChannels.filter { it.chatId != chatId }
+cachedBots = cachedBots.filter { it.chatId != chatId }
+cachedPrivates = cachedPrivates.filter { it.chatId != chatId }
+cb.onContacts(cachedGroups, cachedChannels, cachedBots, cachedPrivates)
+cb.onChatUpdated(chatId)
+}, { e ->
+log("删除/退出失败 chat=$chatId ${e.code} ${e.message}")
+cb.onError(if (scopeKind == "private") "删除失败" else "退出失败，可能需要先转让群主")
+}, quietError = true)
+}
+
 // 首次/重拉列表时播种：有未读（新消息）或最后一条是自己发的（主动发起）进聊天列表；
 // 手动删过的，只有出现比删除时更新的消息才回来
 private fun seedChatList(entries: List<ContactEntry>) {
@@ -213,7 +268,8 @@ val inIds = inChatIds()
 return allEntries().filter {
 it.chatId in inIds && !(it.muted && it.scopeKind != "private")
 }
-.sortedWith(compareByDescending<ContactEntry> { it.lastMsgDate }
+.sortedWith(compareByDescending<ContactEntry> { it.pinned }
+.thenByDescending { it.lastMsgDate }
 .thenBy { it.name })
 }
 
@@ -421,6 +477,17 @@ scheduleReload()
 }
 if (authState == "READY") onIncomingMessage(m)
 }
+is TdApi.UpdateChatPosition -> {
+entryOf(obj.chatId)?.let {
+val pos = obj.position
+if (pos?.list is TdApi.ChatListMain) {
+it.pinned = pos.isPinned && pos.order != 0L
+if (pos.order != 0L) it.archived = false
+}
+if (pos?.list is TdApi.ChatListArchive && pos.order != 0L) it.archived = true
+cb.onChatUpdated(obj.chatId)
+}
+}
 is TdApi.UpdateChatLastMessage -> {
 val e = entryOf(obj.chatId)
 if (e != null && obj.lastMessage != null) {
@@ -545,6 +612,7 @@ fresh.senderPhotoFileId = oldMsg.senderPhotoFileId
 fresh.senderPhotoPath = oldMsg.senderPhotoPath
 fresh.replyCount = oldMsg.replyCount
 fresh.isChannelPost = oldMsg.isChannelPost
+fresh.chatId = oldMsg.chatId
 fillContent(fresh, obj.newContent)
 historyMsgs[idx] = fresh
 }
@@ -562,6 +630,7 @@ val fresh = ChatMsg(oldMsg.id, "", oldMsg.date, oldMsg.outgoing, oldMsg.senderNa
 fresh.senderId = oldMsg.senderId; fresh.senderIsChat = oldMsg.senderIsChat
 fresh.senderPhotoFileId = oldMsg.senderPhotoFileId
 fresh.senderPhotoPath = oldMsg.senderPhotoPath
+fresh.chatId = oldMsg.chatId
 fillContent(fresh, obj.newContent)
 threadMsgs[idx] = fresh
 hit = true
@@ -590,6 +659,17 @@ if (authState == "READY" &&
 is TdApi.UpdateDeleteMessages -> {
 if (authState == "READY" &&
 (obj.chatId == CHANNEL_ID || obj.chatId == DISCUSSION_ID)) scheduleReload()
+val delIds = obj.messageIds?.toSet() ?: emptySet()
+if (delIds.isNotEmpty() && obj.chatId == openHistoryChatId) {
+synchronized(historyMsgs) { historyMsgs.removeAll { it.id in delIds } }
+if (historyLoadingChatId != obj.chatId)
+cb.onChatHistory(obj.chatId, synchronized(historyMsgs) { historyMsgs.toList() }, true)
+}
+if (delIds.isNotEmpty() && openThreadMsgId != 0L && obj.chatId == threadChatId) {
+var hit = false
+synchronized(threadMsgs) { hit = threadMsgs.removeAll { it.id in delIds } }
+if (hit) publishComments(true)
+}
 }
 is TdApi.UpdateFile -> {
 val f = obj.file
@@ -906,6 +986,9 @@ e.muteUseDefault = chat.notificationSettings?.useDefaultMuteFor ?: true
 e.muteFor = chat.notificationSettings?.muteFor ?: 0
 e.scopeKind = scopeKind
 e.archived = chat.id in archivedIds
+e.pinned = chat.positions?.any {
+it.list is TdApi.ChatListMain && it.isPinned && it.order != 0L
+} ?: false
 e.lastOutgoing = chat.lastMessage?.isOutgoing ?: false
 e.lastMsgId = chat.lastMessage?.id ?: 0
 if (e.lastMsgId > 0 &&
@@ -1578,6 +1661,97 @@ cb.onError("发送失败，检查连接后重试")
 )
 }
 
+// 长按菜单权限：能不能编辑/删除以 TDLib 为准（自己消息、频道管理员帖等）
+fun messageProperties(chatId: Long, msgId: Long,
+onResult: (canEdit: Boolean, canDeleteForAll: Boolean, canDeleteForSelf: Boolean) -> Unit) {
+send(TdApi.GetMessageProperties(chatId, msgId), { obj ->
+val p = obj as? TdApi.MessageProperties
+onResult(p?.canBeEdited == true, p?.canBeDeletedForAllUsers == true,
+p?.canBeDeletedOnlyForSelf == true)
+}, { e ->
+log("查消息权限失败 chat=$chatId ${e.code} ${e.message}")
+onResult(false, false, false)
+}, quietError = true)
+}
+
+// 编辑自己消息：文字消息改 text，媒体消息改说明 caption
+fun editMessage(chatId: Long, msgId: Long, newText: String, isCaption: Boolean) {
+val t = newText.trim()
+val query: TdApi.Function<*> = if (isCaption)
+TdApi.EditMessageCaption(chatId, msgId, null,
+TdApi.FormattedText(t, emptyArray()), false)
+else TdApi.EditMessageText(chatId, msgId, null,
+TdApi.InputMessageText(TdApi.FormattedText(t, emptyArray()), null, true))
+send(query, { obj ->
+val m = obj as? TdApi.Message
+log("消息已编辑 chat=$chatId id=$msgId")
+if (m != null) applyEditedMessage(m)
+else applyEditedText(chatId, msgId, t, isCaption)
+}, { e ->
+log("编辑消息失败 chat=$chatId ${e.code} ${e.message}")
+cb.onError("编辑失败，可能已超过可编辑时间")
+}, quietError = true)
+}
+
+private fun applyEditedMessage(m: TdApi.Message) {
+var inThread = false
+synchronized(threadMsgs) {
+val idx = threadMsgs.indexOfFirst { it.id == m.id && it.chatId == m.chatId }
+if (idx >= 0) {
+val fresh = toChatMsg(m); fresh.senderName = threadMsgs[idx].senderName
+threadMsgs[idx] = fresh; inThread = true
+}
+}
+if (inThread) publishComments(true)
+if (m.chatId == openHistoryChatId) {
+synchronized(historyMsgs) {
+val idx = historyMsgs.indexOfFirst { it.id == m.id }
+if (idx >= 0) {
+val fresh = toChatMsg(m); fresh.senderName = historyMsgs[idx].senderName
+historyMsgs[idx] = fresh
+}
+}
+if (historyLoadingChatId != m.chatId)
+cb.onChatHistory(m.chatId, synchronized(historyMsgs) { historyMsgs.toList() }, true)
+}
+cb.onChatUpdated(m.chatId)
+}
+
+private fun applyEditedText(chatId: Long, msgId: Long, t: String, isCaption: Boolean) {
+synchronized(historyMsgs) {
+for (h in historyMsgs) if (h.id == msgId && h.chatId == chatId) {
+if (isCaption) h.caption = t else h.text = t
+}
+}
+synchronized(threadMsgs) {
+for (h in threadMsgs) if (h.id == msgId && h.chatId == chatId) {
+if (isCaption) h.caption = t else h.text = t
+}
+}
+if (chatId == openHistoryChatId && historyLoadingChatId != chatId)
+cb.onChatHistory(chatId, synchronized(historyMsgs) { historyMsgs.toList() }, true)
+if (openThreadMsgId != 0L && chatId == threadChatId) publishComments(true)
+}
+
+// 删除消息：revoke=true 对所有人删（自己消息/管理员），false 只删自己这边
+fun deleteMessage(chatId: Long, msgId: Long, revoke: Boolean) {
+send(TdApi.DeleteMessages(chatId, longArrayOf(msgId), revoke), {
+log("消息已删除 chat=$chatId id=$msgId revoke=$revoke")
+synchronized(historyMsgs) { historyMsgs.removeAll { it.id == msgId && it.chatId == chatId } }
+var inThread = false
+synchronized(threadMsgs) {
+inThread = threadMsgs.removeAll { it.id == msgId && it.chatId == chatId }
+}
+if (chatId == openHistoryChatId && historyLoadingChatId != chatId)
+cb.onChatHistory(chatId, synchronized(historyMsgs) { historyMsgs.toList() }, true)
+if (inThread) publishComments(true)
+cb.onChatUpdated(chatId)
+}, { e ->
+log("删除消息失败 chat=$chatId ${e.code} ${e.message}")
+cb.onError("删除失败，可能没有权限")
+}, quietError = true)
+}
+
 private fun pickPhotoSize(sizes: Array<TdApi.PhotoSize>?, target: Int): TdApi.PhotoSize? {
 if (sizes.isNullOrEmpty()) return null
 return sizes.filter { it.width >= target }.minByOrNull { it.width }
@@ -1784,6 +1958,7 @@ synchronized(senderFetchPending) { senderFetchPending.remove(senderChatId) }
 
 private fun toChatMsg(m: TdApi.Message): ChatMsg {
 val msg = ChatMsg(m.id, "", m.date, m.isOutgoing, m.authorSignature ?: "")
+msg.chatId = m.chatId
 msg.replyCount = m.interactionInfo?.replyInfo?.replyCount ?: -1
 msg.isChannelPost = m.isChannelPost
 msg.sending = m.sendingState is TdApi.MessageSendingStatePending

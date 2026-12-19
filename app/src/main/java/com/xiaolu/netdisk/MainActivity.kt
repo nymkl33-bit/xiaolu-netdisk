@@ -1768,6 +1768,7 @@ chatFolders = tg.currentChatFolders()
         if (viewerOverlay != null) { closePhotoViewer(); return true }
         if (dramaEpSheet != null) { closeDramaEpSheet(); return true }
         if (dramaCatalog != null) { closeDramaCatalog(animated = true); return true }
+        if (dramaOverlay != null && dramaFullscreen) { exitDramaFullscreen(); return true }
         if (dramaOverlay != null) { closeDramaPlayer(); return true }
         if (pushAnimating) return true
         if (openThreadMsgId != null) {
@@ -5038,8 +5039,12 @@ private var dramaTopBar: LinearLayout? = null
 private var dramaBottom: LinearLayout? = null
 private var dramaEpStrip: LinearLayout? = null
 private var dramaEpStripScroll: HorizontalScrollView? = null
-private var dramaClearBtn: TextView? = null
+private var dramaClearBtn: ImageButton? = null
+private var dramaFullscreenBtn: TextView? = null
 private var dramaInfoVisible = true
+private var dramaFullscreen = false
+private var dramaVideoW = 0
+private var dramaVideoH = 0
 private var dramaTick: Runnable? = null
 private var dramaMp: android.media.MediaPlayer? = null
 private var dramaSpeed = 1f
@@ -5061,6 +5066,8 @@ private fun openDramaPlayer(folder: Folder? = null) {
     val dramas = dramaFolders()
     if (dramas.isEmpty()) { toast("还没有黄果短剧，频道发帖带 #黄果短剧 标签后这里出现"); return }
     closeDramaPlayer()
+    requestedOrientation =
+        android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
     val prefs = dramaPrefs()
     val start = folder ?: dramas.firstOrNull { it.msgId == prefs.getLong("last_folder", 0L) }
         ?: dramas.first()
@@ -5233,34 +5240,68 @@ private fun openDramaPlayer(folder: Folder? = null) {
     bottom.addView(stripRow)
     overlay.addView(bottom)
     dramaBottom = bottom
-    // 右下清屏/信息切换：清屏藏顶栏和底部信息，只留这个按钮
+    // 右下清屏/信息切换：四角展开图标（Guo 画的那种），清屏藏顶栏和底部信息，只留这个按钮
     dramaInfoVisible = true
-    dramaClearBtn = TextView(this).apply {
-        text = "清屏"
+    dramaFullscreen = false
+    dramaVideoW = 0; dramaVideoH = 0
+    dramaClearBtn = ImageButton(this).apply {
+        setImageResource(R.drawable.ic_expand_corners)
+        contentDescription = "清屏"
+        setColorFilter(Color.WHITE)
+        scaleType = ImageView.ScaleType.FIT_CENTER
+        setPadding(dp(11), dp(11), dp(11), dp(11))
+        background = android.graphics.drawable.GradientDrawable().apply {
+            cornerRadius = dp(22).toFloat()
+            setColor(Color.argb(110, 0, 0, 0))
+            setStroke(dp(1), Color.argb(120, 255, 255, 255))
+        }
+        layoutParams = FrameLayout.LayoutParams(dp(44), dp(44)).apply {
+            gravity = Gravity.BOTTOM or Gravity.END
+            rightMargin = dp(16); bottomMargin = dp(14)
+        }
+        setOnClickListener {
+            dramaInfoVisible = !dramaInfoVisible
+            applyDramaChrome()
+        }
+    }
+    overlay.addView(dramaClearBtn)
+    // 横屏视频画面下方黑边里的「全屏播放」：点后转横屏全屏（竖屏视频不显示）
+    dramaFullscreenBtn = TextView(this).apply {
+        text = "全屏播放"
         setTextColor(Color.WHITE); textSize = 14f
         gravity = Gravity.CENTER
-        setPadding(dp(16), dp(9), dp(16), dp(9))
+        setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_expand_corners, 0, 0, 0)
+        compoundDrawablePadding = dp(7)
+        compoundDrawableTintList = ColorStateList.valueOf(Color.WHITE)
+        setPadding(dp(18), dp(9), dp(18), dp(9))
         background = android.graphics.drawable.GradientDrawable().apply {
             cornerRadius = dp(20).toFloat()
             setColor(Color.argb(110, 0, 0, 0))
             setStroke(dp(1), Color.argb(120, 255, 255, 255))
         }
+        visibility = View.GONE
         layoutParams = FrameLayout.LayoutParams(-2, -2).apply {
-            gravity = Gravity.BOTTOM or Gravity.END
-            rightMargin = dp(16); bottomMargin = dp(16)
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
         }
         setOnClickListener {
-            dramaInfoVisible = !dramaInfoVisible
-            dramaTopBar?.visibility = if (dramaInfoVisible) View.VISIBLE else View.GONE
-            dramaBottom?.visibility = if (dramaInfoVisible) View.VISIBLE else View.GONE
-            text = if (dramaInfoVisible) "清屏" else "信息"
+            if (dramaFullscreen) exitDramaFullscreen() else enterDramaFullscreen()
         }
     }
-    overlay.addView(dramaClearBtn)
+    overlay.addView(dramaFullscreenBtn)
+    // 旋转/尺寸变化后全屏按钮跟着画面下沿重新定位
+    overlay.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+        layoutDramaFullscreenBtn()
+    }
     dramaOverlay = overlay
     (window.decorView as android.view.ViewGroup).addView(overlay)
     video.setOnPreparedListener { mp ->
         dramaMp = mp
+        dramaVideoW = mp.videoWidth; dramaVideoH = mp.videoHeight
+        mp.setOnVideoSizeChangedListener { _, w, h ->
+            dramaVideoW = w; dramaVideoH = h
+            layoutDramaFullscreenBtn()
+        }
+        layoutDramaFullscreenBtn()
         try { mp.playbackParams = mp.playbackParams.setSpeed(dramaSpeed) } catch (_: Throwable) {}
         if (dramaSeekToMs > 0) {
             mp.seekTo(dramaSeekToMs)
@@ -5340,6 +5381,8 @@ private fun playDramaEpisode(index: Int, posMs: Int) {
     saveDramaHistory()
     dramaEpIndex = index
     dramaSeekToMs = posMs
+    dramaVideoW = 0; dramaVideoH = 0
+    layoutDramaFullscreenBtn()
     val file = eps[index]
     refreshDramaEpStrip()
     dramaEpTv?.text = "第${index + 1}集 · 共${eps.size}集"
@@ -5468,6 +5511,67 @@ private fun stopDramaTick() {
     dramaTick = null
 }
 
+
+// 顶/底信息显隐 + 右下四角图标（展开=清屏，收起=信息）+ 全屏按钮显隐
+private fun applyDramaChrome() {
+    dramaTopBar?.visibility = if (dramaInfoVisible) View.VISIBLE else View.GONE
+    dramaBottom?.visibility = if (dramaInfoVisible) View.VISIBLE else View.GONE
+    dramaClearBtn?.apply {
+        setImageResource(if (dramaInfoVisible) R.drawable.ic_expand_corners
+            else R.drawable.ic_collapse_corners)
+        contentDescription = if (dramaInfoVisible) "清屏" else "信息"
+    }
+    layoutDramaFullscreenBtn()
+}
+
+// 全屏按钮只给横屏视频：竖屏时贴在画面下方黑边里居中；
+// 已全屏且信息显示时变成「退出全屏」，贴在底部信息上方
+private fun layoutDramaFullscreenBtn() {
+    val btn = dramaFullscreenBtn ?: return
+    val overlay = dramaOverlay ?: run { btn.visibility = View.GONE; return }
+    val landscapeVideo = dramaVideoW > dramaVideoH && dramaVideoH > 0
+    if (!landscapeVideo || !dramaInfoVisible) { btn.visibility = View.GONE; return }
+    val ow = overlay.width; val oh = overlay.height
+    if (ow <= 0 || oh <= 0) { overlay.post { layoutDramaFullscreenBtn() }; return }
+    btn.text = if (dramaFullscreen) "退出全屏" else "全屏播放"
+    val lp = btn.layoutParams as FrameLayout.LayoutParams
+    if (dramaFullscreen) {
+        lp.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+        lp.topMargin = 0
+        lp.bottomMargin = (dramaBottom?.height?.takeIf { it > 0 } ?: dp(230)) + dp(10)
+    } else {
+        // VideoView 居中信箱式显示，画面高按宽等比，按钮贴画面下沿下方
+        val dispH = minOf(oh, ow * dramaVideoH / dramaVideoW)
+        var top = (oh + dispH) / 2 + dp(14)
+        val bottomTop = dramaBottom?.top?.takeIf { it > 0 } ?: oh
+        val maxTop = bottomTop - dp(52)
+        if (top > maxTop) top = maxTop
+        lp.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+        lp.bottomMargin = 0
+        lp.topMargin = top
+    }
+    // 值没变不重复 requestLayout，防布局监听打转
+    btn.layoutParams = lp
+    if (btn.visibility != View.VISIBLE) btn.visibility = View.VISIBLE
+}
+
+private fun enterDramaFullscreen() {
+    if (dramaOverlay == null) return
+    dramaFullscreen = true
+    dramaInfoVisible = false
+    requestedOrientation =
+        android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+    applyDramaChrome()
+}
+
+private fun exitDramaFullscreen() {
+    dramaFullscreen = false
+    dramaInfoVisible = true
+    requestedOrientation =
+        android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+    applyDramaChrome()
+}
+
 private fun closeDramaPlayer() {
     val overlay = dramaOverlay ?: return
     saveDramaHistory()
@@ -5480,6 +5584,10 @@ private fun closeDramaPlayer() {
     dramaTimeTv = null; dramaPlayBtn = null; dramaCoverImg = null
     dramaTopBar = null; dramaBottom = null; dramaEpStrip = null
     dramaEpStripScroll = null; dramaClearBtn = null; dramaInfoVisible = true
+    dramaFullscreenBtn = null; dramaFullscreen = false
+    dramaVideoW = 0; dramaVideoH = 0
+    requestedOrientation =
+        android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
     dramaMp = null; dramaSpeedBtn = null
     dramaPlaying = false
 }

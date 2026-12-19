@@ -17,6 +17,7 @@
         android:label="小鹿网盘"
         android:theme="@style/Theme.Xiaolu"
         android:usesCleartextTraffic="false"
+        android:networkSecurityConfig="@xml/network_security_config"
         android:appComponentFactory="androidx.core.app.CoreComponentFactory">
         <activity
             android:name=".MainActivity"

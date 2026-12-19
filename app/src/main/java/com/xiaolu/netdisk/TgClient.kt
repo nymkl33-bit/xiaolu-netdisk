@@ -2337,6 +2337,24 @@ f.local?.isDownloadingCompleted == true
 
 fun cancelDownload(fileId: Int) = send(TdApi.CancelDownloadFile(fileId, false))
 
+// 黄果短剧边下边播：同步下载指定字节段，本地流媒体服务器在后台线程等它。
+// 一集几百 MB 不能等整集下完；播放器要哪段就下哪段（片头/片尾 moov/拖进度都行）。
+fun downloadRangeBlocking(fileId: Int, offset: Long, limit: Long): String? {
+val latch = java.util.concurrent.CountDownLatch(1)
+val pathRef = java.util.concurrent.atomic.AtomicReference<String?>(null)
+send(TdApi.DownloadFile(fileId, 32, offset, limit, true), { obj ->
+val f = obj as? TdApi.File
+val path = f?.local?.path?.takeIf { it.isNotEmpty() }
+pathRef.set(path)
+if (f != null) cb.onFile(f.id, path ?: "", f.local?.downloadedSize ?: 0,
+if (f.size > 0) f.size else f.expectedSize,
+f.local?.isDownloadingCompleted == true)
+latch.countDown()
+}, { latch.countDown() }, quietError = true)
+try { latch.await(90, java.util.concurrent.TimeUnit.SECONDS) } catch (_: Throwable) {}
+return pathRef.get()
+}
+
 private fun captionOf(content: TdApi.MessageContent?): String? = when (content) {
 is TdApi.MessageText -> content.text?.text
 is TdApi.MessagePhoto -> content.caption?.text?: ""

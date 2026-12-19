@@ -1141,6 +1141,10 @@ chatFolders = tg.currentChatFolders()
 
     override fun onFiles(folder: Folder) {
         ui.post {
+            if (dramaOverlay != null && folder.msgId == dramaFolderId &&
+                dramaVideo?.duration ?: 0 <= 0) {
+                playDrama(folder, resume = true)
+            }
             if (openChatId == null && openThreadMsgId == null &&
                 (openFolderId == folder.msgId || tab == 0 || tab == 2)) scheduleRender(600)
         }
@@ -1726,6 +1730,9 @@ chatFolders = tg.currentChatFolders()
 
     private fun goBack(): Boolean {
         if (viewerOverlay != null) { closePhotoViewer(); return true }
+        if (dramaEpSheet != null) { closeDramaEpSheet(); return true }
+        if (dramaCatalog != null) { closeDramaCatalog(); return true }
+        if (dramaOverlay != null) { closeDramaPlayer(); return true }
         if (pushAnimating) return true
         if (openThreadMsgId != null) {
             // 评论页整页推出，频道消息原样推回（位置不动）
@@ -1846,7 +1853,7 @@ chatFolders = tg.currentChatFolders()
     // 松手过阈值完成推挤，否则两页一起滑回、恢复原标签。纵向滚动不受影响
     override fun dispatchTouchEvent(ev: android.view.MotionEvent): Boolean {
         // 图片查看器打开时手势全归它（缩放/拖动/左右滑翻图），不触发翻页
-        if (viewerOverlay != null) return super.dispatchTouchEvent(ev)
+        if (viewerOverlay != null || dramaOverlay != null) return super.dispatchTouchEvent(ev)
         if (pushAnimating) return true
         when (ev.actionMasked) {
             android.view.MotionEvent.ACTION_DOWN -> {
@@ -2435,6 +2442,7 @@ chatFolders = tg.currentChatFolders()
     }
 
     override fun onPause() {
+        saveDramaHistory()
         activityResumed = false
         super.onPause()
         saveChatScroll()
@@ -2782,6 +2790,45 @@ chatFolders = tg.currentChatFolders()
 
     // 发现：推荐文件夹（频道全部文件夹，新的在前）+ 分类入口
     private fun renderDiscover() {
+        // 黄果短剧卡片：点进竖屏播放页（默认第一集，看过按历史续播）
+        val dramas = dramaFolders()
+        if (dramas.isNotEmpty()) {
+            val latest = dramas.last()
+            val prefs = dramaPrefs()
+            val lastDrama = dramas.firstOrNull { it.msgId == prefs.getLong("last_folder", 0L) }
+            val sub = if (lastDrama != null &&
+                prefs.getInt("f${lastDrama.msgId}_pos", 0) > 3000)
+                "上次看到《${lastDrama.title}》第${prefs.getInt("f${lastDrama.msgId}_ep", 0) + 1}集 · 点开续播"
+            else "共${dramas.size}部 · 上下滑切剧 · 点开看第一集"
+            content.addView(sectionTitle("黄果短剧"))
+            val cardView = card { openDramaPlayer() }
+            val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            if (latest.coverPath.isNotEmpty()) {
+                decodeCover(latest.coverPath, 720, 405)?.let { bmp ->
+                    col.addView(ImageView(this).apply {
+                        setImageBitmap(bmp)
+                        scaleType = ImageView.ScaleType.CENTER_CROP
+                        layoutParams = LinearLayout.LayoutParams(-1, dp(190))
+                    })
+                }
+            }
+            val texts = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(16), dp(14), dp(16), dp(16))
+            }
+            texts.addView(text("黄果短剧",
+                com.google.android.material.R.style.TextAppearance_Material3_TitleLarge).apply {
+                textSize = 22f
+            })
+            texts.addView(text(sub,
+                com.google.android.material.R.style.TextAppearance_Material3_BodyMedium,
+                cOnSurfaceVariant).apply {
+                textSize = 14f; setPadding(0, dp(4), 0, 0)
+            })
+            col.addView(texts)
+            cardView.addView(col)
+            content.addView(cardView)
+        }
         content.addView(sectionTitle("推荐"))
         if (folders.isEmpty()) {
             content.addView(emptyState(
@@ -4454,6 +4501,605 @@ chatFolders = tg.currentChatFolders()
             toast("分享失败")
         }
     }
+
+
+// ---------- 黄果短剧 ----------
+// 发现页卡片点进竖屏播放页：默认第一集，看过按历史（哪集+进度）续播；
+// 上下滑切不同剧；右上三杠打开剧集发现页，按第三个标签（题材）分类。
+// 频道帖标签格式：#黄果短剧 #第1季 #题材，留言区视频按顺序就是集数。
+private var dramaOverlay: FrameLayout? = null
+private var dramaCatalog: FrameLayout? = null
+private var dramaEpSheet: FrameLayout? = null
+private var dramaVideo: VideoView? = null
+private var dramaFolderId = 0L
+private var dramaEpIndex = 0
+private var dramaSeekToMs = 0
+private var dramaPlaying = false
+private var dramaTitleTv: TextView? = null
+private var dramaTagsRow: LinearLayout? = null
+private var dramaEpTv: TextView? = null
+private var dramaStatusTv: TextView? = null
+private var dramaSeek: SeekBar? = null
+private var dramaTimeTv: TextView? = null
+private var dramaPlayBtn: ImageButton? = null
+private var dramaCoverImg: ImageView? = null
+private var dramaTick: Runnable? = null
+private var dramaSaveCounter = 0
+private var dramaServer: java.net.ServerSocket? = null
+private var dramaServerPort = 0
+private val dramaStreamSizes = mutableMapOf<Int, Long>()
+
+private fun dramaFolders(): List<Folder> =
+    folders.filter { it.tags.firstOrNull() == "黄果短剧" }.asReversed()
+
+private fun dramaPrefs() = getSharedPreferences("drama_history", Context.MODE_PRIVATE)
+
+private fun dramaEpisodes(f: Folder): List<TgFile> =
+    f.files.filter { it.kind == "video" && it.fileId != 0 }
+
+private fun openDramaPlayer(folder: Folder? = null) {
+    val dramas = dramaFolders()
+    if (dramas.isEmpty()) { toast("还没有黄果短剧，频道发帖带 #黄果短剧 标签后这里出现"); return }
+    closeDramaPlayer()
+    val prefs = dramaPrefs()
+    val start = folder ?: dramas.firstOrNull { it.msgId == prefs.getLong("last_folder", 0L) }
+        ?: dramas.first()
+    val overlay = FrameLayout(this).apply {
+        setBackgroundColor(Color.BLACK)
+        layoutParams = FrameLayout.LayoutParams(-1, -1)
+        isClickable = true
+    }
+    val cover = ImageView(this).apply {
+        layoutParams = FrameLayout.LayoutParams(-1, -1)
+        scaleType = ImageView.ScaleType.CENTER_CROP
+        alpha = 0.55f
+    }
+    overlay.addView(cover)
+    dramaCoverImg = cover
+    val video = VideoView(this).apply {
+        layoutParams = FrameLayout.LayoutParams(-1, -1, Gravity.CENTER)
+    }
+    overlay.addView(video)
+    dramaVideo = video
+    // 点画面暂停/继续；上下滑切剧（上滑下一部，下滑上一部）
+    var downY = 0f; var downX = 0f; var downMs = 0L
+    video.setOnTouchListener { _, ev ->
+        when (ev.actionMasked) {
+            android.view.MotionEvent.ACTION_DOWN -> {
+                downY = ev.y; downX = ev.x; downMs = ev.eventTime
+            }
+            android.view.MotionEvent.ACTION_UP -> {
+                val dy = ev.y - downY; val dx = ev.x - downX
+                when {
+                    dy < -dp(70) && kotlin.math.abs(dy) > kotlin.math.abs(dx) * 1.5f ->
+                        switchDrama(1)
+                    dy > dp(70) && kotlin.math.abs(dy) > kotlin.math.abs(dx) * 1.5f ->
+                        switchDrama(-1)
+                    ev.eventTime - downMs < 350 &&
+                        kotlin.math.abs(dy) < dp(24) && kotlin.math.abs(dx) < dp(24) ->
+                        toggleDramaPlay()
+                }
+            }
+        }
+        true
+    }
+    val statusBarH = resources.getIdentifier("status_bar_height", "dimen", "android").let {
+        if (it > 0) resources.getDimensionPixelSize(it) else dp(24)
+    }
+    // 顶栏：左上返回，右上三杠（打开剧集发现页）
+    val topBar = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(dp(6), dp(8) + statusBarH, dp(6), dp(8))
+        layoutParams = FrameLayout.LayoutParams(-1, -2).apply { gravity = Gravity.TOP }
+    }
+    fun dramaBarBtn(res: Int, desc: String, onClick: () -> Unit) = ImageButton(this).apply {
+        setImageResource(res)
+        contentDescription = desc
+        setColorFilter(Color.WHITE)
+        setBackgroundResource(android.R.drawable.list_selector_background)
+        layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
+        setOnClickListener { onClick() }
+    }
+    topBar.addView(dramaBarBtn(R.drawable.ic_back, "返回") { closeDramaPlayer() })
+    topBar.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(0, 1, 1f) })
+    topBar.addView(dramaBarBtn(R.drawable.ic_menu_bars, "剧集发现") { openDramaCatalog() })
+    overlay.addView(topBar)
+    // 底部信息：标题 / 标签 / 当前集 / 观看全集 / 进度条
+    val bottom = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dp(16), dp(10), dp(16), dp(14))
+        setBackgroundColor(Color.argb(150, 0, 0, 0))
+        layoutParams = FrameLayout.LayoutParams(-1, -2).apply { gravity = Gravity.BOTTOM }
+    }
+    dramaTitleTv = TextView(this).apply {
+        setTextColor(Color.WHITE); textSize = 20f
+        setTypeface(typeface, android.graphics.Typeface.BOLD)
+        maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
+    }
+    bottom.addView(dramaTitleTv)
+    dramaTagsRow = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        setPadding(0, dp(8), 0, 0)
+    }
+    bottom.addView(dramaTagsRow)
+    dramaEpTv = TextView(this).apply {
+        setTextColor(Color.argb(230, 255, 255, 255)); textSize = 15f
+        setPadding(0, dp(8), 0, 0); maxLines = 1
+        ellipsize = android.text.TextUtils.TruncateAt.END
+    }
+    bottom.addView(dramaEpTv)
+    dramaStatusTv = TextView(this).apply {
+        setTextColor(Color.argb(200, 255, 255, 255)); textSize = 13f
+        setPadding(0, dp(4), 0, 0)
+    }
+    bottom.addView(dramaStatusTv)
+    val allBtn = TextView(this).apply {
+        text = "▶ 观看全集"
+        setTextColor(Color.WHITE); textSize = 16f
+        gravity = Gravity.CENTER
+        setPadding(dp(12), dp(12), dp(12), dp(12))
+        background = android.graphics.drawable.GradientDrawable().apply {
+            cornerRadius = dp(12).toFloat()
+            setColor(Color.argb(70, 255, 255, 255))
+        }
+        layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) }
+        setOnClickListener { openDramaEpSheet() }
+    }
+    bottom.addView(allBtn)
+    val progRow = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(0, dp(6), 0, 0)
+    }
+    dramaPlayBtn = ImageButton(this).apply {
+        setImageResource(R.drawable.ic_pause)
+        contentDescription = "播放/暂停"
+        setColorFilter(Color.WHITE)
+        setBackgroundResource(android.R.drawable.list_selector_background)
+        layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
+        setOnClickListener { toggleDramaPlay() }
+    }
+    progRow.addView(dramaPlayBtn)
+    dramaSeek = SeekBar(this).apply {
+        max = 1000
+        layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+        setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {}
+            override fun onStartTrackingTouch(sb: SeekBar?) {}
+            override fun onStopTrackingTouch(sb: SeekBar?) {
+                val v = dramaVideo ?: return
+                val dur = v.duration
+                if (dur > 0) {
+                    v.seekTo((dur.toLong() * (sb?.progress ?: 0) / 1000).toInt())
+                    saveDramaHistory()
+                }
+            }
+        })
+    }
+    progRow.addView(dramaSeek)
+    dramaTimeTv = TextView(this).apply {
+        setTextColor(Color.WHITE); textSize = 13f
+        setPadding(dp(8), 0, 0, 0)
+    }
+    progRow.addView(dramaTimeTv)
+    bottom.addView(progRow)
+    overlay.addView(bottom)
+    dramaOverlay = overlay
+    (window.decorView as android.view.ViewGroup).addView(overlay)
+    video.setOnPreparedListener { mp ->
+        if (dramaSeekToMs > 0) {
+            mp.seekTo(dramaSeekToMs)
+            dramaSeekToMs = 0
+        }
+        dramaCoverImg?.visibility = View.GONE
+        dramaStatusTv?.text = ""
+        video.start()
+        dramaPlaying = true
+        dramaPlayBtn?.setImageResource(R.drawable.ic_pause)
+    }
+    video.setOnCompletionListener {
+        // 一集播完自动下一集；最后一集播完停住并清进度
+        val f = dramaFolders().firstOrNull { it.msgId == dramaFolderId }
+        val eps = f?.let { dramaEpisodes(it) } ?: emptyList()
+        if (dramaEpIndex + 1 < eps.size) playDramaEpisode(dramaEpIndex + 1, 0)
+        else {
+            dramaPlaying = false
+            dramaPlayBtn?.setImageResource(R.drawable.ic_play)
+            dramaPrefs().edit().putInt("f${dramaFolderId}_pos", 0).apply()
+        }
+    }
+    video.setOnErrorListener { _, _, _ ->
+        dramaStatusTv?.text = "播放出错，点画面重试"
+        dramaPlaying = false
+        dramaPlayBtn?.setImageResource(R.drawable.ic_play)
+        true
+    }
+    startDramaTick()
+    playDrama(start, resume = true)
+}
+
+private fun playDrama(folder: Folder, resume: Boolean) {
+    dramaFolderId = folder.msgId
+    dramaPrefs().edit().putLong("last_folder", folder.msgId).apply()
+    if (folder.coverPath.isNotEmpty()) {
+        decodeCover(folder.coverPath, 540, 720)?.let { dramaCoverImg?.setImageBitmap(it) }
+        dramaCoverImg?.visibility = View.VISIBLE
+    }
+    dramaTitleTv?.text = folder.title
+    dramaTagsRow?.removeAllViews()
+    for (t in folder.tags.drop(1)) {
+        dramaTagsRow?.addView(TextView(this).apply {
+            text = "#$t"
+            setTextColor(Color.WHITE); textSize = 13f
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            background = android.graphics.drawable.GradientDrawable().apply {
+                cornerRadius = dp(8).toFloat()
+                setColor(Color.argb(70, 255, 255, 255))
+            }
+            layoutParams = LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dp(8) }
+        })
+    }
+    if (!folder.filesLoaded) {
+        dramaEpTv?.text = "读取剧集…"
+        dramaStatusTv?.text = ""
+        tg.loadFiles(folder)
+        return
+    }
+    val eps = dramaEpisodes(folder)
+    if (eps.isEmpty()) {
+        dramaEpTv?.text = "留言区还没有视频"
+        return
+    }
+    val prefs = dramaPrefs()
+    val ep = if (resume) prefs.getInt("f${folder.msgId}_ep", 0).coerceIn(0, eps.size - 1) else 0
+    val pos = if (resume) prefs.getInt("f${folder.msgId}_pos", 0) else 0
+    playDramaEpisode(ep, pos)
+}
+
+private fun playDramaEpisode(index: Int, posMs: Int) {
+    val folder = dramaFolders().firstOrNull { it.msgId == dramaFolderId } ?: return
+    val eps = dramaEpisodes(folder)
+    if (index !in eps.indices) return
+    saveDramaHistory()
+    dramaEpIndex = index
+    dramaSeekToMs = posMs
+    val file = eps[index]
+    dramaEpTv?.text = "第${index + 1}集 · 共${eps.size}集"
+    dramaStatusTv?.text = if (file.localPath.isNotEmpty()) "" else "边下边播，缓冲中…"
+    dramaCoverImg?.visibility = View.VISIBLE
+    dramaSeek?.progress = 0
+    dramaTimeTv?.text = ""
+    dramaPrefs().edit()
+        .putInt("f${folder.msgId}_ep", index)
+        .putInt("f${folder.msgId}_pos", posMs)
+        .apply()
+    val video = dramaVideo ?: return
+    try { video.stopPlayback() } catch (_: Throwable) {}
+    if (file.localPath.isNotEmpty() && File(file.localPath).exists()) {
+        video.setVideoPath(file.localPath)
+    } else {
+        // 本地流媒体：播放器按 Range 要哪段，TDLib 同步下哪段，不用等整集
+        dramaStreamSizes[file.fileId] = file.size
+        ensureDramaServer()
+        video.setVideoURI(Uri.parse(
+            "http://127.0.0.1:$dramaServerPort/${file.fileId}.mp4"))
+    }
+    video.requestFocus()
+}
+
+private fun switchDrama(dir: Int) {
+    val dramas = dramaFolders()
+    val idx = dramas.indexOfFirst { it.msgId == dramaFolderId }
+    val next = idx + dir
+    if (next !in dramas.indices) {
+        toast(if (dir > 0) "已经是最后一部了" else "已经是第一部了")
+        return
+    }
+    saveDramaHistory()
+    playDrama(dramas[next], resume = true)
+}
+
+private fun toggleDramaPlay() {
+    val v = dramaVideo ?: return
+    if (dramaOverlay == null) return
+    if (v.isPlaying) {
+        v.pause(); dramaPlaying = false
+        dramaPlayBtn?.setImageResource(R.drawable.ic_play)
+        saveDramaHistory()
+    } else {
+        if (v.duration > 0) {
+            v.start(); dramaPlaying = true
+            dramaPlayBtn?.setImageResource(R.drawable.ic_pause)
+        } else {
+            // 还没准备好/出错：重新拉当前集
+            playDramaEpisode(dramaEpIndex, dramaPrefs().getInt("f${dramaFolderId}_pos", 0))
+        }
+    }
+}
+
+private fun saveDramaHistory() {
+    if (dramaOverlay == null || dramaFolderId == 0L) return
+    val pos = try { dramaVideo?.currentPosition ?: 0 } catch (_: Throwable) { 0 }
+    dramaPrefs().edit()
+        .putLong("last_folder", dramaFolderId)
+        .putInt("f${dramaFolderId}_ep", dramaEpIndex)
+        .putInt("f${dramaFolderId}_pos", if (pos > 3000) pos else
+            dramaPrefs().getInt("f${dramaFolderId}_pos", 0))
+        .apply()
+}
+
+private fun startDramaTick() {
+    stopDramaTick()
+    val r = object : Runnable {
+        override fun run() {
+            if (dramaOverlay == null) return
+            val v = dramaVideo
+            if (v != null && v.duration > 0) {
+                dramaSeek?.progress =
+                    (v.currentPosition.toLong() * 1000 / v.duration).toInt()
+                dramaTimeTv?.text = "${fmtDur(v.currentPosition / 1000)} / ${fmtDur(v.duration / 1000)}"
+                if (v.isPlaying) {
+                    dramaSaveCounter++
+                    if (dramaSaveCounter >= 5) { dramaSaveCounter = 0; saveDramaHistory() }
+                }
+            }
+            ui.postDelayed(this, 1000)
+        }
+    }
+    dramaTick = r
+    ui.postDelayed(r, 1000)
+}
+
+private fun stopDramaTick() {
+    dramaTick?.let { ui.removeCallbacks(it) }
+    dramaTick = null
+}
+
+private fun closeDramaPlayer() {
+    val overlay = dramaOverlay ?: return
+    saveDramaHistory()
+    stopDramaTick()
+    try { dramaVideo?.stopPlayback() } catch (_: Throwable) {}
+    (overlay.parent as? android.view.ViewGroup)?.removeView(overlay)
+    dramaOverlay = null; dramaCatalog = null; dramaEpSheet = null
+    dramaVideo = null; dramaTitleTv = null; dramaTagsRow = null
+    dramaEpTv = null; dramaStatusTv = null; dramaSeek = null
+    dramaTimeTv = null; dramaPlayBtn = null; dramaCoverImg = null
+    dramaPlaying = false
+}
+
+// 右上三杠：剧集发现页，读频道第一个标签 #黄果短剧 的帖子，按题材（第三个标签）分类
+private fun openDramaCatalog() {
+    val overlay = dramaOverlay ?: return
+    dramaCatalog?.let { (it.parent as? android.view.ViewGroup)?.removeView(it) }
+    val page = FrameLayout(this).apply {
+        setBackgroundColor(color(android.R.attr.colorBackground, Color.WHITE))
+        layoutParams = FrameLayout.LayoutParams(-1, -1)
+        isClickable = true
+    }
+    val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+    val statusBarH = resources.getIdentifier("status_bar_height", "dimen", "android").let {
+        if (it > 0) resources.getDimensionPixelSize(it) else dp(24)
+    }
+    val header = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(dp(6), dp(8) + statusBarH, dp(16), dp(8))
+    }
+    header.addView(ImageButton(this).apply {
+        setImageResource(R.drawable.ic_back)
+        contentDescription = "返回播放"
+        imageTintList = ColorStateList.valueOf(cOnSurface)
+        setBackgroundResource(android.R.drawable.list_selector_background)
+        layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
+        setOnClickListener { closeDramaCatalog() }
+    })
+    header.addView(text("黄果短剧 · 剧集发现",
+        com.google.android.material.R.style.TextAppearance_Material3_TitleLarge).apply {
+        layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+    })
+    col.addView(header)
+    val scroll = ScrollView(this).apply {
+        layoutParams = LinearLayout.LayoutParams(-1, 0, 1f)
+    }
+    val list = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(0, 0, 0, dp(24))
+    }
+    val dramas = dramaFolders()
+    if (dramas.isEmpty()) {
+        list.addView(emptyState(R.drawable.ic_discover,
+            "还没有黄果短剧\n频道发帖第一个标签写 #黄果短剧，这里按题材分类出现"))
+    }
+    val byGenre = linkedMapOf<String, MutableList<Folder>>()
+    for (f in dramas) byGenre.getOrPut(f.tags.getOrNull(2) ?: "其他") { mutableListOf() }.add(f)
+    for ((genre, items) in byGenre) {
+        list.addView(sectionTitle("#$genre"))
+        for (f in items) {
+            if (!f.filesLoaded) tg.loadFiles(f, quiet = true)
+            val eps = dramaEpisodes(f).size
+            val sub = listOf(
+                f.tags.drop(1).joinToString(" ") { "#$it" },
+                if (f.filesLoaded) "全${eps}集" else "读取剧集中…",
+                dramaPrefs().getInt("f${f.msgId}_pos", 0).let {
+                    if (it > 3000) "看到第${dramaPrefs().getInt("f${f.msgId}_ep", 0) + 1}集" else ""
+                }
+            ).filter { it.isNotEmpty() }.joinToString(" · ")
+            list.addView(contactRow(f.title, sub, f.coverPath, R.drawable.ic_play) {
+                closeDramaCatalog()
+                saveDramaHistory()
+                playDrama(f, resume = true)
+            })
+        }
+    }
+    scroll.addView(list)
+    col.addView(scroll)
+    page.addView(col)
+    dramaCatalog = page
+    overlay.addView(page)
+}
+
+private fun closeDramaCatalog() {
+    dramaCatalog?.let { (it.parent as? android.view.ViewGroup)?.removeView(it) }
+    dramaCatalog = null
+}
+
+// 观看全集：底部选集面板
+private fun openDramaEpSheet() {
+    val overlay = dramaOverlay ?: return
+    val folder = dramaFolders().firstOrNull { it.msgId == dramaFolderId } ?: return
+    val eps = dramaEpisodes(folder)
+    if (eps.isEmpty()) { toast("剧集还没读出来，稍等"); return }
+    dramaEpSheet?.let { (it.parent as? android.view.ViewGroup)?.removeView(it) }
+    val dim = FrameLayout(this).apply {
+        setBackgroundColor(Color.argb(160, 0, 0, 0))
+        layoutParams = FrameLayout.LayoutParams(-1, -1)
+        isClickable = true
+        setOnClickListener { closeDramaEpSheet() }
+    }
+    val panel = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setBackgroundColor(cSurface)
+        setPadding(dp(16), dp(16), dp(16), dp(20))
+        isClickable = true
+        layoutParams = FrameLayout.LayoutParams(-1, -2).apply { gravity = Gravity.BOTTOM }
+    }
+    panel.addView(text("${folder.title} · 全${eps.size}集",
+        com.google.android.material.R.style.TextAppearance_Material3_TitleMedium).apply {
+        setPadding(0, 0, 0, dp(12))
+    })
+    val scroll = ScrollView(this).apply {
+        layoutParams = LinearLayout.LayoutParams(-1, dp(300))
+    }
+    val grid = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+    var row: LinearLayout? = null
+    for (i in eps.indices) {
+        if (i % 5 == 0) {
+            row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) }
+            }
+            grid.addView(row)
+        }
+        val idx = i
+        row?.addView(TextView(this).apply {
+            text = "${i + 1}"
+            gravity = Gravity.CENTER
+            textSize = 16f
+            setTextColor(if (i == dramaEpIndex) Color.WHITE else cOnSurface)
+            setPadding(0, dp(14), 0, dp(14))
+            background = android.graphics.drawable.GradientDrawable().apply {
+                cornerRadius = dp(12).toFloat()
+                setColor(if (i == dramaEpIndex) cPrimary else cSecondaryContainer)
+            }
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply {
+                if (i % 5 != 4) rightMargin = dp(10)
+            }
+            setOnClickListener {
+                closeDramaEpSheet()
+                playDramaEpisode(idx, 0)
+            }
+        })
+    }
+    scroll.addView(grid)
+    panel.addView(scroll)
+    dim.addView(panel)
+    dramaEpSheet = dim
+    overlay.addView(dim)
+}
+
+private fun closeDramaEpSheet() {
+    dramaEpSheet?.let { (it.parent as? android.view.ViewGroup)?.removeView(it) }
+    dramaEpSheet = null
+}
+
+// 本地流媒体服务器：只听 127.0.0.1，播放器 Range 要哪段就让 TDLib 下哪段再喂。
+private fun ensureDramaServer() {
+    if (dramaServer != null) return
+    try {
+        val server = java.net.ServerSocket(
+            0, 8, java.net.InetAddress.getByName("127.0.0.1"))
+        dramaServer = server
+        dramaServerPort = server.localPort
+        Thread {
+            while (!server.isClosed) {
+                try {
+                    val sock = server.accept()
+                    Thread { serveDramaStream(sock) }.start()
+                } catch (_: Throwable) { break }
+            }
+        }.start()
+    } catch (_: Throwable) {
+        toast("本地播放服务启动失败")
+    }
+}
+
+private fun serveDramaStream(sock: java.net.Socket) {
+    try {
+        sock.soTimeout = 120000
+        val reader = sock.getInputStream().bufferedReader()
+        val requestLine = reader.readLine() ?: return
+        var range: String? = null
+        while (true) {
+            val line = reader.readLine() ?: break
+            if (line.isEmpty()) break
+            if (line.startsWith("Range:", true)) range = line.substring(6).trim()
+        }
+        val path = requestLine.split(" ").getOrNull(1) ?: return
+        val fileId = path.trim('/').substringBefore('.').toIntOrNull() ?: return
+        val size = dramaStreamSizes[fileId] ?: return
+        var start = 0L
+        var end = size - 1
+        if (range != null && range.startsWith("bytes=")) {
+            val parts = range.removePrefix("bytes=").split("-")
+            start = parts.getOrNull(0)?.toLongOrNull() ?: 0L
+            end = parts.getOrNull(1)?.toLongOrNull() ?: (size - 1)
+            if (end >= size) end = size - 1
+            if (start > end) start = end
+        }
+        val out = sock.getOutputStream().buffered()
+        val head = buildString {
+            append(if (range != null) "HTTP/1.1 206 Partial Content\r\n"
+                   else "HTTP/1.1 200 OK\r\n")
+            append("Content-Type: video/mp4\r\n")
+            append("Accept-Ranges: bytes\r\n")
+            append("Content-Length: ${end - start + 1}\r\n")
+            if (range != null) append("Content-Range: bytes $start-$end/$size\r\n")
+            append("Connection: close\r\n\r\n")
+        }
+        out.write(head.toByteArray())
+        out.flush()
+        if (requestLine.startsWith("HEAD")) return
+        var pos = start
+        val chunk = 512L * 1024
+        while (pos <= end) {
+            val len = minOf(chunk, end - pos + 1)
+            val local = tg.downloadRangeBlocking(fileId, pos, len) ?: break
+            val raf = java.io.RandomAccessFile(local, "r")
+            try {
+                raf.seek(pos)
+                val buf = ByteArray(len.toInt())
+                var read = 0
+                while (read < buf.size) {
+                    val n = raf.read(buf, read, buf.size - read)
+                    if (n < 0) break
+                    read += n
+                }
+                if (read <= 0) break
+                out.write(buf, 0, read)
+                out.flush()
+                pos += read
+                if (read < buf.size) break
+            } finally { raf.close() }
+        }
+    } catch (_: Throwable) {
+        // 播放器拖进度/切集会断开旧连接，正常
+    } finally {
+        try { sock.close() } catch (_: Throwable) {}
+    }
+}
+
 
     // 会话行（自建段/聊天文件夹子列表共用）：头像懒下载、点开会话、
     // 长按菜单和小鹿网盘频道特殊入口与聊天页一致

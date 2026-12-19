@@ -72,6 +72,9 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
     private var openChatId: Long? = null
     private var openChatName: String = ""
     private var chatMsgs: List<ChatMsg> = emptyList()
+    private lateinit var chatInputBar: LinearLayout
+    private lateinit var chatInputEdit: EditText
+    private var chatInputChatId: Long? = null
     private var chatLoading = false
     private var scrollChatBottom = false
     private var suppressNav = false
@@ -140,8 +143,8 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeFile(path, bounds)
             var sample = 1
-            while (bounds.outWidth / (sample * 2) >= reqW &&
-                bounds.outHeight / (sample * 2) >= reqH) sample *= 2
+            while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >=
+                maxOf(reqW, reqH)) sample *= 2
             val bmp = BitmapFactory.decodeFile(path, BitmapFactory.Options().apply {
                 inSampleSize = sample
                 inPreferredConfig = android.graphics.Bitmap.Config.RGB_565
@@ -306,6 +309,59 @@ contactPrivates = tg.currentPrivates()
         }
         pager.addView(pageScroll)
         root.addView(pager)
+        // 单聊天页输入框：放在底部导航胶囊上面，发送按钮在输入框里面右侧。
+        // 输入框不在 content 里，消息刷新重建界面不会把正在打的字清掉。
+        chatInputEdit = EditText(this).apply {
+            hint = "发消息…"
+            textSize = 16f
+            setTextColor(cOnSurface)
+            setHintTextColor(cOnSurfaceVariant)
+            inputType = InputType.TYPE_CLASS_TEXT or
+                InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+                InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+            maxLines = 4
+            imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_SEND
+            setPadding(dp(18), dp(12), dp(58), dp(12))
+            background = android.graphics.drawable.GradientDrawable().apply {
+                cornerRadius = dp(24).toFloat()
+                setColor(cSurface)
+                setStroke(maxOf(1, dp(1)), cOutlineVariant)
+            }
+            layoutParams = FrameLayout.LayoutParams(-1, -2)
+            setOnEditorActionListener { _, actionId, _ ->
+                if (actionId == android.view.inputmethod.EditorInfo.IME_ACTION_SEND) {
+                    sendChatText(); true
+                } else false
+            }
+        }
+        val sendBtn = ImageButton(this).apply {
+            setImageResource(R.drawable.ic_menu_send)
+            contentDescription = "发送"
+            setColorFilter(Color.WHITE)
+            background = android.graphics.drawable.GradientDrawable().apply {
+                shape = android.graphics.drawable.GradientDrawable.OVAL
+                setColor(cPrimary)
+            }
+            setPadding(dp(9), dp(9), dp(9), dp(9))
+            layoutParams = FrameLayout.LayoutParams(dp(40), dp(40)).apply {
+                gravity = Gravity.END or Gravity.CENTER_VERTICAL
+                rightMargin = dp(5)
+            }
+            setOnClickListener { sendChatText() }
+        }
+        val inputFrame = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(-1, -2)
+            addView(chatInputEdit)
+            addView(sendBtn)
+        }
+        chatInputBar = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            setPadding(dp(14), dp(8), dp(14), dp(2))
+            setBackgroundColor(color(android.R.attr.colorBackground, Color.WHITE))
+            addView(inputFrame)
+        }
+        root.addView(chatInputBar)
         // 底部导航：Muse 悬浮胶囊白底，图标+文字，选中项灰色胶囊底
         val navWrap = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -511,6 +567,18 @@ contactPrivates = tg.currentPrivates()
     override fun onFile(fileId: Int, path: String, downloaded: Long, size: Long, completed: Boolean) {
         ui.post {
             var changed = false
+            for (m in chatMsgs) {
+                if (m.fileId == fileId) {
+                    m.downloaded = downloaded
+                    if (completed && path.isNotEmpty()) {
+                        m.localPath = path; m.downloading = false
+                    }
+                    changed = true
+                }
+                if (m.thumbFileId == fileId && completed && path.isNotEmpty()) {
+                    m.thumbPath = path; changed = true
+                }
+            }
             for (e in contactPrivates + contactGroups + contactChannels + contactBots) {
                 if (e.photoFileId == fileId && completed && path.isNotEmpty()) {
                     e.photoPath = path; changed = true
@@ -1024,6 +1092,15 @@ contactPrivates = tg.currentPrivates()
             else -> "聊天"
         }
         suppressNav = false
+        if (::chatInputBar.isInitialized) {
+            val showInput = openChatId != null && (tab == 0 || tab == 1) &&
+                authState == "READY"
+            chatInputBar.visibility = if (showInput) View.VISIBLE else View.GONE
+            if (chatInputChatId != openChatId) {
+                chatInputChatId = openChatId
+                chatInputEdit.setText("")
+            }
+        }
         content.removeAllViews()
         if (authState != "READY" && tab != 3) {
             renderLogin()
@@ -1039,6 +1116,15 @@ contactPrivates = tg.currentPrivates()
             tab == 2 -> renderDiscover()
             else -> renderSettings()
         }
+    }
+
+    private fun sendChatText() {
+        val chatId = openChatId ?: return
+        val text = chatInputEdit.text.toString().trim()
+        if (text.isEmpty()) return
+        chatInputEdit.setText("")
+        scrollChatBottom = true
+        tg.sendText(chatId, text)
     }
 
     private fun renderLogin() {
@@ -1572,7 +1658,8 @@ contactPrivates = tg.currentPrivates()
             })
     }
 
-    // 点联系人看消息历史：气泡列表，新消息实时追加，打开即标已读（只收不发）
+    // 点联系人看消息历史：气泡宽度跟消息内容走（自适应），时间居中在每条消息下面，
+    // 图片/视频/文件/语音/贴纸等媒体能显示、下载、播放；底部输入框能发消息
     private fun renderChatHistory() {
         openChatId ?: return
         if (chatLoading) {
@@ -1580,7 +1667,7 @@ contactPrivates = tg.currentPrivates()
             return
         }
         if (chatMsgs.isEmpty()) {
-            content.addView(emptyState(R.drawable.ic_chat, "暂无消息\n对方发消息后这里实时出现"))
+            content.addView(emptyState(R.drawable.ic_chat, "暂无消息\n在下面输入框发第一条吧"))
             return
         }
         val fmt = java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.CHINA)
@@ -1588,37 +1675,291 @@ contactPrivates = tg.currentPrivates()
             val bubbleRow = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 gravity = if (m.outgoing) Gravity.END else Gravity.START
-                setPadding(dp(16), dp(3), dp(16), dp(3))
+                setPadding(dp(16), dp(3), dp(16), dp(1))
+                layoutParams = LinearLayout.LayoutParams(-1, -2)
             }
             if (!m.outgoing && m.senderName.isNotBlank()) {
                 bubbleRow.addView(text(
                     m.senderName,
                     com.google.android.material.R.style.TextAppearance_Material3_LabelMedium,
                     cOnSurfaceVariant
-                ).apply { setPadding(dp(4), 0, dp(4), dp(2)) })
+                ).apply {
+                    setPadding(dp(4), 0, dp(4), dp(2))
+                    layoutParams = LinearLayout.LayoutParams(-2, -2)
+                })
             }
-            bubbleRow.addView(TextView(this).apply {
-                text = m.text
-                textSize = 16f
-                setTextColor(if (m.outgoing) cOnPrimary else cOnSurface)
-                setPadding(dp(14), dp(9), dp(14), dp(9))
-                maxWidth = (resources.displayMetrics.widthPixels * 0.78f).toInt()
+            bubbleRow.addView(chatBubble(m))
+            content.addView(bubbleRow)
+            // 时间居中，放在每条消息下面
+            val timeLabel = fmt.format(java.util.Date(m.date * 1000L)) + when {
+                m.sendFailed -> " · 发送失败"
+                m.sending -> " · 发送中…"
+                else -> ""
+            }
+            content.addView(text(
+                timeLabel,
+                com.google.android.material.R.style.TextAppearance_Material3_LabelSmall,
+                if (m.sendFailed) cError else cOnSurfaceVariant
+            ).apply {
+                gravity = Gravity.CENTER
+                setPadding(dp(16), dp(1), dp(16), dp(5))
+                layoutParams = LinearLayout.LayoutParams(-1, -2)
+            })
+        }
+        if (scrollChatBottom) {
+            scrollChatBottom = false
+            pageScroll.post { pageScroll.fullScroll(View.FOCUS_DOWN) }
+        }
+    }
+
+    // 气泡：宽度自适应内容（wrap_content，上限屏宽 78%），不撑满整行
+    private fun chatBubble(m: ChatMsg): View {
+        val maxBubbleW = (resources.displayMetrics.widthPixels * 0.78f).toInt()
+        val noBubble = m.kind == "sticker" || m.kind == "emoji"
+        val bubble = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(-2, -2)
+            if (!noBubble) {
+                val padH = if (m.kind == "photo" || m.kind == "video" ||
+                    m.kind == "animation" || m.kind == "videonote") dp(5) else dp(14)
+                val padV = if (padH == dp(5)) dp(5) else dp(9)
+                setPadding(padH, padV, padH, padV)
                 background = android.graphics.drawable.GradientDrawable().apply {
                     cornerRadius = dp(18).toFloat()
                     setColor(if (m.outgoing) cPrimary else cSurface)
                     if (!m.outgoing) setStroke(maxOf(1, dp(1)), cOutlineVariant)
                 }
-            })
-            bubbleRow.addView(text(
-                fmt.format(java.util.Date(m.date * 1000L)),
-                com.google.android.material.R.style.TextAppearance_Material3_LabelSmall,
-                cOnSurfaceVariant
-            ).apply { setPadding(dp(4), dp(2), dp(4), 0) })
-            content.addView(bubbleRow)
+            }
         }
-        if (scrollChatBottom) {
-            scrollChatBottom = false
-            pageScroll.post { pageScroll.fullScroll(View.FOCUS_DOWN) }
+        fun bubbleText(s: String, size: Float = 16f): TextView = TextView(this).apply {
+            text = s
+            textSize = size
+            setTextColor(if (m.outgoing && !noBubble) cOnPrimary else cOnSurface)
+            maxWidth = maxBubbleW - dp(28)
+            layoutParams = LinearLayout.LayoutParams(-2, -2)
+        }
+        fun captionView() {
+            if (m.caption.isNotBlank()) bubble.addView(bubbleText(m.caption).apply {
+                setPadding(dp(6), dp(6), dp(6), dp(3))
+            })
+        }
+        fun mediaSize(maxW: Int, maxH: Int): Pair<Int, Int> {
+            var w = if (m.width > 0) m.width else 320
+            var h = if (m.height > 0) m.height else 240
+            val scale = minOf(maxW.toFloat() / w, maxH.toFloat() / h, 1.6f)
+            w = (w * scale).toInt().coerceAtLeast(dp(110))
+            h = (h * scale).toInt().coerceAtLeast(dp(80))
+            return w to h
+        }
+        // 图片/视频封面：已下载显示图，没下显示占位，点按下载/打开
+        fun mediaImage(maxW: Int, maxH: Int, playOverlay: Boolean): View {
+            val (w, h) = mediaSize(maxW, maxH)
+            val frame = FrameLayout(this).apply {
+                layoutParams = LinearLayout.LayoutParams(w, h)
+                isClickable = true; isFocusable = true
+                setOnClickListener { onChatMediaTap(m) }
+            }
+            val img = ImageView(this).apply {
+                layoutParams = FrameLayout.LayoutParams(-1, -1)
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                background = android.graphics.drawable.GradientDrawable().apply {
+                    cornerRadius = dp(13).toFloat()
+                    setColor(cPrimaryContainer)
+                }
+            }
+            val path = m.localPath.ifEmpty { m.thumbPath }
+            val bmp = if (path.isNotEmpty()) decodeCover(path, 480, 480) else null
+            if (bmp != null) {
+                img.setImageBitmap(bmp)
+                img.clipToOutline = true
+                img.outlineProvider = object : android.view.ViewOutlineProvider() {
+                    override fun getOutline(view: View, outline: android.graphics.Outline) {
+                        outline.setRoundRect(0, 0, view.width, view.height, dp(13).toFloat())
+                    }
+                }
+            } else {
+                img.setImageResource(when (m.kind) {
+                    "video", "animation", "videonote" -> R.drawable.ic_play
+                    else -> R.drawable.ic_image
+                })
+                img.imageTintList = ColorStateList.valueOf(cOnPrimaryContainer)
+                img.scaleType = ImageView.ScaleType.CENTER_INSIDE
+                val pad = dp(36); img.setPadding(pad, pad, pad, pad)
+            }
+            frame.addView(img)
+            if (playOverlay) {
+                frame.addView(ImageView(this).apply {
+                    setImageResource(R.drawable.ic_play)
+                    setColorFilter(Color.WHITE)
+                    setPadding(dp(12), dp(12), dp(12), dp(12))
+                    background = android.graphics.drawable.GradientDrawable().apply {
+                        shape = android.graphics.drawable.GradientDrawable.OVAL
+                        setColor(Color.argb(140, 0, 0, 0))
+                    }
+                    layoutParams = FrameLayout.LayoutParams(dp(52), dp(52)).apply {
+                        gravity = Gravity.CENTER
+                    }
+                })
+            }
+            return frame
+        }
+        fun stateLabel(): String = when {
+            m.localPath.isNotEmpty() -> "已下载 · 点开"
+            m.downloading && m.size > 0 ->
+                "下载中 ${m.downloaded * 100 / m.size}% · 点暂停"
+            m.downloading -> "下载中… · 点暂停"
+            else -> "点下载"
+        }
+        fun mediaMeta(label: String) {
+            bubble.addView(TextView(this).apply {
+                text = label
+                textSize = 13f
+                setTextColor(
+                    if (m.outgoing) cOnPrimary else cOnSurfaceVariant)
+                setPadding(dp(6), dp(5), dp(6), dp(2))
+                layoutParams = LinearLayout.LayoutParams(-2, -2)
+            })
+        }
+        // 文件/音频/语音行：图标 + 名字 + 大小/时长/状态，点按下载/打开
+        fun fileRow(iconRes: Int, title: String, sub: String) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                layoutParams = LinearLayout.LayoutParams(-2, -2)
+                isClickable = true; isFocusable = true
+                setOnClickListener { onChatMediaTap(m) }
+            }
+            row.addView(ImageView(this).apply {
+                setImageResource(iconRes)
+                imageTintList = ColorStateList.valueOf(
+                    if (m.outgoing) cOnPrimary else cOnPrimaryContainer)
+                setPadding(dp(9), dp(9), dp(9), dp(9))
+                background = android.graphics.drawable.GradientDrawable().apply {
+                    shape = android.graphics.drawable.GradientDrawable.OVAL
+                    setColor(if (m.outgoing) Color.argb(60, 255, 255, 255)
+                             else cPrimaryContainer)
+                }
+                layoutParams = LinearLayout.LayoutParams(dp(42), dp(42))
+            })
+            val col = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(10), 0, 0, 0)
+                layoutParams = LinearLayout.LayoutParams(-2, -2)
+            }
+            col.addView(bubbleText(title).apply {
+                maxWidth = dp(210)
+                maxLines = 2
+                ellipsize = android.text.TextUtils.TruncateAt.END
+            })
+            col.addView(TextView(this).apply {
+                text = sub
+                textSize = 13f
+                setTextColor(if (m.outgoing) cOnPrimary else cOnSurfaceVariant)
+                layoutParams = LinearLayout.LayoutParams(-2, -2)
+            })
+            row.addView(col)
+            bubble.addView(row)
+        }
+        when (m.kind) {
+            "text" -> bubble.addView(bubbleText(m.text.ifBlank { "[消息]" }))
+            "photo" -> {
+                bubble.addView(mediaImage(dp(240), dp(320), false))
+                if (m.localPath.isEmpty()) mediaMeta(stateLabel())
+                captionView()
+            }
+            "video", "animation" -> {
+                bubble.addView(mediaImage(dp(240), dp(320), true))
+                mediaMeta(listOf(
+                    if (m.kind == "animation") "动图" else "视频",
+                    fmtDur(m.duration), fmtSize(m.size), stateLabel()
+                ).filter { it.isNotEmpty() }.joinToString(" · "))
+                captionView()
+            }
+            "videonote" -> {
+                bubble.addView(mediaImage(dp(190), dp(190), true))
+                mediaMeta(listOf("视频消息", fmtDur(m.duration), stateLabel())
+                    .filter { it.isNotEmpty() }.joinToString(" · "))
+            }
+            "sticker" -> {
+                val path = m.localPath.ifEmpty { m.thumbPath }
+                val bmp = if (path.isNotEmpty()) decodeCover(path, 320, 320) else null
+                if (bmp != null) {
+                    val (w, h) = mediaSize(dp(150), dp(150))
+                    bubble.addView(ImageView(this).apply {
+                        setImageBitmap(bmp)
+                        scaleType = ImageView.ScaleType.FIT_CENTER
+                        layoutParams = LinearLayout.LayoutParams(w, h)
+                        isClickable = true
+                        setOnClickListener { onChatMediaTap(m) }
+                    })
+                } else {
+                    // 动态贴纸（tgs/webm）解不了图，显示对应 emoji，点按下载
+                    bubble.addView(bubbleText(m.text.ifBlank { "[贴纸]" }, 56f).apply {
+                        isClickable = true
+                        setOnClickListener { onChatMediaTap(m) }
+                    })
+                    if (m.mimeType != "image/webp") bubble.addView(TextView(this).apply {
+                        text = "动态贴纸 · ${stateLabel()}"
+                        textSize = 12f
+                        setTextColor(cOnSurfaceVariant)
+                        layoutParams = LinearLayout.LayoutParams(-2, -2)
+                    })
+                }
+            }
+            "document" -> {
+                fileRow(R.drawable.ic_doc,
+                    m.fileName.ifBlank { "文件" },
+                    listOf(fmtSize(m.size), stateLabel())
+                        .filter { it.isNotEmpty() }.joinToString(" · "))
+                captionView()
+            }
+            "audio" -> {
+                fileRow(R.drawable.ic_music,
+                    m.fileName.ifBlank { "音频" },
+                    listOf(fmtDur(m.duration), fmtSize(m.size), stateLabel())
+                        .filter { it.isNotEmpty() }.joinToString(" · "))
+                captionView()
+            }
+            "voice" -> {
+                fileRow(R.drawable.ic_play,
+                    "语音 ${fmtDur(m.duration)}".trim(),
+                    listOf(fmtSize(m.size), stateLabel())
+                        .filter { it.isNotEmpty() }.joinToString(" · "))
+                captionView()
+            }
+            "emoji", "dice" -> bubble.addView(bubbleText(m.text, 44f))
+            else -> bubble.addView(bubbleText(m.text.ifBlank { "[消息]" }))
+        }
+        return bubble
+    }
+
+    private fun onChatMediaTap(m: ChatMsg) {
+        if (m.fileId == 0) return
+        when {
+            m.localPath.isNotEmpty() && File(m.localPath).exists() -> {
+                try {
+                    val uri = XiaoluFileProvider.uriFor(File(m.localPath))
+                    startActivity(Intent(Intent.ACTION_VIEW).apply {
+                        setDataAndType(uri,
+                            m.mimeType.takeIf { it.contains("/") } ?: "*/*")
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    })
+                } catch (e: Exception) {
+                    toast("打不开这个文件")
+                }
+            }
+            m.downloading -> {
+                tg.cancelDownload(m.fileId)
+                m.downloading = false
+                toast("已暂停下载")
+                render()
+            }
+            else -> {
+                m.downloading = true
+                toast("开始下载")
+                tg.download(m.fileId)
+                render()
+            }
         }
     }
 

@@ -28,8 +28,18 @@ var lastOutgoing: Boolean = false
 )
 
 data class ChatMsg(
-val id: Long, val text: String, val date: Int, val outgoing: Boolean,
-var senderName: String = ""
+var id: Long, var text: String, val date: Int, val outgoing: Boolean,
+var senderName: String = "",
+// text/photo/video/animation/document/audio/voice/videonote/sticker/
+// location/contact/poll/dice/call/emoji/other
+var kind: String = "text",
+var caption: String = "",
+var fileId: Int = 0, var thumbFileId: Int = 0,
+var localPath: String = "", var thumbPath: String = "",
+var size: Long = 0, var downloaded: Long = 0, var downloading: Boolean = false,
+var duration: Int = 0, var width: Int = 0, var height: Int = 0,
+var fileName: String = "", var mimeType: String = "",
+var sending: Boolean = false, var sendFailed: Boolean = false
 )
 
 data class Folder(
@@ -390,9 +400,50 @@ cb.onChatUpdated(obj.chatId)
 is TdApi.UpdateNewChat -> {
 if (authState == "READY" && entryOf(obj.chat.id) == null) reloadContactsThrottled()
 }
+is TdApi.UpdateMessageSendSucceeded -> {
+val m = obj.message
+markInChatList(m.chatId)
+if (m.chatId == openHistoryChatId) {
+synchronized(historyMsgs) {
+val idx = historyMsgs.indexOfFirst { it.id == obj.oldMessageId }
+val fresh = toChatMsg(m)
+if (idx >= 0) {
+fresh.senderName = historyMsgs[idx].senderName
+historyMsgs[idx] = fresh
+} else if (historyMsgs.none { it.id == m.id }) historyMsgs.add(fresh)
+}
+cb.onChatHistory(m.chatId, synchronized(historyMsgs) { historyMsgs.toList() })
+}
+cb.onChatUpdated(m.chatId)
+}
+is TdApi.UpdateMessageSendFailed -> {
+val m = obj.message
+log("消息发送失败 chat=${m.chatId} ${obj.error?.code} ${obj.error?.message}")
+if (m.chatId == openHistoryChatId) {
+synchronized(historyMsgs) {
+for (h in historyMsgs) if (h.id == obj.oldMessageId || h.id == m.id) {
+h.sending = false; h.sendFailed = true
+}
+}
+cb.onChatHistory(m.chatId, synchronized(historyMsgs) { historyMsgs.toList() })
+}
+cb.onError("消息发送失败，检查连接后重试")
+}
 is TdApi.UpdateMessageContent -> {
 if (authState == "READY" &&
 (obj.chatId == CHANNEL_ID || obj.chatId == DISCUSSION_ID)) scheduleReload()
+if (obj.chatId == openHistoryChatId) {
+synchronized(historyMsgs) {
+val idx = historyMsgs.indexOfFirst { it.id == obj.messageId }
+if (idx >= 0) {
+val oldMsg = historyMsgs[idx]
+val fresh = ChatMsg(oldMsg.id, "", oldMsg.date, oldMsg.outgoing, oldMsg.senderName)
+fillContent(fresh, obj.newContent)
+historyMsgs[idx] = fresh
+}
+}
+cb.onChatHistory(obj.chatId, synchronized(historyMsgs) { historyMsgs.toList() })
+}
 }
 is TdApi.UpdateMessageEdited -> {
 if (authState == "READY" &&
@@ -404,6 +455,20 @@ if (authState == "READY" &&
 }
 is TdApi.UpdateFile -> {
 val f = obj.file
+synchronized(historyMsgs) {
+for (h in historyMsgs) {
+if (h.fileId == f.id) {
+h.downloaded = f.local?.downloadedSize ?: h.downloaded
+if (f.local?.isDownloadingCompleted == true && !f.local.path.isNullOrEmpty()) {
+h.localPath = f.local.path; h.downloading = false
+}
+}
+if (h.thumbFileId == f.id &&
+f.local?.isDownloadingCompleted == true && !f.local.path.isNullOrEmpty()) {
+h.thumbPath = f.local.path
+}
+}
+}
 cb.onFile(
 f.id, f.local?.path?: "", f.local?.downloadedSize?: 0,
 if (f.size > 0) f.size else f.expectedSize,
@@ -897,6 +962,7 @@ if (m.chatId == openHistoryChatId) {
 synchronized(historyMsgs) {
 if (historyMsgs.none { it.id == m.id }) historyMsgs.add(toChatMsg(m))
 }
+autoDownloadHistoryMedia()
 cb.onChatHistory(m.chatId, synchronized(historyMsgs) { historyMsgs.toList() })
 markRead(m.chatId, listOf(m.id))
 }
@@ -912,6 +978,7 @@ historyMsgs.clear()
 historyMsgs.addAll(msgs.map { toChatMsg(it) }.sortedBy { it.id })
 }
 cb.onChatHistory(chatId, synchronized(historyMsgs) { historyMsgs.toList() })
+autoDownloadHistoryMedia()
 if (msgs.isNotEmpty()) markRead(chatId, msgs.map { it.id })
 }, { e ->
 log("拉消息历史失败 chat=$chatId ${e.code} ${e.message}")
@@ -931,9 +998,193 @@ send(TdApi.ViewMessages(chatId, ids.toLongArray(), null, true), {}, {}, quietErr
 entryOf(chatId)?.let { it.unreadCount = 0; cb.onChatUpdated(chatId) }
 }
 
+// 打开历史时自动下缩略图；图片/静态贴纸直接下显示图（单轮封顶防爆内存/流量）
+private fun autoDownloadHistoryMedia() {
+val list = synchronized(historyMsgs) { historyMsgs.toList() }
+var budget = 40
+for (h in list.asReversed()) {
+if (budget <= 0) break
+if (h.thumbFileId != 0 && h.thumbPath.isEmpty() && h.thumbFileId != h.fileId) {
+download(h.thumbFileId, 8); budget--
+}
+if (budget <= 0) break
+if ((h.kind == "photo" || (h.kind == "sticker" && h.mimeType == "image/webp")) &&
+h.fileId != 0 && h.localPath.isEmpty()) {
+h.downloading = true
+download(h.fileId, 16); budget--
+}
+}
+}
+
+// 发送文字消息：TDLib 先给本地临时消息（UpdateNewMessage），
+// 成功后 UpdateMessageSendSucceeded 换正式 id，失败走 UpdateMessageSendFailed
+fun sendText(chatId: Long, text: String) {
+val t = text.trim()
+if (t.isEmpty()) return
+markInChatList(chatId)
+send(
+TdApi.SendMessage(
+chatId, null, null, null, null,
+TdApi.InputMessageText(TdApi.FormattedText(t, emptyArray()), null, true)
+),
+{ obj ->
+val m = obj as? TdApi.Message ?: return@send
+if (m.chatId == openHistoryChatId) {
+synchronized(historyMsgs) {
+if (historyMsgs.none { it.id == m.id }) historyMsgs.add(toChatMsg(m))
+}
+cb.onChatHistory(m.chatId, synchronized(historyMsgs) { historyMsgs.toList() })
+}
+cb.onChatUpdated(m.chatId)
+},
+{ e ->
+log("发送消息失败 chat=$chatId ${e.code} ${e.message}")
+cb.onError("发送失败，检查连接后重试")
+}
+)
+}
+
+private fun pickPhotoSize(sizes: Array<TdApi.PhotoSize>?, target: Int): TdApi.PhotoSize? {
+if (sizes.isNullOrEmpty()) return null
+return sizes.filter { it.width >= target }.minByOrNull { it.width }
+?: sizes.maxByOrNull { it.width }
+}
+
+private fun fillFile(msg: ChatMsg, f: TdApi.File?) {
+if (f == null) return
+msg.fileId = f.id
+msg.size = if (f.size > 0) f.size else f.expectedSize
+msg.downloaded = f.local?.downloadedSize ?: 0
+msg.localPath = localPathOf(f)
+msg.downloading = f.local?.isDownloadingActive == true
+}
+
+private fun fillThumb(msg: ChatMsg, t: TdApi.Thumbnail?) {
+val f = t?.file ?: return
+// tgs 是 Lottie 动画、webm 是视频，BitmapFactory 解不了，不当缩略图下
+if (t.format is TdApi.ThumbnailFormatTgs || t.format is TdApi.ThumbnailFormatWebm ||
+t.format is TdApi.ThumbnailFormatMpeg4 || t.format is TdApi.ThumbnailFormatGif) return
+msg.thumbFileId = f.id
+msg.thumbPath = localPathOf(f)
+}
+
+// 把各种消息内容解析进 ChatMsg，界面按 kind 显示/播放/下载
+private fun fillContent(msg: ChatMsg, content: TdApi.MessageContent?) {
+msg.text = messagePreview(content)
+when (content) {
+is TdApi.MessageText -> {
+msg.kind = "text"
+msg.text = content.text?.text?.trim() ?: ""
+}
+is TdApi.MessagePhoto -> {
+msg.kind = "photo"
+msg.caption = content.caption?.text?.trim() ?: ""
+val display = pickPhotoSize(content.photo?.sizes, 720)
+val small = content.photo?.sizes?.minByOrNull { it.width }
+if (display != null) {
+fillFile(msg, display.photo)
+msg.width = display.width; msg.height = display.height
+msg.mimeType = "image/jpeg"
+}
+if (small != null && small.photo?.id != msg.fileId) {
+msg.thumbFileId = small.photo?.id ?: 0
+msg.thumbPath = localPathOf(small.photo)
+}
+}
+is TdApi.MessageVideo -> {
+msg.kind = "video"
+msg.caption = content.caption?.text?.trim() ?: ""
+val v = content.video
+msg.duration = v?.duration ?: 0
+msg.width = v?.width ?: 0; msg.height = v?.height ?: 0
+msg.fileName = v?.fileName ?: ""
+msg.mimeType = v?.mimeType?.takeIf { it.isNotBlank() } ?: "video/mp4"
+fillFile(msg, v?.video)
+fillThumb(msg, v?.thumbnail)
+}
+is TdApi.MessageAnimation -> {
+msg.kind = "animation"
+msg.caption = content.caption?.text?.trim() ?: ""
+val a = content.animation
+msg.duration = a?.duration ?: 0
+msg.width = a?.width ?: 0; msg.height = a?.height ?: 0
+msg.fileName = a?.fileName ?: ""
+msg.mimeType = a?.mimeType?.takeIf { it.isNotBlank() } ?: "video/mp4"
+fillFile(msg, a?.animation)
+fillThumb(msg, a?.thumbnail)
+}
+is TdApi.MessageDocument -> {
+msg.kind = "document"
+msg.caption = content.caption?.text?.trim() ?: ""
+val d = content.document
+msg.fileName = d?.fileName ?: ""
+msg.mimeType = d?.mimeType ?: ""
+fillFile(msg, d?.document)
+fillThumb(msg, d?.thumbnail)
+}
+is TdApi.MessageAudio -> {
+msg.kind = "audio"
+msg.caption = content.caption?.text?.trim() ?: ""
+val a = content.audio
+msg.duration = a?.duration ?: 0
+msg.fileName = listOf(a?.performer, a?.title)
+.filter { !it.isNullOrBlank() }.joinToString(" - ")
+.ifBlank { a?.fileName ?: "" }
+msg.mimeType = a?.mimeType?.takeIf { it.isNotBlank() } ?: "audio/mpeg"
+fillFile(msg, a?.audio)
+fillThumb(msg, a?.albumCoverThumbnail)
+}
+is TdApi.MessageVoiceNote -> {
+msg.kind = "voice"
+msg.caption = content.caption?.text?.trim() ?: ""
+val v = content.voiceNote
+msg.duration = v?.duration ?: 0
+msg.mimeType = v?.mimeType?.takeIf { it.isNotBlank() } ?: "audio/ogg"
+fillFile(msg, v?.voice)
+}
+is TdApi.MessageVideoNote -> {
+msg.kind = "videonote"
+val v = content.videoNote
+msg.duration = v?.duration ?: 0
+msg.width = v?.length ?: 0; msg.height = v?.length ?: 0
+msg.mimeType = "video/mp4"
+fillFile(msg, v?.video)
+fillThumb(msg, v?.thumbnail)
+}
+is TdApi.MessageSticker -> {
+msg.kind = "sticker"
+val st = content.sticker
+msg.text = st?.emoji?.takeIf { it.isNotBlank() } ?: "[贴纸]"
+msg.width = st?.width ?: 0; msg.height = st?.height ?: 0
+msg.mimeType = when (st?.format) {
+is TdApi.StickerFormatWebp -> "image/webp"
+is TdApi.StickerFormatWebm -> "video/webm"
+else -> "application/x-tgsticker"
+}
+fillFile(msg, st?.sticker)
+fillThumb(msg, st?.thumbnail)
+}
+is TdApi.MessageAnimatedEmoji -> {
+msg.kind = "emoji"
+msg.text = content.emoji?.takeIf { it.isNotBlank() } ?: "[表情]"
+}
+is TdApi.MessageLocation, is TdApi.MessageVenue -> msg.kind = "location"
+is TdApi.MessageContact -> msg.kind = "contact"
+is TdApi.MessagePoll -> msg.kind = "poll"
+is TdApi.MessageDice -> {
+msg.kind = "dice"
+msg.text = content.emoji?.takeIf { it.isNotBlank() } ?: "[骰子]"
+}
+is TdApi.MessageCall -> msg.kind = "call"
+else -> msg.kind = "other"
+}
+}
+
 private fun toChatMsg(m: TdApi.Message): ChatMsg {
-val msg = ChatMsg(m.id, messagePreview(m.content), m.date, m.isOutgoing,
-m.authorSignature ?: "")
+val msg = ChatMsg(m.id, "", m.date, m.isOutgoing, m.authorSignature ?: "")
+msg.sending = m.sendingState is TdApi.MessageSendingStatePending
+msg.sendFailed = m.sendingState is TdApi.MessageSendingStateFailed
+fillContent(msg, m.content)
 val sender = m.senderId
 if (!m.isOutgoing && msg.senderName.isBlank() && sender is TdApi.MessageSenderUser) {
 val cached = synchronized(senderNames) { senderNames[sender.userId] }

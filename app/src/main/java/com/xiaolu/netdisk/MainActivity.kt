@@ -2790,45 +2790,36 @@ chatFolders = tg.currentChatFolders()
 
     // 发现：推荐文件夹（频道全部文件夹，新的在前）+ 分类入口
     private fun renderDiscover() {
-        // 黄果短剧卡片：点进竖屏播放页（默认第一集，看过按历史续播）
-        val dramas = dramaFolders()
-        if (dramas.isNotEmpty()) {
-            val latest = dramas.last()
-            val prefs = dramaPrefs()
-            val lastDrama = dramas.firstOrNull { it.msgId == prefs.getLong("last_folder", 0L) }
-            val sub = if (lastDrama != null &&
-                prefs.getInt("f${lastDrama.msgId}_pos", 0) > 3000)
-                "上次看到《${lastDrama.title}》第${prefs.getInt("f${lastDrama.msgId}_ep", 0) + 1}集 · 点开续播"
-            else "共${dramas.size}部 · 上下滑切剧 · 点开看第一集"
-            content.addView(sectionTitle("黄果短剧"))
-            val cardView = card { openDramaPlayer() }
-            val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-            if (latest.coverPath.isNotEmpty()) {
-                decodeCover(latest.coverPath, 720, 405)?.let { bmp ->
-                    col.addView(ImageView(this).apply {
-                        setImageBitmap(bmp)
-                        scaleType = ImageView.ScaleType.CENTER_CROP
-                        layoutParams = LinearLayout.LayoutParams(-1, dp(190))
-                    })
-                }
-            }
-            val texts = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(dp(16), dp(14), dp(16), dp(16))
-            }
-            texts.addView(text("黄果短剧",
-                com.google.android.material.R.style.TextAppearance_Material3_TitleLarge).apply {
-                textSize = 22f
-            })
-            texts.addView(text(sub,
-                com.google.android.material.R.style.TextAppearance_Material3_BodyMedium,
-                cOnSurfaceVariant).apply {
-                textSize = 14f; setPadding(0, dp(4), 0, 0)
-            })
-            col.addView(texts)
-            cardView.addView(col)
-            content.addView(cardView)
+        // 黄果短剧入口：小行式，前面图标后面名字，点进竖屏播放页
+        val entry = rowCard { openDramaPlayer() }
+        val entryRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(16), dp(10), dp(16), dp(10))
         }
+        val iconBox = MaterialCardView(this).apply {
+            radius = dp(6).toFloat()
+            cardElevation = 0f
+            strokeWidth = 0
+            setCardBackgroundColor(cPrimaryContainer)
+            layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
+        }
+        iconBox.addView(ImageView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(-1, -1)
+            setImageResource(R.drawable.ic_play)
+            imageTintList = ColorStateList.valueOf(cOnPrimaryContainer)
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+        })
+        entryRow.addView(iconBox)
+        entryRow.addView(text(
+            "黄果短剧", com.google.android.material.R.style.TextAppearance_Material3_TitleMedium
+        ).apply {
+            textSize = 17f
+            setPadding(dp(12), 0, 0, 0)
+            maxLines = 1
+        })
+        entry.addView(entryRow)
+        entry.addView(divider())
+        content.addView(entry)
         content.addView(sectionTitle("推荐"))
         if (folders.isEmpty()) {
             content.addView(emptyState(
@@ -4523,6 +4514,12 @@ private var dramaSeek: SeekBar? = null
 private var dramaTimeTv: TextView? = null
 private var dramaPlayBtn: ImageButton? = null
 private var dramaCoverImg: ImageView? = null
+private var dramaTopBar: LinearLayout? = null
+private var dramaBottom: LinearLayout? = null
+private var dramaEpStrip: LinearLayout? = null
+private var dramaEpStripScroll: HorizontalScrollView? = null
+private var dramaClearBtn: TextView? = null
+private var dramaInfoVisible = true
 private var dramaTick: Runnable? = null
 private var dramaSaveCounter = 0
 private var dramaServer: java.net.ServerSocket? = null
@@ -4605,15 +4602,16 @@ private fun openDramaPlayer(folder: Folder? = null) {
     topBar.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(0, 1, 1f) })
     topBar.addView(dramaBarBtn(R.drawable.ic_menu_bars, "剧集发现") { openDramaCatalog() })
     overlay.addView(topBar)
-    // 底部信息：标题 / 标签 / 当前集 / 观看全集 / 进度条
+    dramaTopBar = topBar
+    // 底部信息：标题 / 标签 / 当前集 / 进度条 / 选集条
     val bottom = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
         setPadding(dp(16), dp(10), dp(16), dp(14))
-        setBackgroundColor(Color.argb(150, 0, 0, 0))
         layoutParams = FrameLayout.LayoutParams(-1, -2).apply { gravity = Gravity.BOTTOM }
     }
     dramaTitleTv = TextView(this).apply {
-        setTextColor(Color.WHITE); textSize = 20f
+        setTextColor(Color.WHITE); textSize = 16f
+        setShadowLayer(dp(3).toFloat(), 0f, dp(1).toFloat(), Color.argb(180, 0, 0, 0))
         setTypeface(typeface, android.graphics.Typeface.BOLD)
         maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
     }
@@ -4624,29 +4622,17 @@ private fun openDramaPlayer(folder: Folder? = null) {
     }
     bottom.addView(dramaTagsRow)
     dramaEpTv = TextView(this).apply {
-        setTextColor(Color.argb(230, 255, 255, 255)); textSize = 15f
+        setTextColor(Color.argb(230, 255, 255, 255)); textSize = 13f
+        setShadowLayer(dp(3).toFloat(), 0f, dp(1).toFloat(), Color.argb(180, 0, 0, 0))
         setPadding(0, dp(8), 0, 0); maxLines = 1
         ellipsize = android.text.TextUtils.TruncateAt.END
     }
     bottom.addView(dramaEpTv)
     dramaStatusTv = TextView(this).apply {
-        setTextColor(Color.argb(200, 255, 255, 255)); textSize = 13f
+        setTextColor(Color.argb(200, 255, 255, 255)); textSize = 12f
         setPadding(0, dp(4), 0, 0)
     }
     bottom.addView(dramaStatusTv)
-    val allBtn = TextView(this).apply {
-        text = "▶ 观看全集"
-        setTextColor(Color.WHITE); textSize = 16f
-        gravity = Gravity.CENTER
-        setPadding(dp(12), dp(12), dp(12), dp(12))
-        background = android.graphics.drawable.GradientDrawable().apply {
-            cornerRadius = dp(12).toFloat()
-            setColor(Color.argb(70, 255, 255, 255))
-        }
-        layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) }
-        setOnClickListener { openDramaEpSheet() }
-    }
-    bottom.addView(allBtn)
     val progRow = LinearLayout(this).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
@@ -4684,7 +4670,53 @@ private fun openDramaPlayer(folder: Folder? = null) {
     }
     progRow.addView(dramaTimeTv)
     bottom.addView(progRow)
+    // 选集条：点「选集」开抽屉，集数横滑点播，当前集橙色
+    val stripRow = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(0, dp(8), dp(76), 0)
+    }
+    stripRow.addView(TextView(this).apply {
+        text = "选集 ›"
+        setTextColor(Color.WHITE); textSize = 14f
+        setTypeface(typeface, android.graphics.Typeface.BOLD)
+        setPadding(0, dp(8), dp(10), dp(8))
+        setOnClickListener { openDramaEpSheet() }
+    })
+    dramaEpStrip = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+    dramaEpStripScroll = HorizontalScrollView(this).apply {
+        isHorizontalScrollBarEnabled = false
+        layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+        addView(dramaEpStrip)
+    }
+    stripRow.addView(dramaEpStripScroll)
+    bottom.addView(stripRow)
     overlay.addView(bottom)
+    dramaBottom = bottom
+    // 右下清屏/信息切换：清屏藏顶栏和底部信息，只留这个按钮
+    dramaInfoVisible = true
+    dramaClearBtn = TextView(this).apply {
+        text = "清屏"
+        setTextColor(Color.WHITE); textSize = 14f
+        gravity = Gravity.CENTER
+        setPadding(dp(16), dp(9), dp(16), dp(9))
+        background = android.graphics.drawable.GradientDrawable().apply {
+            cornerRadius = dp(20).toFloat()
+            setColor(Color.argb(110, 0, 0, 0))
+            setStroke(dp(1), Color.argb(120, 255, 255, 255))
+        }
+        layoutParams = FrameLayout.LayoutParams(-2, -2).apply {
+            gravity = Gravity.BOTTOM or Gravity.END
+            rightMargin = dp(16); bottomMargin = dp(16)
+        }
+        setOnClickListener {
+            dramaInfoVisible = !dramaInfoVisible
+            dramaTopBar?.visibility = if (dramaInfoVisible) View.VISIBLE else View.GONE
+            dramaBottom?.visibility = if (dramaInfoVisible) View.VISIBLE else View.GONE
+            text = if (dramaInfoVisible) "清屏" else "信息"
+        }
+    }
+    overlay.addView(dramaClearBtn)
     dramaOverlay = overlay
     (window.decorView as android.view.ViewGroup).addView(overlay)
     video.setOnPreparedListener { mp ->
@@ -4731,7 +4763,7 @@ private fun playDrama(folder: Folder, resume: Boolean) {
     for (t in folder.tags.drop(1)) {
         dramaTagsRow?.addView(TextView(this).apply {
             text = "#$t"
-            setTextColor(Color.WHITE); textSize = 13f
+            setTextColor(Color.WHITE); textSize = 12f
             setPadding(dp(10), dp(4), dp(10), dp(4))
             background = android.graphics.drawable.GradientDrawable().apply {
                 cornerRadius = dp(8).toFloat()
@@ -4741,6 +4773,7 @@ private fun playDrama(folder: Folder, resume: Boolean) {
         })
     }
     if (!folder.filesLoaded) {
+        dramaEpStrip?.removeAllViews()
         dramaEpTv?.text = "读取剧集…"
         dramaStatusTv?.text = ""
         tg.loadFiles(folder)
@@ -4748,6 +4781,7 @@ private fun playDrama(folder: Folder, resume: Boolean) {
     }
     val eps = dramaEpisodes(folder)
     if (eps.isEmpty()) {
+        dramaEpStrip?.removeAllViews()
         dramaEpTv?.text = "留言区还没有视频"
         return
     }
@@ -4765,6 +4799,7 @@ private fun playDramaEpisode(index: Int, posMs: Int) {
     dramaEpIndex = index
     dramaSeekToMs = posMs
     val file = eps[index]
+    refreshDramaEpStrip()
     dramaEpTv?.text = "第${index + 1}集 · 共${eps.size}集"
     dramaStatusTv?.text = if (file.localPath.isNotEmpty()) "" else "边下边播，缓冲中…"
     dramaCoverImg?.visibility = View.VISIBLE
@@ -4786,6 +4821,41 @@ private fun playDramaEpisode(index: Int, posMs: Int) {
             "http://127.0.0.1:$dramaServerPort/${file.fileId}.mp4"))
     }
     video.requestFocus()
+}
+
+// 底部选集条重建：集数横滑，当前集橙色，滚到当前集附近
+private fun refreshDramaEpStrip() {
+    val strip = dramaEpStrip ?: return
+    strip.removeAllViews()
+    val folder = dramaFolders().firstOrNull { it.msgId == dramaFolderId } ?: return
+    val eps = dramaEpisodes(folder)
+    var currentChip: TextView? = null
+    for (i in eps.indices) {
+        val idx = i
+        val chip = TextView(this).apply {
+            text = "${i + 1}"
+            gravity = Gravity.CENTER
+            textSize = 14f
+            minWidth = dp(44)
+            setTextColor(if (i == dramaEpIndex) Color.WHITE
+                else Color.argb(230, 255, 255, 255))
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            background = android.graphics.drawable.GradientDrawable().apply {
+                cornerRadius = dp(10).toFloat()
+                setColor(if (i == dramaEpIndex) Color.rgb(255, 122, 0)
+                    else Color.argb(70, 255, 255, 255))
+            }
+            layoutParams = LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dp(8) }
+            setOnClickListener { if (idx != dramaEpIndex) playDramaEpisode(idx, 0) }
+        }
+        if (i == dramaEpIndex) currentChip = chip
+        strip.addView(chip)
+    }
+    currentChip?.let { c ->
+        dramaEpStripScroll?.post {
+            dramaEpStripScroll?.smoothScrollTo(maxOf(0, c.left - dp(16)), 0)
+        }
+    }
 }
 
 private fun switchDrama(dir: Int) {
@@ -4866,6 +4936,8 @@ private fun closeDramaPlayer() {
     dramaVideo = null; dramaTitleTv = null; dramaTagsRow = null
     dramaEpTv = null; dramaStatusTv = null; dramaSeek = null
     dramaTimeTv = null; dramaPlayBtn = null; dramaCoverImg = null
+    dramaTopBar = null; dramaBottom = null; dramaEpStrip = null
+    dramaEpStripScroll = null; dramaClearBtn = null; dramaInfoVisible = true
     dramaPlaying = false
 }
 
@@ -4945,13 +5017,15 @@ private fun closeDramaCatalog() {
     dramaCatalog = null
 }
 
-// 观看全集：底部选集面板
+// 选集抽屉：底部白抽屉，封面+标题+全集数，简介/选集两页，
+// 选集按 1-30 分段，集数格当前集橙色，底部收藏按钮
 private fun openDramaEpSheet() {
     val overlay = dramaOverlay ?: return
     val folder = dramaFolders().firstOrNull { it.msgId == dramaFolderId } ?: return
     val eps = dramaEpisodes(folder)
     if (eps.isEmpty()) { toast("剧集还没读出来，稍等"); return }
     dramaEpSheet?.let { (it.parent as? android.view.ViewGroup)?.removeView(it) }
+    val orange = Color.rgb(255, 122, 0)
     val dim = FrameLayout(this).apply {
         setBackgroundColor(Color.argb(160, 0, 0, 0))
         layoutParams = FrameLayout.LayoutParams(-1, -1)
@@ -4960,50 +5034,272 @@ private fun openDramaEpSheet() {
     }
     val panel = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
-        setBackgroundColor(cSurface)
-        setPadding(dp(16), dp(16), dp(16), dp(20))
+        background = android.graphics.drawable.GradientDrawable().apply {
+            cornerRadii = floatArrayOf(dp(24).toFloat(), dp(24).toFloat(),
+                dp(24).toFloat(), dp(24).toFloat(), 0f, 0f, 0f, 0f)
+            setColor(Color.WHITE)
+        }
+        setPadding(dp(20), dp(12), dp(20), dp(20))
         isClickable = true
         layoutParams = FrameLayout.LayoutParams(-1, -2).apply { gravity = Gravity.BOTTOM }
     }
-    panel.addView(text("${folder.title} · 全${eps.size}集",
-        com.google.android.material.R.style.TextAppearance_Material3_TitleMedium).apply {
-        setPadding(0, 0, 0, dp(12))
+    // 拖拽把手
+    panel.addView(View(this).apply {
+        background = android.graphics.drawable.GradientDrawable().apply {
+            cornerRadius = dp(3).toFloat()
+            setColor(Color.rgb(220, 220, 220))
+        }
+        layoutParams = LinearLayout.LayoutParams(dp(44), dp(5)).apply {
+            gravity = Gravity.CENTER_HORIZONTAL; bottomMargin = dp(16)
+        }
     })
-    val scroll = ScrollView(this).apply {
-        layoutParams = LinearLayout.LayoutParams(-1, dp(300))
+    // 头部：封面 + 标题 + 全集数/标签 + 关闭
+    val header = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+    }
+    val coverCard = MaterialCardView(this).apply {
+        radius = dp(10).toFloat(); cardElevation = 0f; strokeWidth = 0
+        setCardBackgroundColor(cPrimaryContainer)
+        layoutParams = LinearLayout.LayoutParams(dp(56), dp(74))
+    }
+    val coverImg = ImageView(this).apply {
+        layoutParams = FrameLayout.LayoutParams(-1, -1)
+        scaleType = ImageView.ScaleType.CENTER_CROP
+        setImageResource(R.drawable.ic_play)
+        imageTintList = ColorStateList.valueOf(cOnPrimaryContainer)
+        setPadding(dp(14), dp(14), dp(14), dp(14))
+    }
+    if (folder.coverPath.isNotEmpty()) {
+        decodeCover(folder.coverPath, 168, 222)?.let {
+            coverImg.setImageBitmap(it); coverImg.imageTintList = null
+            coverImg.setPadding(0, 0, 0, 0)
+        }
+    }
+    coverCard.addView(coverImg)
+    header.addView(coverCard)
+    val headTexts = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dp(14), 0, dp(8), 0)
+        layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+    }
+    headTexts.addView(TextView(this).apply {
+        text = folder.title
+        setTextColor(Color.rgb(25, 25, 25)); textSize = 19f
+        setTypeface(typeface, android.graphics.Typeface.BOLD)
+        maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END
+    })
+    headTexts.addView(TextView(this).apply {
+        text = listOf("全${eps.size}集",
+            folder.tags.drop(1).joinToString(" ") { "#$it" },
+            "看到第${dramaEpIndex + 1}集")
+            .filter { it.isNotEmpty() }.joinToString(" · ")
+        setTextColor(Color.rgb(130, 130, 130)); textSize = 13f
+        setPadding(0, dp(6), 0, 0); maxLines = 1
+        ellipsize = android.text.TextUtils.TruncateAt.END
+    })
+    header.addView(headTexts)
+    header.addView(ImageButton(this).apply {
+        setImageResource(R.drawable.ic_close)
+        contentDescription = "关闭"
+        imageTintList = ColorStateList.valueOf(Color.rgb(90, 90, 90))
+        setBackgroundResource(android.R.drawable.list_selector_background)
+        layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
+        setOnClickListener { closeDramaEpSheet() }
+    })
+    panel.addView(header)
+    // 简介 / 选集 两页
+    val tabRow = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        setPadding(0, dp(18), 0, 0)
+    }
+    val contentBox = FrameLayout(this).apply {
+        layoutParams = LinearLayout.LayoutParams(-1, dp(330)).apply { topMargin = dp(14) }
+    }
+    // 简介页
+    val introScroll = ScrollView(this).apply {
+        layoutParams = FrameLayout.LayoutParams(-1, -1)
+    }
+    val introCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+    introCol.addView(TextView(this).apply {
+        text = folder.desc.ifBlank { "暂无简介" }
+        setTextColor(Color.rgb(60, 60, 60)); textSize = 15f
+        setLineSpacing(0f, 1.35f)
+    })
+    introCol.addView(TextView(this).apply {
+        text = listOf(folder.tags.joinToString(" ") { "#$it" }, "全${eps.size}集")
+            .filter { it.isNotEmpty() }.joinToString("\n")
+        setTextColor(Color.rgb(140, 140, 140)); textSize = 13f
+        setPadding(0, dp(14), 0, 0); setLineSpacing(0f, 1.4f)
+    })
+    introScroll.addView(introCol)
+    // 选集页：分段 1-30 + 集数格
+    val epCol = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        layoutParams = FrameLayout.LayoutParams(-1, -1)
+    }
+    val rangeRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+    val rangeScroll = HorizontalScrollView(this).apply {
+        isHorizontalScrollBarEnabled = false
+        addView(rangeRow)
+    }
+    epCol.addView(rangeScroll)
+    val gridScroll = ScrollView(this).apply {
+        layoutParams = LinearLayout.LayoutParams(-1, 0, 1f).apply { topMargin = dp(12) }
     }
     val grid = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-    var row: LinearLayout? = null
-    for (i in eps.indices) {
-        if (i % 5 == 0) {
-            row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) }
+    gridScroll.addView(grid)
+    epCol.addView(gridScroll)
+    var rangeStart = (dramaEpIndex / 30) * 30
+    fun buildGrid() {
+        grid.removeAllViews()
+        val end = minOf(rangeStart + 30, eps.size)
+        var row: LinearLayout? = null
+        for (i in rangeStart until end) {
+            if ((i - rangeStart) % 5 == 0) {
+                row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    layoutParams = LinearLayout.LayoutParams(-1, -2)
+                        .apply { bottomMargin = dp(10) }
+                }
+                grid.addView(row)
             }
-            grid.addView(row)
+            val idx = i
+            row?.addView(TextView(this).apply {
+                text = "${i + 1}"
+                gravity = Gravity.CENTER
+                textSize = 16f
+                if (i == dramaEpIndex)
+                    setTypeface(typeface, android.graphics.Typeface.BOLD)
+                setTextColor(if (i == dramaEpIndex) Color.WHITE else Color.rgb(40, 40, 40))
+                setPadding(0, dp(15), 0, dp(15))
+                background = android.graphics.drawable.GradientDrawable().apply {
+                    cornerRadius = dp(12).toFloat()
+                    setColor(if (i == dramaEpIndex) orange else Color.rgb(245, 245, 245))
+                }
+                layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply {
+                    if ((i - rangeStart) % 5 != 4) rightMargin = dp(10)
+                }
+                setOnClickListener {
+                    closeDramaEpSheet()
+                    if (idx != dramaEpIndex) playDramaEpisode(idx, 0)
+                }
+            })
         }
-        val idx = i
-        row?.addView(TextView(this).apply {
-            text = "${i + 1}"
-            gravity = Gravity.CENTER
-            textSize = 16f
-            setTextColor(if (i == dramaEpIndex) Color.WHITE else cOnSurface)
-            setPadding(0, dp(14), 0, dp(14))
+        // 末行不满 5 格时补空位，格子宽度一致
+        val rem = (end - rangeStart) % 5
+        if (rem != 0 && row != null) {
+            repeat(5 - rem) {
+                row?.addView(View(this).apply {
+                    layoutParams = LinearLayout.LayoutParams(0, 1, 1f).apply {
+                        if (it != 4 - rem) rightMargin = dp(10)
+                    }
+                })
+            }
+        }
+    }
+    fun buildRanges() {
+        rangeRow.removeAllViews()
+        var s = 0
+        while (s < eps.size) {
+            val start = s
+            val label = "${s + 1}-${minOf(s + 30, eps.size)}"
+            rangeRow.addView(TextView(this).apply {
+                text = label
+                gravity = Gravity.CENTER
+                textSize = 14f
+                if (start == rangeStart)
+                    setTypeface(typeface, android.graphics.Typeface.BOLD)
+                setTextColor(if (start == rangeStart) orange else Color.rgb(110, 110, 110))
+                setPadding(dp(14), dp(7), dp(14), dp(7))
+                background = android.graphics.drawable.GradientDrawable().apply {
+                    cornerRadius = dp(16).toFloat()
+                    setColor(if (start == rangeStart) Color.rgb(255, 241, 230)
+                        else Color.rgb(245, 245, 245))
+                }
+                layoutParams = LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dp(8) }
+                setOnClickListener {
+                    rangeStart = start
+                    buildRanges(); buildGrid()
+                }
+            })
+            s += 30
+        }
+    }
+    buildRanges(); buildGrid()
+    contentBox.addView(introScroll)
+    contentBox.addView(epCol)
+    introScroll.visibility = View.GONE
+    // 页签
+    fun tabView(label: String, selected: Boolean, onClick: () -> Unit): LinearLayout {
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(4), 0, dp(4), 0)
+            layoutParams = LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dp(26) }
+            setOnClickListener { onClick() }
+        }
+        col.addView(TextView(this).apply {
+            text = label
+            textSize = 17f
+            if (selected) setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setTextColor(if (selected) Color.rgb(25, 25, 25) else Color.rgb(140, 140, 140))
+            setPadding(0, 0, 0, dp(8))
+        })
+        col.addView(View(this).apply {
             background = android.graphics.drawable.GradientDrawable().apply {
-                cornerRadius = dp(12).toFloat()
-                setColor(if (i == dramaEpIndex) cPrimary else cSecondaryContainer)
+                cornerRadius = dp(2).toFloat()
+                setColor(if (selected) orange else Color.TRANSPARENT)
             }
-            layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply {
-                if (i % 5 != 4) rightMargin = dp(10)
-            }
-            setOnClickListener {
-                closeDramaEpSheet()
-                playDramaEpisode(idx, 0)
-            }
+            layoutParams = LinearLayout.LayoutParams(dp(28), dp(4))
+        })
+        return col
+    }
+    lateinit var rebuildTabs: (Boolean) -> Unit
+    rebuildTabs = { showEps ->
+        tabRow.removeAllViews()
+        tabRow.addView(tabView("简介", !showEps) {
+            introScroll.visibility = View.VISIBLE; epCol.visibility = View.GONE
+            rebuildTabs(false)
+        })
+        tabRow.addView(tabView("选集", showEps) {
+            introScroll.visibility = View.GONE; epCol.visibility = View.VISIBLE
+            rebuildTabs(true)
         })
     }
-    scroll.addView(grid)
-    panel.addView(scroll)
+    rebuildTabs(true)
+    panel.addView(tabRow)
+    panel.addView(contentBox)
+    // 底部收藏按钮
+    val prefs = dramaPrefs()
+    val favKey = "fav_${folder.msgId}"
+    val favBtn = TextView(this).apply {
+        gravity = Gravity.CENTER
+        textSize = 16f
+        setTypeface(typeface, android.graphics.Typeface.BOLD)
+        setPadding(0, dp(15), 0, dp(15))
+        layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(16) }
+    }
+    fun paintFav() {
+        val fav = prefs.getBoolean(favKey, false)
+        favBtn.text = if (fav) "★ 已收藏" else "☆ 收藏"
+        favBtn.setTextColor(if (fav) orange else Color.WHITE)
+        favBtn.background = android.graphics.drawable.GradientDrawable().apply {
+            cornerRadius = dp(14).toFloat()
+            if (fav) {
+                setColor(Color.rgb(255, 241, 230))
+                setStroke(dp(1), orange)
+            } else setColor(orange)
+        }
+    }
+    paintFav()
+    favBtn.setOnClickListener {
+        val fav = !prefs.getBoolean(favKey, false)
+        prefs.edit().putBoolean(favKey, fav).apply()
+        paintFav()
+        toast(if (fav) "已收藏《${folder.title}》" else "已取消收藏")
+    }
+    panel.addView(favBtn)
     dim.addView(panel)
     dramaEpSheet = dim
     overlay.addView(dim)

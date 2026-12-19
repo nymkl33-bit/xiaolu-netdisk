@@ -3013,11 +3013,16 @@ contactPrivates = tg.currentPrivates()
         }
         overlay.addView(img)
         viewerImg = img
-        // 顶栏：关闭 + 计数 + 保存 + 分享，半透明黑底
+        // 顶栏：关闭 + 计数 + 保存 + 分享，半透明黑底。
+        // 覆盖层挂 decorView 全屏，顶栏要避让状态栏高度，否则按钮被状态栏盖住点不到。
+        val statusBarH = resources.getIdentifier(
+            "status_bar_height", "dimen", "android").let {
+            if (it > 0) resources.getDimensionPixelSize(it) else dp(24)
+        }
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(6), dp(10), dp(6), dp(10))
+            setPadding(dp(6), dp(10) + statusBarH, dp(6), dp(10))
             setBackgroundColor(Color.argb(140, 0, 0, 0))
             layoutParams = FrameLayout.LayoutParams(-1, -2).apply {
                 gravity = Gravity.TOP

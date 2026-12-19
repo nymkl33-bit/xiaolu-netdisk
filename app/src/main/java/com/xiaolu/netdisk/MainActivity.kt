@@ -43,6 +43,20 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
     private lateinit var content: LinearLayout
     private lateinit var pager: FrameLayout
     private lateinit var pageScroll: ScrollView
+    // 聊天页是单独一页（独立覆盖层：自有顶栏/滚动区/输入框），主页面在底下
+    // 保持原布局。旧版共用一个 ScrollView、底栏在导航胶囊和输入框之间切换，
+    // 两者高度不一致，进出聊天时 pager 高度变化、整页重新布局跳动。
+    // content/pageScroll/pager 指向当前显示的那一页（主页或聊天页）。
+    private lateinit var mainRoot: LinearLayout
+    private lateinit var chatRoot: LinearLayout
+    private lateinit var mainContent: LinearLayout
+    private lateinit var chatContent: LinearLayout
+    private lateinit var mainPageScroll: ScrollView
+    private lateinit var chatPageScroll: ScrollView
+    private lateinit var mainPager: FrameLayout
+    private lateinit var chatPager: FrameLayout
+    private lateinit var chatTitle: TextView
+    private var swipeChatBack = false
     private var snapshotView: ImageView? = null
     private var snapshotBmp: android.graphics.Bitmap? = null
     private var pushAnimating = false
@@ -70,8 +84,7 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
     private var savedOpenChatId: Long? = null
     private var savedOpenChatName: String = ""
     private var savedFilterTag: String? = null
-    private lateinit var status: TextView
-    private lateinit var syncProgress: LinearProgressIndicator
+    private var statusText: String = "正在连接 Telegram…"
     private lateinit var nav: LinearLayout
     private val navItems = mutableListOf<LinearLayout>()
     private lateinit var headerTitle: TextView
@@ -309,8 +322,12 @@ contactPrivates = tg.currentPrivates()
             gravity = Gravity.CENTER
             setTextAppearance(com.google.android.material.R.style.TextAppearance_Material3_TitleLarge)
             setTextColor(cOnSurface)
+            // 顶部名字只显示一行，超出自动缩小字体（不换行、不截断撑高顶栏）
+            maxLines = 1
+            setSingleLine(true)
             layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
         }
+        fitTitleText(headerTitle)
         header.addView(headerTitle)
         fun iconBtn(res: Int, desc: String, onClick: () -> Unit) =
             ImageButton(this).apply {
@@ -358,40 +375,41 @@ contactPrivates = tg.currentPrivates()
             override fun onTextChanged(c: CharSequence?, a: Int, b: Int, d: Int) {}
         })
         root.addView(searchBar)
-        status = TextView(this).apply {
-            setTextAppearance(com.google.android.material.R.style.TextAppearance_Material3_BodyMedium)
-            setTextColor(cOnSurfaceVariant)
-            gravity = Gravity.CENTER
-            setPadding(dp(22), dp(2), dp(22), dp(10))
-            text = "正在连接 Telegram…"
-        }
-        root.addView(status)
-        syncProgress = LinearProgressIndicator(this).apply {
-            isIndeterminate = true
-            trackThickness = dp(3)
-            visibility = View.GONE
-            layoutParams = LinearLayout.LayoutParams(-1, -2).apply {
-                leftMargin = dp(20); rightMargin = dp(20); bottomMargin = dp(6)
-            }
-        }
-        root.addView(syncProgress)
-        pageScroll = ScrollView(this).apply {
+        mainPageScroll = ScrollView(this).apply {
             layoutParams = FrameLayout.LayoutParams(-1, -1)
             isFillViewport = true
             setBackgroundColor(color(android.R.attr.colorBackground, Color.WHITE))
         }
-        content = LinearLayout(this).apply {
+        mainContent = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             // 微信列表：行直接贴底色，左右边距由行自己控制（头像距左 16dp）
             setPadding(0, dp(4), 0, dp(24))
         }
-        pageScroll.addView(content)
+        mainPageScroll.addView(mainContent)
         // pager 承载推挤翻页：旧页截图在上层跟手推出，新页在下层推入
-        pager = FrameLayout(this).apply {
+        mainPager = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(-1, 0, 1f)
             setBackgroundColor(color(android.R.attr.colorBackground, Color.WHITE))
         }
-        pager.addView(pageScroll)
+        mainPager.addView(mainPageScroll)
+        content = mainContent; pageScroll = mainPageScroll; pager = mainPager
+        // 聊天页（单独一页）：自有顶栏（左返回+居中单行标题）、固定高状态行、
+        // 自有滚动区、底部输入框；与主页面的导航胶囊互不影响高度。
+        chatPageScroll = ScrollView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(-1, -1)
+            isFillViewport = true
+            setBackgroundColor(color(android.R.attr.colorBackground, Color.WHITE))
+        }
+        chatContent = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(4), 0, dp(24))
+        }
+        chatPageScroll.addView(chatContent)
+        chatPager = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(-1, 0, 1f)
+            setBackgroundColor(color(android.R.attr.colorBackground, Color.WHITE))
+        }
+        chatPager.addView(chatPageScroll)
         // 右下圆形下箭头：不在最新消息处时出现，未读数角标在右上角
         jumpLatestBadge = TextView(this).apply {
             textSize = 11f
@@ -445,13 +463,13 @@ contactPrivates = tg.currentPrivates()
             })
             addView(jumpLatestBadge)
         }
-        pager.addView(jumpLatestBtn)
-        pageScroll.setOnScrollChangeListener { _, _, scrollY, _, _ ->
+        chatPager.addView(jumpLatestBtn)
+        chatPageScroll.setOnScrollChangeListener { _, _, scrollY, _, _ ->
             val cid = openChatId
             // 只认当前真正显示的聊天页：切走后残余滚动事件不许改聊天状态，
             // 更不许把上一级列表的位置记成聊天位置。
             if (cid != null && displayedPageKey == "chat:$cid") {
-                val maxY = maxOf(0, content.height - pageScroll.height)
+                val maxY = maxOf(0, chatContent.height - chatPageScroll.height)
                 // 初始加载期内容还没补齐，高度判断不可靠，底部状态由锚定模式决定
                 if (!chatHistoryLoading) {
                     chatAtBottom = scrollY >= maxY - dp(48)
@@ -470,7 +488,7 @@ contactPrivates = tg.currentPrivates()
                 updateJumpLatestBtn()
             }
         }
-        root.addView(pager)
+        root.addView(mainPager)
         // 单聊天页输入框：放在底部导航胶囊上面，发送按钮在输入框里面右侧。
         // 输入框不在 content 里，消息刷新重建界面不会把正在打的字清掉。
         chatInputEdit = EditText(this).apply {
@@ -518,12 +536,10 @@ contactPrivates = tg.currentPrivates()
         }
         chatInputBar = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            visibility = View.GONE
-            setPadding(dp(14), dp(8), dp(14), dp(2))
+            setPadding(dp(14), dp(8), dp(14), dp(14))
             setBackgroundColor(color(android.R.attr.colorBackground, Color.WHITE))
             addView(inputFrame)
         }
-        root.addView(chatInputBar)
         // 底部导航：Muse 悬浮胶囊白底，图标+文字，选中项灰色胶囊底
         // 单聊天页不显示导航胶囊，只留输入框（renderInternal 里切 visibility）
         navWrap = LinearLayout(this).apply {
@@ -605,14 +621,56 @@ contactPrivates = tg.currentPrivates()
         navItems.add(discoverBtn)
         navWrap.addView(discoverBtn)
         root.addView(navWrap)
-        rootView = root
-        setContentView(root)
+        mainRoot = root
+        // 组装聊天单独页并盖在主页面之上（默认隐藏，进聊天整页推入）
+        val chatHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(16), dp(12), dp(2))
+        }
+        chatHeader.addView(ImageButton(this).apply {
+            setImageResource(R.drawable.ic_back)
+            contentDescription = "返回"
+            setBackgroundResource(android.R.drawable.list_selector_background)
+            imageTintList = ColorStateList.valueOf(cOnSurface)
+            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
+            setOnClickListener { goBack() }
+        })
+        chatTitle = TextView(this).apply {
+            text = "消息"
+            gravity = Gravity.CENTER
+            setTextAppearance(com.google.android.material.R.style.TextAppearance_Material3_TitleLarge)
+            setTextColor(cOnSurface)
+            maxLines = 1
+            setSingleLine(true)
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+        }
+        fitTitleText(chatTitle)
+        chatHeader.addView(chatTitle)
+        chatHeader.addView(View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
+        })
+        chatRoot = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            setBackgroundColor(color(android.R.attr.colorBackground, Color.WHITE))
+            layoutParams = FrameLayout.LayoutParams(-1, -1)
+            addView(chatHeader)
+            addView(chatPager)
+            addView(chatInputBar)
+        }
+        val rootFrame = FrameLayout(this).apply {
+            setBackgroundColor(color(android.R.attr.colorBackground, Color.WHITE))
+            addView(mainRoot, FrameLayout.LayoutParams(-1, -1))
+            addView(chatRoot)
+        }
+        rootView = rootFrame
+        setContentView(rootFrame)
         render()
         try { tg.start() } catch (e: Throwable) {
-            status.text = "Telegram 启动失败：${e.javaClass.simpleName} ${e.message}"
+            toast("Telegram 启动失败：${e.javaClass.simpleName} ${e.message}")
             logCrash(e)
         }
-        lastCrash()?.let { status.text = "上次闪退：$it（详情在设置里）" }
+        lastCrash()?.let { toast("上次闪退，详情在设置里") }
         // 启动检查更新稍延迟：等界面落稳、窗口拿到焦点再弹，
         // 旧版 onCreate 里立刻查，弹窗刚出来就被重建/触摸带没了，闪一下就没。
         ui.postDelayed({ checkUpdate(false) }, 900)
@@ -642,8 +700,10 @@ contactPrivates = tg.currentPrivates()
     private fun lastCrash(): String? =
         crashLogText()?.lines()?.getOrNull(1)?.take(80)
 
+    // 顶部不再放连接/同步状态栏：文字长短和进度条显隐都会让整页重新布局，
+    // 启动时还疑似把更新弹窗顶闪没。状态只存字段，设置页「连接状态」里看。
     private fun updateStatus() {
-        status.text = when {
+        statusText = when {
             syncState.isNotBlank() -> syncState
             authState == "READY" ->
                 "已登录${if (meName.isNotBlank()) " $meName" else ""} · 连接：$connState · 网络：${tg.networkDesc()}"
@@ -652,10 +712,7 @@ contactPrivates = tg.currentPrivates()
             authState == "WAIT_PASSWORD" -> "请输入两步验证密码 · 连接：$connState"
             else -> "Telegram $authState · 连接：$connState · 网络：${tg.networkDesc()}"
         }
-        val busy = syncState.startsWith("正在") || syncState.contains("自动重试") ||
-            syncState.contains("正在测试代理") ||
-            (authState != "READY" && connState != "已连接")
-        syncProgress.visibility = if (busy) View.VISIBLE else View.GONE
+        if (tab == 3 && openChatId == null) scheduleRender(800)
     }
 
     // ---------- TgClient.Callback ----------
@@ -847,7 +904,6 @@ contactPrivates = tg.currentPrivates()
 
     override fun onError(msg: String) {
         ui.post {
-            status.text = msg
             toast(msg)
         }
     }
@@ -1061,47 +1117,84 @@ contactPrivates = tg.currentPrivates()
         try { render() } finally { transitionRender = false }
     }
 
+    // 顶部名字单行自适应：放得下用 22sp，超宽按比例缩小（下限 12sp），
+    // 不换行、不省略号截断、顶栏高度不变。宽度变化时重新算。
+    private fun fitTitleText(tv: TextView) {
+        fun apply() {
+            val avail = tv.width - tv.paddingLeft - tv.paddingRight
+            if (avail <= 0 || tv.text.isNullOrEmpty()) return
+            val paint = android.text.TextPaint(tv.paint)
+            paint.textSize = 22f * resources.displayMetrics.scaledDensity
+            val measured = paint.measureText(tv.text.toString())
+            tv.textSize = if (measured > avail)
+                maxOf(12f, 22f * avail / measured) else 22f
+        }
+        tv.addOnLayoutChangeListener { _, l, _, r, _, ol, _, orr, _ ->
+            if (r - l != orr - ol) apply()
+        }
+        tv.post { apply() }
+    }
+
+    private fun setTitleText(tv: TextView, value: String) {
+        if (tv.text.toString() == value) return
+        tv.text = value
+        // 文字变了重新按宽度缩放（post 等新文字量完）
+        tv.post {
+            val avail = tv.width - tv.paddingLeft - tv.paddingRight
+            if (avail <= 0 || tv.text.isNullOrEmpty()) return@post
+            val paint = android.text.TextPaint(tv.paint)
+            paint.textSize = 22f * resources.displayMetrics.scaledDensity
+            val measured = paint.measureText(tv.text.toString())
+            tv.textSize = if (measured > avail)
+                maxOf(12f, 22f * avail / measured) else 22f
+        }
+    }
+
+    // 主页面顶栏标题（聊天页有自己的顶栏，不再借主页面的）
+    private fun mainTitleText(): String = when {
+        contactsSection != null -> when (contactsSection) {
+            "privates" -> "私聊"
+            "groups" -> "群组"
+            "channels" -> "频道"
+            else -> "Bot"
+        }
+        openFolderId != null ->
+            folders.firstOrNull { it.msgId == openFolderId }?.title ?: "文件夹"
+        showFolders -> "小鹿网盘"
+        tab == 1 -> "联系人"
+        tab == 2 -> "发现"
+        tab == 3 -> "设置"
+        else -> "聊天"
+    }
+
     // 推挤结束只换顶栏/底栏，不全量重建整页：旧版动画落稳那一帧再
     // render() 建一遍列表/气泡，落点就卡一下。
     private fun applyChromeOnly() {
         if (::headerBack.isInitialized) {
-            headerBack.visibility = if (inSublevel()) View.VISIBLE else View.INVISIBLE
+            // 主页面返回箭头只管主页面的子层级；聊天页有自己的返回按钮
+            headerBack.visibility = if (contactsSection != null ||
+                openFolderId != null || showFolders) View.VISIBLE else View.INVISIBLE
         }
-        if (::headerTitle.isInitialized) headerTitle.text = when {
-            openChatId != null -> openChatName.ifBlank { "消息" }
-            contactsSection != null -> when (contactsSection) {
-                "privates" -> "私聊"
-                "groups" -> "群组"
-                "channels" -> "频道"
-                else -> "Bot"
-            }
-            openFolderId != null ->
-                folders.firstOrNull { it.msgId == openFolderId }?.title ?: "文件夹"
-            showFolders -> "小鹿网盘"
-            tab == 1 -> "联系人"
-            tab == 2 -> "发现"
-            tab == 3 -> "设置"
-            else -> "聊天"
+        if (::headerTitle.isInitialized) setTitleText(headerTitle, mainTitleText())
+        if (::chatTitle.isInitialized) {
+            setTitleText(chatTitle, openChatName.ifBlank { "消息" })
         }
-        val inChatPage = openChatId != null && (tab == 0 || tab == 1) &&
-            authState == "READY"
-        if (::navWrap.isInitialized) {
-            navWrap.visibility = if (inChatPage) View.GONE else View.VISIBLE
-        }
-        if (::chatInputBar.isInitialized) {
-            chatInputBar.visibility = if (inChatPage) View.VISIBLE else View.GONE
-            chatInputBar.setPadding(dp(14), dp(8), dp(14), dp(14))
-            if (chatInputChatId != openChatId) {
-                chatInputChatId = openChatId
-                chatInputEdit.setText("")
-            }
+        // 导航胶囊常驻主页面、输入框常驻聊天页，两页高度互不影响，
+        // 不再靠切换 visibility 换底栏（那正是重新布局跳动的根源）
+        if (::navWrap.isInitialized) navWrap.visibility = View.VISIBLE
+        if (::chatInputBar.isInitialized) chatInputBar.visibility = View.VISIBLE
+        if (openChatId == null && !pushAnimating && ::chatRoot.isInitialized) {
+            chatRoot.visibility = View.GONE
+            chatRoot.translationX = 0f
+            if (::mainRoot.isInitialized) mainRoot.translationX = 0f
         }
         updateJumpLatestBtn()
     }
 
     private fun takeSnapshot(): Boolean {
-        if (!::pager.isInitialized) return false
-        val w = pager.width; val h = pager.height
+        // 截图推挤只用于主页面内部（切标签/子层级返回）；聊天页整页推入推出
+        if (!::mainPager.isInitialized) return false
+        val w = mainPager.width; val h = mainPager.height
         if (w <= 0 || h <= 0) return false
         // 上一张截图还没清（动画被打断）先回收，别让全屏 Bitmap 一张张累积
         clearSnapshot()
@@ -1116,7 +1209,7 @@ contactPrivates = tg.currentPrivates()
             // 全遍历绘制一遍，截图本身就把主线程卡住一帧。
             canvas.clipRect(0, 0, w, h)
             canvas.drawColor(color(android.R.attr.colorBackground, Color.WHITE))
-            pageScroll.draw(canvas)
+            mainPageScroll.draw(canvas)
             val img = ImageView(this).apply {
                 layoutParams = FrameLayout.LayoutParams(-1, -1)
                 scaleType = ImageView.ScaleType.FIT_XY
@@ -1124,20 +1217,20 @@ contactPrivates = tg.currentPrivates()
             }
             // 硬件层：推挤时只平移纹理，不逐帧重绘整页内容
             img.setLayerType(View.LAYER_TYPE_HARDWARE, null)
-            pager.addView(img)
+            mainPager.addView(img)
             snapshotView = img; snapshotBmp = bmp
             true
         } catch (_: Throwable) { false }
     }
 
     private fun clearSnapshot() {
-        snapshotView?.let { pager.removeView(it) }
+        snapshotView?.let { mainPager.removeView(it) }
         snapshotView = null
         try { snapshotBmp?.recycle() } catch (_: Throwable) {}
         snapshotBmp = null
-        if (::pageScroll.isInitialized) {
-            pageScroll.translationX = 0f; pageScroll.alpha = 1f
-            pageScroll.setLayerType(View.LAYER_TYPE_NONE, null)
+        if (::mainPageScroll.isInitialized) {
+            mainPageScroll.translationX = 0f; mainPageScroll.alpha = 1f
+            mainPageScroll.setLayerType(View.LAYER_TYPE_NONE, null)
         }
         pushAnimating = false
     }
@@ -1157,30 +1250,83 @@ contactPrivates = tg.currentPrivates()
         }
     }
 
+    // 聊天单独页整页推入：聊天页从右推入、主页面向左推出（一页推着一页），
+    // 主页面布局/滚动位置原样保留在底下，不因底栏高度变化重新布局。
+    private fun animateChatIn(onDone: () -> Unit) {
+        val w = rootView.width.toFloat()
+        if (w <= 0) { onDone(); return }
+        pushAnimating = true
+        chatRoot.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+        mainRoot.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+        chatRoot.translationX = w
+        mainRoot.translationX = 0f
+        mainRoot.animate().translationX(-w).setDuration(260)
+            .setInterpolator(android.view.animation.DecelerateInterpolator()).start()
+        chatRoot.animate().translationX(0f).setDuration(260)
+            .setInterpolator(android.view.animation.DecelerateInterpolator())
+            .withEndAction {
+                pushAnimating = false
+                chatRoot.setLayerType(View.LAYER_TYPE_NONE, null)
+                mainRoot.setLayerType(View.LAYER_TYPE_NONE, null)
+                onDone()
+            }.start()
+    }
+
+    // 聊天页整页推出、主页面推回；动画结束才清状态并刷新主页面列表
+    // （未读/预览变化），推挤中途不重建任何一页。
+    private fun animateChatOut(onDone: () -> Unit) {
+        val w = rootView.width.toFloat()
+        if (w <= 0) { onDone(); return }
+        pushAnimating = true
+        chatRoot.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+        mainRoot.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+        mainRoot.animate().translationX(0f).setDuration(260)
+            .setInterpolator(android.view.animation.DecelerateInterpolator()).start()
+        chatRoot.animate().translationX(w).setDuration(260)
+            .setInterpolator(android.view.animation.DecelerateInterpolator())
+            .withEndAction {
+                pushAnimating = false
+                chatRoot.setLayerType(View.LAYER_TYPE_NONE, null)
+                mainRoot.setLayerType(View.LAYER_TYPE_NONE, null)
+                onDone()
+            }.start()
+    }
+
+    private fun finishExitChat() {
+        val wasChat = openChatId
+        openChatId = null
+        if (wasChat != null) {
+            tg.closeChatHistory(wasChat)
+            chatMsgs = emptyList()
+        }
+        if (::chatRoot.isInitialized) {
+            chatRoot.visibility = View.GONE
+            chatRoot.translationX = 0f
+        }
+        if (::mainRoot.isInitialized) mainRoot.translationX = 0f
+        clearChromeHold()
+        render()
+    }
+
     private fun goBack(): Boolean {
         if (viewerOverlay != null) { closePhotoViewer(); return true }
         if (pushAnimating) return true
         saveChatScroll()
         chatHoldAnchor = null; chatHoldBottom = false; chatHistoryLoading = false
-        val wasChat = openChatId
-        // 先截图旧页再改状态：返回也走推挤（旧页向右推出、上层页从左推入），
-        // 不再瞬间换页+下一帧恢复列表位置，进出都抽一下。
-        val snap = takeSnapshot()
-        if (snap && wasChat != null) {
-            chromeHoldTitle = openChatName.ifBlank { "消息" }
-            chromeHoldInChat = true; chromeHoldBack = true
+        if (openChatId != null) {
+            // 聊天单独页整页推出，主页面原样推回
+            animateChatOut { finishExitChat() }
+            return true
         }
+        // 主页面子层级返回走截图推挤（旧页向右推出、上层页从左推入）
+        val snap = takeSnapshot()
         if (!goBackStateOnly()) {
             clearSnapshot(); clearChromeHold()
             return false
         }
-        if (wasChat != null) {
-            tg.closeChatHistory(wasChat)
-            chatMsgs = emptyList()
-        }
         renderForTransition()
         if (snap) {
-            pageScroll.translationX = -pager.width.toFloat()
+            mainPageScroll.translationX = -mainPager.width.toFloat()
             animatePush(-1, true) {
                 clearChromeHold(); clearSnapshot(); applyChromeOnly()
             }
@@ -1201,6 +1347,10 @@ contactPrivates = tg.currentPrivates()
         openChatId?.let { tg.closeChatHistory(it) }
         openChatId = null
         chatMsgs = emptyList()
+        if (::chatRoot.isInitialized) {
+            chatRoot.visibility = View.GONE; chatRoot.translationX = 0f
+        }
+        if (::mainRoot.isInitialized) mainRoot.translationX = 0f
         contactsSection = null
         folderLimit = 30; contactLimit = 40; fileLimit = 60
         if (tab == 0) filterTag = null
@@ -1208,19 +1358,19 @@ contactPrivates = tg.currentPrivates()
 
     // dir>0 新页从右推入、旧页向左推出；dir<0 相反
     private fun animatePush(dir: Int, complete: Boolean, onDone: () -> Unit) {
-        val w = pager.width.toFloat()
+        val w = mainPager.width.toFloat()
         pushAnimating = true
         // 新页也走硬件层：ScrollView 里是整表/50 个气泡，不开层的话
         // 平移每一帧都重绘可见区全部气泡，就是推挤卡一下的主因。
-        pageScroll.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+        mainPageScroll.setLayerType(View.LAYER_TYPE_HARDWARE, null)
         snapshotView?.setLayerType(View.LAYER_TYPE_HARDWARE, null)
         val snapTarget = if (complete) -dir * w else 0f
         val pageTarget = if (complete) 0f else dir * w
         snapshotView?.animate()?.cancel()
-        pageScroll.animate().cancel()
+        mainPageScroll.animate().cancel()
         snapshotView?.animate()?.translationX(snapTarget)?.setDuration(260)
             ?.setInterpolator(android.view.animation.DecelerateInterpolator())?.start()
-        pageScroll.animate().translationX(pageTarget).setDuration(260)
+        mainPageScroll.animate().translationX(pageTarget).setDuration(260)
             .setInterpolator(android.view.animation.DecelerateInterpolator())
             .withEndAction {
                 // 先解除动画期 render 延后，再跑结束回调（里面可能 render）
@@ -1240,7 +1390,7 @@ contactPrivates = tg.currentPrivates()
         val dir = if (slideDir > 0) 1 else -1
         applyTabState(newTab)
         renderForTransition()
-        pageScroll.translationX = dir * pager.width.toFloat()
+        mainPageScroll.translationX = dir * mainPager.width.toFloat()
         animatePush(dir, true) { clearSnapshot() }
     }
 
@@ -1286,7 +1436,15 @@ contactPrivates = tg.currentPrivates()
                         swipeBack = swipeDir < 0 && inSublevel()
                         val idx = tabOrder.indexOf(tab)
                         val next = idx + swipeDir
-                        if (swipeBack && takeSnapshot()) {
+                        if (swipeBack && openChatId != null) {
+                            // 聊天单独页右滑返回：整页跟手，主页面从左推入；
+                            // 状态先不动，松手完成才清，取消则整页滑回。
+                            swipeChatBack = true
+                            swipeToTab = tab
+                            saveChatScroll()
+                            chatRoot.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+                            mainRoot.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+                        } else if (swipeBack && takeSnapshot()) {
                             saveChatScroll()
                             currentPageKey?.let { savePageScroll(it) }
                             savedTab = tab
@@ -1337,7 +1495,18 @@ contactPrivates = tg.currentPrivates()
                     val complete = swipeToTab != -1 &&
                         (kotlin.math.abs(dx) > dp(if (swipeBack) 48 else 64) || fling) &&
                         kotlin.math.abs(dx) > kotlin.math.abs(dy) * 1.5f
-                    if (swipeToTab != -1) {
+                    if (swipeChatBack) {
+                        swipeChatBack = false
+                        swipeBack = false
+                        swipeToTab = -1
+                        if (complete) {
+                            chatHoldAnchor = null; chatHoldBottom = false
+                            chatHistoryLoading = false
+                            animateChatOut { finishExitChat() }
+                        } else {
+                            animateChatIn { }
+                        }
+                    } else if (swipeToTab != -1) {
                         val dir = swipeDir
                         val wasBack = swipeBack
                         animatePush(dir, complete) {
@@ -1353,11 +1522,7 @@ contactPrivates = tg.currentPrivates()
                                 chatHoldAnchor = savedOpenChatId?.let { chatAnchorOf(it) }
                                 chatHoldBottom = savedOpenChatId != null && chatHoldAnchor == null
                                 render()
-                            } else if (wasBack && savedOpenChatId != null) {
-                                tg.closeChatHistory(savedOpenChatId!!)
-                                chatMsgs = emptyList()
-                                // 动画结束才换顶栏/底栏（推挤中保持聊天页样子）；
-                                // 只换 chrome 不重建整页，落点不卡
+                            } else if (wasBack) {
                                 applyChromeOnly()
                             }
                             swipeBack = false
@@ -1365,13 +1530,18 @@ contactPrivates = tg.currentPrivates()
                             clearSnapshot()
                         }
                     } else {
-                        pageScroll.animate().translationX(0f).setDuration(180).start()
+                        mainPageScroll.animate().translationX(0f).setDuration(180).start()
                     }
                     return true
                 }
             }
             android.view.MotionEvent.ACTION_CANCEL -> {
-                if (swipeConsuming && swipeToTab != -1) {
+                if (swipeConsuming && swipeChatBack) {
+                    swipeChatBack = false
+                    swipeBack = false
+                    swipeToTab = -1
+                    animateChatIn { }
+                } else if (swipeConsuming && swipeToTab != -1) {
                     val dir = swipeDir
                     animatePush(dir, false) {
                         clearChromeHold()
@@ -1396,20 +1566,29 @@ contactPrivates = tg.currentPrivates()
         return super.dispatchTouchEvent(ev)
     }
 
-    // 跟手推挤：旧页截图与新页同速同向移动，边缘夹住不露底
+    // 跟手推挤：旧页截图与新页同速同向移动，边缘夹住不露底。
+    // 聊天页右滑返回：聊天整页跟手右移，主页面从左被推入，两页边缘相接。
     private fun updatePushDrag(dx: Float) {
-        if (swipeToTab == -1) {
-            // 到头了：整页橡皮筋式跟一点，松手弹回
-            pageScroll.translationX = dx * 0.3f
+        if (swipeChatBack) {
+            val w = rootView.width.toFloat()
+            if (w <= 0) return
+            val clamped = dx.coerceIn(0f, w)
+            chatRoot.translationX = clamped
+            mainRoot.translationX = clamped - w
             return
         }
-        val w = pager.width.toFloat()
-        if (pageScroll.layerType != View.LAYER_TYPE_HARDWARE) {
-            pageScroll.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+        if (swipeToTab == -1) {
+            // 到头了：整页橡皮筋式跟一点，松手弹回
+            mainPageScroll.translationX = dx * 0.3f
+            return
+        }
+        val w = mainPager.width.toFloat()
+        if (mainPageScroll.layerType != View.LAYER_TYPE_HARDWARE) {
+            mainPageScroll.setLayerType(View.LAYER_TYPE_HARDWARE, null)
         }
         val clamped = if (swipeDir > 0) dx.coerceIn(-w, 0f) else dx.coerceIn(0f, w)
         snapshotView?.translationX = clamped
-        pageScroll.translationX = clamped + swipeDir * w
+        mainPageScroll.translationX = clamped + swipeDir * w
     }
 
     // 当前页面标识：每个页面（每个列表、每个单聊天、每个文件夹）各记各的滚动位置。
@@ -1493,6 +1672,29 @@ contactPrivates = tg.currentPrivates()
 
     private fun renderInternal() {
         lastRenderMs = System.currentTimeMillis()
+        // 登录失效时聊天页作废，回主页面
+        if (authState != "READY" && openChatId != null && tab != 3) {
+            openChatId = null
+            if (::chatRoot.isInitialized) {
+                chatRoot.visibility = View.GONE; chatRoot.translationX = 0f
+            }
+            if (::mainRoot.isInitialized) mainRoot.translationX = 0f
+        }
+        // 渲染目标页：开着聊天就只重建聊天页，主页面内容/位置原样保留；
+        // 没开聊天只重建主页面。两页互不重新布局。
+        val targetChat = openChatId != null && (tab == 0 || tab == 1)
+        if (::chatRoot.isInitialized) {
+            if (targetChat) {
+                content = chatContent; pageScroll = chatPageScroll; pager = chatPager
+                if (chatRoot.visibility != View.VISIBLE) chatRoot.visibility = View.VISIBLE
+            } else {
+                content = mainContent; pageScroll = mainPageScroll; pager = mainPager
+                if (!pushAnimating) {
+                    chatRoot.visibility = View.GONE; chatRoot.translationX = 0f
+                    if (::mainRoot.isInitialized) mainRoot.translationX = 0f
+                }
+            }
+        }
         // 切页先存旧页位置（此刻 ScrollView 里还是旧页内容，scrollY 就是旧页的），
         // 建完新页再恢复新页自己记的位置。单聊天页的位置由消息页逻辑管
         // （停原处/拉最新/下箭头），这里不插手，只负责离开时存好。
@@ -1502,7 +1704,10 @@ contactPrivates = tg.currentPrivates()
             // 推挤/滑动进行中不存位置：此刻 scrollY 可能是恢复到一半的中间值，
             // 存下去就把上一级记住的位置覆盖坏（滑动取消回来位置乱跳的根源）。
             // 真正离开前已在 switchTab/滑动判定处显式存过。
-            if (!swipeConsuming && !pushAnimating) {
+            // 指针已切到目标页时，旧页在另一棵视图树里原样保留，
+            // 不能拿目标页的 scrollY 存旧页位置（进出聊天串位置的根源）
+            val displayedChat = displayedPageKey?.startsWith("chat:") == true
+            if (!swipeConsuming && !pushAnimating && displayedChat == targetChat) {
                 savePageScroll(currentPageKey!!)
             }
             // 再作废旧页所有延迟滚动和滚动动画：聊天页排队的滚到底/平滑滚动
@@ -1542,24 +1747,14 @@ contactPrivates = tg.currentPrivates()
                 if (selected) cOnSurface else cOnSurfaceVariant)
         }
         if (::headerBack.isInitialized) {
-            headerBack.visibility =
-                if (chromeHoldBack ?: inSublevel()) View.VISIBLE else View.INVISIBLE
+            headerBack.visibility = if (chromeHoldBack ?: (contactsSection != null ||
+                openFolderId != null || showFolders)) View.VISIBLE else View.INVISIBLE
         }
-        if (::headerTitle.isInitialized) headerTitle.text = chromeHoldTitle ?: when {
-            openChatId != null -> openChatName.ifBlank { "消息" }
-            contactsSection != null -> when (contactsSection) {
-                "privates" -> "私聊"
-                "groups" -> "群组"
-                "channels" -> "频道"
-                else -> "Bot"
-            }
-            openFolderId != null ->
-                folders.firstOrNull { it.msgId == openFolderId }?.title ?: "文件夹"
-            showFolders -> "小鹿网盘"
-            tab == 1 -> "联系人"
-            tab == 2 -> "发现"
-            tab == 3 -> "设置"
-            else -> "聊天"
+        if (::headerTitle.isInitialized) {
+            setTitleText(headerTitle, chromeHoldTitle ?: mainTitleText())
+        }
+        if (::chatTitle.isInitialized) {
+            setTitleText(chatTitle, openChatName.ifBlank { "消息" })
         }
         suppressNav = false
         // 重建前位置只在同页重建时有效；刚切进聊天页时 scrollY 还是上一级
@@ -1573,17 +1768,11 @@ contactPrivates = tg.currentPrivates()
             // 裸 scrollY 恢复就会上下跳，锚点恢复不动。
             preRenderAnchor = openChatId?.let { currentChatAnchor(it) }
         } else preRenderAnchor = null
-        // 单聊天页不显示下面的导航胶囊，只留输入框；离开会话胶囊回来
-        val inChatPage = chromeHoldInChat ?: (openChatId != null &&
-            (tab == 0 || tab == 1) && authState == "READY")
-        if (::navWrap.isInitialized) {
-            navWrap.visibility = if (inChatPage) View.GONE else View.VISIBLE
-        }
+        // 导航胶囊常驻主页面、输入框常驻聊天单独页，不再切换底栏高度
+        if (::navWrap.isInitialized) navWrap.visibility = View.VISIBLE
         if (::chatInputBar.isInitialized) {
-            chatInputBar.visibility = if (inChatPage) View.VISIBLE else View.GONE
-            // 胶囊藏了，输入框自己留底部安全边距
-            chatInputBar.setPadding(dp(14), dp(8), dp(14), dp(14))
-            if (chromeHoldInChat == null && chatInputChatId != openChatId) {
+            chatInputBar.visibility = View.VISIBLE
+            if (chatInputChatId != openChatId) {
                 chatInputChatId = openChatId
                 chatInputEdit.setText("")
             }
@@ -1748,7 +1937,7 @@ contactPrivates = tg.currentPrivates()
                 content.addView(bigButton("发送验证码") {
                     val p = phone.text.toString().trim().replace(" ", "")
                     if (p.length < 8) toast("手机号不对，带上 +86")
-                    else { status.text = "正在发送验证码…"; tg.setPhone(p) }
+                    else { toast("正在发送验证码…"); tg.setPhone(p) }
                 })
             }
             "WAIT_CODE" -> {
@@ -2283,17 +2472,10 @@ contactPrivates = tg.currentPrivates()
     // scrollY 或最新一条、等历史批次到了再滚一下跳到锚点。
     private fun enterChat(chatId: Long, name: String) {
         if (pushAnimating) return
-        // 进聊天走推挤：旧页截图向左推出、聊天页从右推入。
-        // 旧版瞬间换页，首帧停在 scroll=0、下一帧滚到锚点，就是抽搐那一下；
-        // 推挤期间历史分批回来也在画外把位置定好，落稳时已停在锚点。
-        val snap = takeSnapshot()
-        if (snap) {
-            chromeHoldTitle = if (::headerTitle.isInitialized)
-                headerTitle.text.toString() else null
-            chromeHoldInChat = false
-            chromeHoldBack = ::headerBack.isInitialized &&
-                headerBack.visibility == View.VISIBLE
-        }
+        // 先存主页面列表位置（键盘弹出等会让底下主页面高度变化，
+        // 返回刷新时按锚点恢复）；聊天单独页整页推入，
+        // 主页面不重建、不因输入框/导航高度差重新布局。
+        currentPageKey?.let { savePageScroll(it) }
         openChatId = chatId
         openChatName = name.ifBlank { "未命名" }
         val cached = chatMsgCache[chatId] ?: emptyList()
@@ -2308,17 +2490,15 @@ contactPrivates = tg.currentPrivates()
         chatHoldBottom = chatHoldAnchor == null
         chatAtBottom = chatHoldBottom
         scrollChatBottom = false
+        if (::chatTitle.isInitialized) {
+            setTitleText(chatTitle, openChatName)
+        }
+        chatRoot.visibility = View.VISIBLE
         renderForTransition()
-        if (snap) {
-            pageScroll.translationX = pager.width.toFloat()
-            animatePush(1, true) {
-                clearChromeHold(); clearSnapshot(); applyChromeOnly()
-                // 推挤落稳再拉历史：动画期间历史批次回来全量重建气泡，
-                // 主线程被占满，推挤就卡一下。缓存已先渲染，不等它。
-                if (openChatId == chatId) tg.openChatHistory(chatId)
-            }
-        } else {
-            tg.openChatHistory(chatId)
+        animateChatIn {
+            // 推挤落稳再拉历史：动画期间历史批次回来全量重建气泡，
+            // 主线程被占满，推挤就卡一下。缓存已先渲染，不等它。
+            if (openChatId == chatId) tg.openChatHistory(chatId)
         }
     }
 
@@ -3101,7 +3281,7 @@ contactPrivates = tg.currentPrivates()
         content.addView(infoCard("内存", memSnapshot()))
         content.addView(infoCard(
             "连接状态",
-            "Telegram：$connState\n手机网络：${tg.networkDesc()}\n代理：${tg.proxyDesc()}" +
+            "$statusText\nTelegram：$connState\n手机网络：${tg.networkDesc()}\n代理：${tg.proxyDesc()}" +
                 if (syncState.isNotBlank()) "\n同步：$syncState" else ""
         ))
         content.addView(bigButton("重新同步频道", BtnKind.FILLED, R.drawable.ic_refresh) {
@@ -3228,7 +3408,6 @@ contactPrivates = tg.currentPrivates()
                 ui.post {
                     updateCheckRunning = false
                     if (tag.isNotEmpty() && isNewer(tag, BuildConfig.VERSION_NAME) && parts.isNotEmpty()) {
-                        status.text = "有新版本 v$tag，点设置里检查更新下载"
                         if (manual) {
                             downloadAndInstall(parts, tag)
                         } else if (updatePromptShownFor != tag) {
@@ -3296,7 +3475,6 @@ contactPrivates = tg.currentPrivates()
                 // 流式拼接+解码，避免整包 base64 字符串驻留内存
                 val streams = java.util.Vector<java.io.InputStream>()
                 for ((i, url) in parts.withIndex()) {
-                    ui.post { status.text = "下载更新 ${i + 1}/${parts.size}…" }
                     // 分片加时间戳绕 raw CDN 缓存：刚发版时缓存里可能还是
                     // 上一版的分片，拼出来就是坏包
                     val sep = if (url.contains("?")) "&" else "?"
@@ -3306,7 +3484,7 @@ contactPrivates = tg.currentPrivates()
                     .wrap(java.io.SequenceInputStream(streams.elements()))
                     .use { input -> apk.outputStream().use { input.copyTo(it, 64 * 1024) } }
                 ui.post {
-                    status.text = "更新已下载，正在安装 v$tag"
+                    toast("更新已下载，正在安装 v$tag")
                     val uri = XiaoluFileProvider.uriFor(apk)
                     startActivity(Intent(Intent.ACTION_VIEW).apply {
                         setDataAndType(uri, "application/vnd.android.package-archive")

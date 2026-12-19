@@ -32,7 +32,17 @@ var archived: Boolean = false,
 var canPost: Boolean = true,
 var supergroupId: Long = 0,
 // 主列表置顶（聊天页置顶的排最上面）
-var pinned: Boolean = false
+var pinned: Boolean = false,
+// 搜索结果用：是否已添加（已加入/已在聊天列表里）；Bot 单独标出来选图标
+var joined: Boolean = true,
+var isBot: Boolean = false
+)
+
+data class SearchMessageHit(
+val chatId: Long, val chatName: String, val msgId: Long,
+val text: String, val date: Int,
+val photoFileId: Int = 0, var photoPath: String = "",
+val scopeKind: String = "private"
 )
 
 data class ChatMsg(
@@ -84,6 +94,11 @@ fun onChatHistory(chatId: Long, msgs: List<ChatMsg>, loadComplete: Boolean)
 // 评论区（频道帖留言串）：error 非空表示打不开（未开启评论/连接问题）
 fun onComments(chatId: Long, msgId: Long, msgs: List<ChatMsg>,
 loadComplete: Boolean, error: String?)
+// 全局搜索三段：未添加账号 / 已添加账号 / 聊天记录（顺序由界面固定）
+fun onSearchResults(query: String, notJoined: List<ContactEntry>,
+joined: List<ContactEntry>, messages: List<SearchMessageHit>, error: String?)
+// 新建群组/频道/聊天文件夹结果：chatId!=0 时界面打开新会话
+fun onCreated(kind: String, chatId: Long, name: String)
 }
 
 companion object {
@@ -104,6 +119,15 @@ instance?.also { it.cb = cb }
 private set
 @Volatile var meName: String = ""
 private set
+// 设置页顶部资料：头像 / 名字 / 电话 / @账号
+@Volatile var meDisplayName: String = ""
+private set
+@Volatile var meUsername: String = ""
+private set
+@Volatile var mePhone: String = ""
+private set
+val meAvatarPath: String get() = mePhotoPath
+val meAvatarFileId: Int get() = mePhotoFileId
 @Volatile var lastAuthHint: String = ""
 private set
 @Volatile var connState: String = "未连接"
@@ -789,11 +813,12 @@ meUserId = u.id
 mePhotoFileId = u.profilePhoto?.small?.id ?: 0
 mePhotoPath = localPathOf(u.profilePhoto?.small)
 if (mePhotoFileId != 0 && mePhotoPath.isEmpty()) download(mePhotoFileId, 8)
-meName = listOf(u.firstName, u.lastName)
+meDisplayName = listOf(u.firstName, u.lastName)
 .filter {!it.isNullOrBlank()}.joinToString(" ")
-if (!u.usernames?.activeUsernames.isNullOrEmpty()) {
-meName += " @${u.usernames.activeUsernames[0]}"
-}
+meUsername = u.usernames?.activeUsernames?.firstOrNull() ?: ""
+mePhone = u.phoneNumber ?: ""
+meName = meDisplayName +
+if (meUsername.isNotEmpty()) " @$meUsername" else ""
 }
 notifyAuth("READY", meName)
 }
@@ -1020,7 +1045,7 @@ is TdApi.ChatTypePrivate -> {
 send(TdApi.GetUser(type.userId), { userObj ->
 val user = userObj as? TdApi.User
 val username = user?.usernames?.activeUsernames?.firstOrNull() ?: ""
-if (user?.type is TdApi.UserTypeBot) bots.add(entry(username))
+if (user?.type is TdApi.UserTypeBot) bots.add(entry(username).also { it.isBot = true })
 else privates.add(entry(username))
 done()
 }, { privates.add(entry()); done() }, quietError = true)
@@ -1029,6 +1054,229 @@ else -> done()
 }
 }, { done() }, quietError = true)
 }
+}
+
+
+// ---- 全局搜索：未添加（公开账号里还没加入的）/ 已添加（已在列表里）/ 聊天记录 ----
+@Volatile private var searchGen = 0
+
+private fun buildSearchEntry(chat: TdApi.Chat, joined: Boolean, done: (ContactEntry) -> Unit) {
+val photoId = chat.photo?.small?.id ?: 0
+val photoPath = chat.photo?.small?.local?.path ?: ""
+fun make(username: String, scopeKind: String, isBot: Boolean = false): ContactEntry {
+val e = ContactEntry(
+chat.id, chat.title ?: "", photoId, photoPath, username,
+chat.unreadCount,
+chat.lastMessage?.let { messagePreview(it.content) } ?: "",
+chat.lastMessage?.date ?: 0)
+e.scopeKind = scopeKind
+e.joined = joined
+e.isBot = isBot
+e.muteUseDefault = chat.notificationSettings?.useDefaultMuteFor ?: true
+e.muteFor = chat.notificationSettings?.muteFor ?: 0
+e.muted = computeMuted(e)
+e.lastMsgId = chat.lastMessage?.id ?: 0
+return e
+}
+when (val type = chat.type) {
+is TdApi.ChatTypeSupergroup -> {
+val kind = if (type.isChannel) "channel" else "group"
+send(TdApi.GetSupergroup(type.supergroupId), { obj ->
+val sg = obj as? TdApi.Supergroup
+val e = make(sg?.usernames?.activeUsernames?.firstOrNull() ?: "", kind)
+e.supergroupId = type.supergroupId
+if (kind == "channel") e.canPost = statusCanPost(sg?.status)
+done(e)
+}, { done(make("", kind)) }, quietError = true)
+}
+is TdApi.ChatTypeBasicGroup -> done(make("", "group"))
+is TdApi.ChatTypePrivate -> {
+send(TdApi.GetUser(type.userId), { obj ->
+val user = obj as? TdApi.User
+done(make(user?.usernames?.activeUsernames?.firstOrNull() ?: "",
+"private", user?.type is TdApi.UserTypeBot))
+}, { done(make("", "private")) }, quietError = true)
+}
+else -> done(make("", "private"))
+}
+}
+
+private fun entriesForIds(ids: List<Long>, joinedIds: Set<Long>,
+done: (List<ContactEntry>) -> Unit) {
+if (ids.isEmpty()) { done(emptyList()); return }
+val out = mutableListOf<ContactEntry>()
+var remaining = ids.size
+fun finishOne(e: ContactEntry?) {
+synchronized(out) { if (e != null) out.add(e) }
+if (--remaining == 0) {
+val order = ids.withIndex().associate { it.value to it.index }
+done(out.sortedBy { order[it.chatId] ?: Int.MAX_VALUE })
+}
+}
+for (id in ids) {
+// 已添加的优先用列表里现成的（未读/置顶/静音都是现成的）
+val existing = entryOf(id)
+if (existing != null && id in joinedIds) { finishOne(existing); continue }
+send(TdApi.GetChat(id), { obj ->
+val chat = obj as? TdApi.Chat
+if (chat == null) finishOne(null)
+else buildSearchEntry(chat, id in joinedIds) { finishOne(it) }
+}, { finishOne(null) }, quietError = true)
+}
+}
+
+fun searchGlobal(query: String) {
+val q = query.trim()
+val gen = ++searchGen
+if (q.isEmpty()) {
+cb.onSearchResults(q, emptyList(), emptyList(), emptyList(), null); return
+}
+if (authState != "READY") {
+cb.onSearchResults(q, emptyList(), emptyList(), emptyList(), "还没登录 Telegram"); return
+}
+val joinedIds = allEntries().map { it.chatId }.toSet()
+// 已添加：本地已知聊天搜索 + 列表里名字/@用户名命中的合并去重
+val localHitIds = allEntries().filter {
+it.name.contains(q, true) || it.username.contains(q, true)
+}.map { it.chatId }
+var notJoined: List<ContactEntry>? = null
+var joined: List<ContactEntry>? = null
+var messages: List<SearchMessageHit>? = null
+var firstError: String? = null
+fun maybePublish() {
+if (gen != searchGen) return
+val nj = notJoined; val j = joined; val m = messages
+if (nj == null || j == null || m == null) return
+log("搜索「$q」未添加 ${nj.size} 已添加 ${j.size} 聊天记录 ${m.size}")
+cb.onSearchResults(q, nj, j, m, firstError)
+}
+// 未添加：公开搜索（公开用户/Bot/群组/频道）里还没加入的
+send(TdApi.SearchPublicChats(q, null), { obj ->
+val ids = (obj as? TdApi.Chats)?.chatIds?.toList() ?: emptyList()
+entriesForIds(ids.filter { it !in joinedIds }.take(30), joinedIds) {
+notJoined = it; maybePublish()
+}
+}, { e ->
+log("公开搜索失败 ${e.code} ${e.message}")
+if (firstError == null) firstError = "未添加账号搜索失败，检查连接"
+notJoined = emptyList(); maybePublish()
+}, quietError = true)
+// 已添加
+send(TdApi.SearchChats(q, null, 50), { obj ->
+val ids = (obj as? TdApi.Chats)?.chatIds?.toList() ?: emptyList()
+val merged = (ids.filter { it in joinedIds } + localHitIds).distinct().take(50)
+entriesForIds(merged, joinedIds) { joined = it; maybePublish() }
+}, { e ->
+log("已添加搜索失败 ${e.code} ${e.message}")
+entriesForIds(localHitIds.take(50), joinedIds) { joined = it; maybePublish() }
+}, quietError = true)
+// 聊天记录：全部聊天里搜消息正文
+send(TdApi.SearchMessages(null, q, "", 30,
+TdApi.SearchMessagesFilterEmpty(), null, 0, 0), { obj ->
+val found = (obj as? TdApi.FoundMessages)?.messages?.toList() ?: emptyList()
+if (found.isEmpty()) { messages = emptyList(); maybePublish(); return@send }
+val chatIds = found.map { it.chatId }.distinct()
+val names = mutableMapOf<Long, Triple<String, Pair<Int, String>, String>>()
+var remaining = chatIds.size
+fun buildHits() {
+messages = found.map { m ->
+val info = names[m.chatId]
+SearchMessageHit(m.chatId, info?.first ?: entryOf(m.chatId)?.name ?: "未命名",
+m.id, messagePreview(m.content), m.date,
+info?.second?.first ?: 0, info?.second?.second ?: "",
+info?.third ?: entryOf(m.chatId)?.scopeKind ?: "private")
+}
+maybePublish()
+}
+for (cid in chatIds) {
+val existing = entryOf(cid)
+if (existing != null) {
+names[cid] = Triple(existing.name,
+existing.photoFileId to existing.photoPath, existing.scopeKind)
+if (--remaining == 0) buildHits()
+continue
+}
+send(TdApi.GetChat(cid), { chatObj ->
+val chat = chatObj as? TdApi.Chat
+if (chat != null) {
+val kind = when (val t = chat.type) {
+is TdApi.ChatTypeSupergroup -> if (t.isChannel) "channel" else "group"
+is TdApi.ChatTypeBasicGroup -> "group"
+else -> "private"
+}
+names[cid] = Triple(chat.title ?: "",
+(chat.photo?.small?.id ?: 0) to (chat.photo?.small?.local?.path ?: ""), kind)
+}
+if (--remaining == 0) buildHits()
+}, { if (--remaining == 0) buildHits() }, quietError = true)
+}
+}, { e ->
+log("聊天记录搜索失败 ${e.code} ${e.message}")
+if (firstError == null) firstError = "聊天记录搜索失败，检查连接"
+messages = emptyList(); maybePublish()
+}, quietError = true)
+}
+
+// 点未添加的群组/频道：先加入再打开
+fun joinChat(chatId: Long, onDone: (Boolean) -> Unit) {
+send(TdApi.JoinChat(chatId), {
+markInChatList(chatId)
+loadContacts(force = true)
+onDone(true)
+}, { e ->
+log("加入失败 chat=$chatId ${e.code} ${e.message}")
+onDone(false)
+}, quietError = true)
+}
+
+// ---- 新建群组 / 频道 / 聊天文件夹（联系人页加号）----
+fun createGroup(title: String) {
+val t = title.trim(); if (t.isEmpty()) return
+// 超级群组就是现代群组（可加成员/设管理员）；基础群组必须带成员才能建
+send(TdApi.CreateNewSupergroupChat(t, false, false, "", null, 0, false), { obj ->
+val chat = obj as? TdApi.Chat
+log("新建群组「$t」chat=${chat?.id}")
+chat?.id?.let { markInChatList(it) }
+loadContacts(force = true)
+cb.onCreated("群组", chat?.id ?: 0, t)
+}, { e ->
+log("新建群组失败 ${e.code} ${e.message}")
+cb.onError("新建群组失败，检查连接后重试")
+}, quietError = true)
+}
+
+fun createChannel(title: String, description: String) {
+val t = title.trim(); if (t.isEmpty()) return
+send(TdApi.CreateNewSupergroupChat(t, false, true,
+description.trim(), null, 0, false), { obj ->
+val chat = obj as? TdApi.Chat
+log("新建频道「$t」chat=${chat?.id}")
+chat?.id?.let { markInChatList(it) }
+loadContacts(force = true)
+cb.onCreated("频道", chat?.id ?: 0, t)
+}, { e ->
+log("新建频道失败 ${e.code} ${e.message}")
+cb.onError("新建频道失败，检查连接后重试")
+}, quietError = true)
+}
+
+fun createChatFolder(name: String, includePrivate: Boolean,
+includeGroups: Boolean, includeChannels: Boolean, includeBots: Boolean) {
+val n = name.trim(); if (n.isEmpty()) return
+val folder = TdApi.ChatFolder(
+TdApi.ChatFolderName(TdApi.FormattedText(n, emptyArray()), false),
+null, -1, false,
+longArrayOf(), longArrayOf(), longArrayOf(),
+false, false, false,
+includePrivate, includePrivate, includeBots, includeGroups, includeChannels)
+send(TdApi.CreateChatFolder(folder), { obj ->
+val info = obj as? TdApi.ChatFolderInfo
+log("新建聊天文件夹「$n」id=${info?.id}")
+cb.onCreated("聊天文件夹", 0, n)
+}, { e ->
+log("新建聊天文件夹失败 ${e.code} ${e.message}")
+cb.onError("新建聊天文件夹失败，名字别太长，或检查连接")
+}, quietError = true)
 }
 
 // ---- 频道 = 文件夹 ----

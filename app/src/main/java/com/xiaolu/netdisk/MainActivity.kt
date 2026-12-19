@@ -118,7 +118,16 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
     private lateinit var rootView: View
     private var swipeBack = false
     private lateinit var searchBar: TextInputLayout
+    private lateinit var headerSearchBtn: ImageButton
+    private lateinit var headerAddBtn: ImageButton
     private var searchQuery = ""
+    // 全局搜索三段结果（未添加/已添加/聊天记录），query 对不上就是还在搜
+    private var searchResultQuery = ""
+    private var searchNotJoined: List<ContactEntry> = emptyList()
+    private var searchJoined: List<ContactEntry> = emptyList()
+    private var searchMessages: List<SearchMessageHit> = emptyList()
+    private var searchError: String? = null
+    private var searchDebounce: Runnable? = null
     private var contactGroups: List<ContactEntry> = emptyList()
     private var contactChannels: List<ContactEntry> = emptyList()
     private var contactBots: List<ContactEntry> = emptyList()
@@ -369,25 +378,33 @@ contactPrivates = tg.currentPrivates()
                 layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
                 setOnClickListener { onClick() }
             }
-        header.addView(iconBtn(R.drawable.ic_search, "搜索") {
+        headerSearchBtn = iconBtn(R.drawable.ic_search, "搜索") {
             searchBar.visibility = if (searchBar.visibility == View.VISIBLE) View.GONE else View.VISIBLE
             if (searchBar.visibility == View.GONE && searchQuery.isNotEmpty()) {
                 searchQuery = ""; render()
             }
-        })
-        header.addView(iconBtn(R.drawable.ic_add, "添加") {
-            androidx.appcompat.app.AlertDialog.Builder(this)
-                .setTitle("添加文件夹")
-                .setMessage("去 Telegram「小鹿网盘」频道发一条封面+标题+标签，资源发到留言区，这里实时同步出现。")
-                .setPositiveButton("打开频道") { _, _ ->
-                    openLink("https://t.me/c/${-TgClient.CHANNEL_ID - 1000000000000}")
-                }
-                .setNegativeButton("知道了", null)
-                .show()
-        })
+        }
+        header.addView(headerSearchBtn)
+        // 加号：联系人页是新建群组/频道/聊天文件夹，其余页是添加文件夹说明；
+        // 聊天页不显示加号（updateHeaderButtons 控制）
+        headerAddBtn = iconBtn(R.drawable.ic_add, "添加") {
+            if (tab == 1) {
+                showCreateMenu()
+            } else {
+                androidx.appcompat.app.AlertDialog.Builder(this)
+                    .setTitle("添加文件夹")
+                    .setMessage("去 Telegram「小鹿网盘」频道发一条封面+标题+标签，资源发到留言区，这里实时同步出现。")
+                    .setPositiveButton("打开频道") { _, _ ->
+                        openLink("https://t.me/c/${-TgClient.CHANNEL_ID - 1000000000000}")
+                    }
+                    .setNegativeButton("知道了", null)
+                    .show()
+            }
+        }
+        header.addView(headerAddBtn)
         root.addView(header)
         // 搜索栏（默认隐藏，点搜索图标展开）
-        val (searchLayout, searchEdit) = input("搜索文件夹或标签")
+        val (searchLayout, searchEdit) = input("搜索账号或聊天记录")
         searchBar = searchLayout.apply {
             visibility = View.GONE
             layoutParams = LinearLayout.LayoutParams(-1, -2).apply {
@@ -400,6 +417,13 @@ contactPrivates = tg.currentPrivates()
                 if (tab == 3) tab = 0
                 openFolderId = null
                 folderLimit = 30; contactLimit = 100
+                // 聊天页搜索走全局三段（未添加/已添加/聊天记录），防抖 350ms
+                searchDebounce?.let { ui.removeCallbacks(it) }
+                if (tab == 0 && !showFolders && searchQuery.isNotEmpty()) {
+                    val q = searchQuery
+                    searchDebounce = Runnable { tg.searchGlobal(q) }
+                    ui.postDelayed(searchDebounce!!, 350)
+                }
                 scheduleRender(250)
             }
             override fun beforeTextChanged(c: CharSequence?, a: Int, b: Int, d: Int) {}
@@ -945,6 +969,34 @@ contactPrivates = tg.currentPrivates()
         }
     }
 
+    override fun onSearchResults(
+        query: String, notJoined: List<ContactEntry>,
+        joined: List<ContactEntry>, messages: List<SearchMessageHit>, error: String?
+    ) {
+        ui.post {
+            if (query != searchQuery) return@post
+            searchResultQuery = query
+            searchNotJoined = notJoined
+            searchJoined = joined
+            searchMessages = messages
+            searchError = error
+            if (tab == 0 && openChatId == null) scheduleRender(60, urgent = true)
+        }
+    }
+
+    override fun onCreated(kind: String, chatId: Long, name: String) {
+        ui.post {
+            toast("${kind}「$name」已创建")
+            if (chatId != 0L) {
+                tab = 0; contactsSection = null; showFolders = false
+                openFolderId = null
+                enterChat(chatId, name)
+            } else {
+                scheduleRender(300)
+            }
+        }
+    }
+
     // 新消息实时更新：联系人页未读数/最后消息预览刷新（打开的历史页走 onChatHistory）
     override fun onChatUpdated(chatId: Long) {
         ui.post {
@@ -1441,7 +1493,25 @@ contactPrivates = tg.currentPrivates()
             if (cid == null || !::tg.isInitialized || tg.canPostIn(cid)) View.VISIBLE else View.GONE
     }
 
+    // 顶栏按钮按页：聊天页不要加号；联系人页不要搜索、加号是新建。
+    // 用 INVISIBLE 占位，标题始终居中不偏。
+    private fun updateHeaderButtons() {
+        if (!::headerSearchBtn.isInitialized) return
+        val chatListPage = tab == 0 && !showFolders && openFolderId == null
+        headerSearchBtn.visibility =
+            if (tab == 1) View.INVISIBLE else View.VISIBLE
+        headerAddBtn.visibility =
+            if (chatListPage) View.INVISIBLE else View.VISIBLE
+        if (::searchBar.isInitialized) {
+            if (tab == 1) searchBar.visibility = View.GONE
+            else if (searchQuery.isNotEmpty()) searchBar.visibility = View.VISIBLE
+            searchBar.hint = if (chatListPage) "搜索账号或聊天记录"
+                else "搜索文件夹或标签"
+        }
+    }
+
     private fun applyChromeOnly() {
+        updateHeaderButtons()
         if (::headerBack.isInitialized) {
             // 主页面返回箭头只管主页面的子层级；聊天页有自己的返回按钮
             headerBack.visibility = if (contactsSection != null ||
@@ -1979,7 +2049,7 @@ contactPrivates = tg.currentPrivates()
             tab == 0 && showFolders -> "folders:${filterTag ?: ""}:$searchQuery"
             tab == 0 -> "chatList:$searchQuery"
             tab == 1 && contactsSection == null -> "contacts:home"
-            tab == 1 -> "contacts:$contactsSection:$searchQuery"
+            tab == 1 -> "contacts:$contactsSection"
             tab == 2 -> "discover:$searchQuery"
             else -> "settings"
         }
@@ -2165,6 +2235,7 @@ contactPrivates = tg.currentPrivates()
         if (::headerTitle.isInitialized) {
             setTitleText(headerTitle, chromeHoldTitle ?: mainTitleText())
         }
+        updateHeaderButtons()
         if (::chatTitle.isInitialized) {
             setTitleText(chatTitle, openChatName.ifBlank { "消息" })
         }
@@ -2826,7 +2897,8 @@ contactPrivates = tg.currentPrivates()
     private fun renderChatList() {
         val chats = tg.currentChatList()
         val q = searchQuery
-        if (q.isEmpty() || "小鹿网盘".contains(q, true)) {
+        if (q.isNotEmpty()) { renderSearchResults(q); return }
+        if (true) {
             content.addView(contactRow(
                 "小鹿网盘",
                 if (folders.isEmpty()) "频道文件夹 · 点开看"
@@ -2836,15 +2908,11 @@ contactPrivates = tg.currentPrivates()
                 showFolders = true; render()
             })
         }
-        val shown = if (q.isEmpty()) chats else chats.filter {
-            it.name.contains(q, true) || it.lastMsgText.contains(q, true) ||
-                it.username.contains(q, true)
-        }
+        val shown = chats
         if (shown.isEmpty()) {
             content.addView(emptyState(
                 R.drawable.ic_chat,
-                if (q.isNotEmpty()) "没找到相关会话"
-                else "暂无会话\n有新消息的会话会出现在这里，一直留到长按归档\n静音的群组/频道不显示在这里"
+                "暂无会话\n有新消息的会话会出现在这里，一直留到长按归档\n静音的群组/频道不显示在这里"
             ))
             return
         }
@@ -2884,6 +2952,270 @@ contactPrivates = tg.currentPrivates()
             bigButton("显示更多（还有 ${shown.size - contactLimit} 个）", BtnKind.OUTLINED) {
                 contactLimit += 40; render()
             })
+    }
+
+
+    // 搜索结果三段，顺序固定：上面未添加的账号，中间已添加的账号，
+    // 下面聊天记录。空段不显示；还在搜时显示正在搜索。
+    private fun renderSearchResults(q: String) {
+        if (searchResultQuery != q) {
+            content.addView(emptyState(R.drawable.ic_search, "正在搜索「$q」…"))
+            return
+        }
+        if (searchNotJoined.isEmpty() && searchJoined.isEmpty() &&
+            searchMessages.isEmpty()) {
+            content.addView(emptyState(
+                R.drawable.ic_search,
+                searchError ?: "没找到「$q」\n换个名字或 @用户名试试"))
+            return
+        }
+        var avatarRequests = 0
+        fun requestAvatar(photoPath: String, photoFileId: Int) {
+            if (photoPath.isEmpty() && photoFileId != 0 &&
+                requestedPhotos.add(photoFileId) && avatarRequests < 20) {
+                avatarRequests++
+                tg.download(photoFileId, 8)
+            }
+        }
+        fun kindLabel(e: ContactEntry): String = when {
+            e.isBot -> "Bot"
+            e.scopeKind == "channel" -> "频道"
+            e.scopeKind == "group" -> "群组"
+            else -> "私聊"
+        }
+        fun iconOf(scopeKind: String, isBot: Boolean): Int = when {
+            isBot -> R.drawable.ic_chat
+            scopeKind == "channel" -> R.drawable.ic_discover
+            scopeKind == "group" -> R.drawable.ic_contacts
+            else -> R.drawable.ic_chat
+        }
+        fun accountSection(title: String, list: List<ContactEntry>) {
+            if (list.isEmpty()) return
+            content.addView(sectionTitle(title))
+            for (e in list) {
+                requestAvatar(e.photoPath, e.photoFileId)
+                val sub = listOf(
+                    if (e.username.isNotEmpty()) "@${e.username}" else "",
+                    kindLabel(e),
+                    if (e.joined) e.lastMsgText else ""
+                ).filter { it.isNotBlank() }.joinToString(" · ")
+                content.addView(contactRow(
+                    e.name.ifBlank { "未命名" }, sub, e.photoPath,
+                    iconOf(e.scopeKind, e.isBot),
+                    unread = if (e.joined) e.unreadCount else 0,
+                    muted = e.muted,
+                    timeText = if (e.joined) fmtChatTime(e.lastMsgDate) else "",
+                    rowTag = e.chatId
+                ) { openSearchEntry(e) })
+            }
+        }
+        accountSection("未添加的账号", searchNotJoined)
+        accountSection("已添加的账号", searchJoined)
+        if (searchMessages.isNotEmpty()) {
+            content.addView(sectionTitle("聊天记录"))
+            for (hit in searchMessages) {
+                requestAvatar(hit.photoPath, hit.photoFileId)
+                content.addView(contactRow(
+                    hit.chatName.ifBlank { "未命名" }, hit.text,
+                    hit.photoPath, iconOf(hit.scopeKind, false),
+                    timeText = fmtChatTime(hit.date), rowTag = hit.msgId
+                ) { enterChat(hit.chatId, hit.chatName) })
+            }
+        }
+        searchError?.let {
+            content.addView(text(it,
+                com.google.android.material.R.style.TextAppearance_Material3_BodySmall,
+                cOnSurfaceVariant).apply { setPadding(dp(16), dp(12), dp(16), 0) })
+        }
+    }
+
+    private fun openSearchEntry(e: ContactEntry) {
+        if (e.chatId == TgClient.CHANNEL_ID) {
+            showFolders = true; render(); return
+        }
+        if (!e.joined && e.scopeKind != "private") {
+            toast("正在加入「${e.name}」…")
+            tg.joinChat(e.chatId) { ok ->
+                ui.post {
+                    if (ok) enterChat(e.chatId, e.name)
+                    else toast("加入失败，可能需要邀请链接")
+                }
+            }
+        } else {
+            enterChat(e.chatId, e.name)
+        }
+    }
+
+    // 联系人页加号：新建群组 / 频道 / 聊天文件夹
+    private fun showCreateMenu() {
+        if (authState != "READY") { toast("先登录 Telegram"); return }
+        showCardMenu(listOf(
+            CardMenuItem(R.drawable.ic_contacts, "新建群组") {
+                showCreateDialog("新建群组", "群组名字", null) { title, _ ->
+                    toast("正在新建群组…"); tg.createGroup(title)
+                }
+            },
+            CardMenuItem(R.drawable.ic_discover, "新建频道") {
+                showCreateDialog("新建频道", "频道名字", "频道说明（可空）") { title, desc ->
+                    toast("正在新建频道…"); tg.createChannel(title, desc)
+                }
+            },
+            CardMenuItem(R.drawable.ic_menu_folder, "新建聊天文件夹") {
+                showCreateFolderDialog()
+            }
+        ))
+    }
+
+    private fun createDialogField(hintText: String): EditText = EditText(this).apply {
+        hint = hintText
+        textSize = 16f
+        setTextColor(Color.rgb(28, 28, 30))
+        setHintTextColor(Color.rgb(150, 150, 155))
+        inputType = InputType.TYPE_CLASS_TEXT or
+            InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+        maxLines = 1
+        setPadding(dp(16), dp(12), dp(16), dp(12))
+        background = android.graphics.drawable.GradientDrawable().apply {
+            cornerRadius = dp(16).toFloat()
+            setColor(Color.rgb(247, 246, 243))
+            setStroke(maxOf(1, dp(1)), Color.rgb(232, 232, 232))
+        }
+        layoutParams = LinearLayout.LayoutParams(dp(300), -2).apply {
+            bottomMargin = dp(10)
+        }
+    }
+
+    private fun showCreateDialog(
+        title: String, nameHint: String, descHint: String?,
+        onCreate: (String, String) -> Unit
+    ) {
+        val nameEdit = createDialogField(nameHint)
+        val descEdit = descHint?.let { createDialogField(it) }
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(18), dp(20), dp(14))
+            background = android.graphics.drawable.GradientDrawable().apply {
+                cornerRadius = dp(28).toFloat()
+                setColor(Color.WHITE)
+            }
+            addView(TextView(this@MainActivity).apply {
+                text = title; textSize = 18f
+                setTextColor(Color.rgb(28, 28, 30))
+                setPadding(dp(2), 0, 0, dp(12))
+            })
+            addView(nameEdit)
+            descEdit?.let { addView(it) }
+        }
+        val dialog = android.app.Dialog(this).apply {
+            requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
+            setContentView(card)
+            window?.setBackgroundDrawable(
+                android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+            window?.setDimAmount(0.25f)
+            window?.setSoftInputMode(
+                android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE)
+        }
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.END
+        }
+        btnRow.addView(TextView(this).apply {
+            text = "取消"; textSize = 16f
+            setTextColor(Color.rgb(110, 110, 115))
+            setPadding(dp(16), dp(10), dp(16), dp(10))
+            isClickable = true
+            setOnClickListener { dialog.dismiss() }
+        })
+        btnRow.addView(TextView(this).apply {
+            text = "创建"; textSize = 16f
+            setTextColor(Color.rgb(28, 28, 30))
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            setPadding(dp(16), dp(10), dp(8), dp(10))
+            isClickable = true
+            setOnClickListener {
+                val name = nameEdit.text.toString().trim()
+                if (name.isEmpty()) { toast("名字不能为空"); return@setOnClickListener }
+                dialog.dismiss()
+                onCreate(name, descEdit?.text?.toString()?.trim() ?: "")
+            }
+        })
+        card.addView(btnRow)
+        dialog.show()
+        nameEdit.requestFocus()
+    }
+
+    private fun showCreateFolderDialog() {
+        val nameEdit = createDialogField("文件夹名字")
+        val checks = listOf(
+            "私聊" to true, "群组" to true, "频道" to true, "Bot" to false
+        ).map { (label, checked) ->
+            android.widget.CheckBox(this).apply {
+                text = label; textSize = 16f
+                setTextColor(Color.rgb(28, 28, 30))
+                isChecked = checked
+                setPadding(dp(8), dp(6), 0, dp(6))
+            }
+        }
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(18), dp(20), dp(14))
+            background = android.graphics.drawable.GradientDrawable().apply {
+                cornerRadius = dp(28).toFloat()
+                setColor(Color.WHITE)
+            }
+            addView(TextView(this@MainActivity).apply {
+                text = "新建聊天文件夹"; textSize = 18f
+                setTextColor(Color.rgb(28, 28, 30))
+                setPadding(dp(2), 0, 0, dp(12))
+            })
+            addView(nameEdit)
+            addView(TextView(this@MainActivity).apply {
+                text = "包含哪些聊天"; textSize = 14f
+                setTextColor(Color.rgb(110, 110, 115))
+                setPadding(dp(2), dp(2), 0, dp(4))
+            })
+            checks.forEach { addView(it) }
+        }
+        val dialog = android.app.Dialog(this).apply {
+            requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
+            setContentView(card)
+            window?.setBackgroundDrawable(
+                android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+            window?.setDimAmount(0.25f)
+            window?.setSoftInputMode(
+                android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE)
+        }
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.END
+            setPadding(0, dp(8), 0, 0)
+        }
+        btnRow.addView(TextView(this).apply {
+            text = "取消"; textSize = 16f
+            setTextColor(Color.rgb(110, 110, 115))
+            setPadding(dp(16), dp(10), dp(16), dp(10))
+            isClickable = true
+            setOnClickListener { dialog.dismiss() }
+        })
+        btnRow.addView(TextView(this).apply {
+            text = "创建"; textSize = 16f
+            setTextColor(Color.rgb(28, 28, 30))
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            setPadding(dp(16), dp(10), dp(8), dp(10))
+            isClickable = true
+            setOnClickListener {
+                val name = nameEdit.text.toString().trim()
+                if (name.isEmpty()) { toast("名字不能为空"); return@setOnClickListener }
+                if (checks.none { it.isChecked }) {
+                    toast("至少选一种聊天"); return@setOnClickListener
+                }
+                dialog.dismiss()
+                toast("正在新建聊天文件夹…")
+                tg.createChatFolder(name, checks[0].isChecked, checks[1].isChecked,
+                    checks[2].isChecked, checks[3].isChecked)
+            }
+        })
+        card.addView(btnRow)
+        dialog.show()
+        nameEdit.requestFocus()
     }
 
     // 进单聊天页：有缓存直接渲染缓存并锚住上次位置；没缓存锚住底部。
@@ -4120,17 +4452,6 @@ contactPrivates = tg.currentPrivates()
             ) {
                 enterContactsSection("bots")
             })
-            // 分类标签保留在联系人页下方
-            val counts = linkedMapOf<String, Int>()
-            for (f in folders) for (t in f.tags) counts[t] = (counts[t] ?: 0) + 1
-            if (counts.isNotEmpty()) {
-                content.addView(sectionTitle("分类"))
-                for ((tag, n) in counts) {
-                    content.addView(contactRow("#$tag", "$n 个文件夹", "", R.drawable.ic_label) {
-                        filterTag = tag; tab = 0; openFolderId = null; showFolders = true; render()
-                    })
-                }
-            }
             return
         }
         val (title, list, icon) = when (section) {
@@ -4139,9 +4460,7 @@ contactPrivates = tg.currentPrivates()
             "channels" -> Triple("频道", contactChannels, R.drawable.ic_discover)
             else -> Triple("Bot", contactBots, R.drawable.ic_chat)
         }
-        val shown = if (searchQuery.isEmpty()) list else list.filter {
-            it.name.contains(searchQuery, true) || it.username.contains(searchQuery, true)
-        }
+        val shown = list
         if (shown.isEmpty()) {
             content.addView(emptyState(icon, "暂无$title\n同步聊天列表后会出现"))
             content.addView(bigButton("重新同步", BtnKind.FILLED, R.drawable.ic_refresh) {
@@ -4185,31 +4504,203 @@ contactPrivates = tg.currentPrivates()
             })
     }
 
-    private fun renderSettings() {
-        content.addView(sectionTitle("账号与频道"))
-        content.addView(infoCard("版本", "v${BuildConfig.VERSION_NAME}（${BuildConfig.VERSION_CODE}）· Muse 风格界面"))
-        crashLogText()?.let { content.addView(infoCard("上次闪退日志", it)) }
-        content.addView(infoCard(
-            "Telegram 账号",
-            if (authState == "READY") "已登录 ${meName.ifBlank { "" }} · 直连频道实时同步"
-            else "未登录（$authState）"
-        ))
-        content.addView(infoCard("频道", "小鹿网盘 · 频道消息=文件夹，留言=文件，标签=分类"))
-        content.addView(infoCard("内存", memSnapshot()))
-        content.addView(infoCard(
-            "连接状态",
-            "$statusText\nTelegram：$connState\n手机网络：${tg.networkDesc()}\n代理：${tg.proxyDesc()}" +
-                if (syncState.isNotBlank()) "\n同步：$syncState" else ""
-        ))
-        content.addView(bigButton("重新同步频道", BtnKind.FILLED, R.drawable.ic_refresh) {
-            tg.pushNetworkType()
-            if (authState == "READY") tg.loadFolders() else toast("先登录 Telegram")
+    // 设置页：顶部用户头像/电话/账号，下面大圆角白卡图标行
+    // （Guo 截图样式），现有功能按卡片收起来。
+    private fun settingsCard(): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dp(10), dp(10), dp(10), dp(10))
+        background = android.graphics.drawable.GradientDrawable().apply {
+            cornerRadius = dp(28).toFloat()
+            setColor(Color.WHITE)
+            setStroke(maxOf(1, dp(1)), Color.rgb(232, 232, 232))
+        }
+        elevation = dp(2).toFloat()
+        layoutParams = LinearLayout.LayoutParams(-1, -2).apply {
+            leftMargin = dp(16); rightMargin = dp(16); bottomMargin = dp(16)
+        }
+    }
+
+    private fun settingsRow(
+        iconRes: Int, label: String, sub: String = "", value: String = "",
+        danger: Boolean = false, onClick: (() -> Unit)? = null
+    ): View {
+        val fg = if (danger) Color.rgb(179, 38, 30) else Color.rgb(28, 28, 30)
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(18), dp(14), dp(14), dp(14))
+            if (onClick != null) {
+                isClickable = true; isFocusable = true
+                setBackgroundResource(android.R.drawable.list_selector_background)
+                setOnClickListener { onClick() }
+            }
+        }
+        row.addView(ImageView(this).apply {
+            setImageResource(iconRes)
+            imageTintList = ColorStateList.valueOf(fg)
+            layoutParams = LinearLayout.LayoutParams(dp(25), dp(25))
         })
-        content.addView(sectionTitle("SOCKS5 代理"))
-        content.addView(text(
-            "连不上时填：地址 127.0.0.1，端口填代理软件的 SOCKS5 端口；或开 VPN 全局模式",
-            com.google.android.material.R.style.TextAppearance_Material3_BodyMedium, cOnSurfaceVariant
-        ).apply { setPadding(dp(16), 0, dp(16), dp(12)) })
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), 0, dp(8), 0)
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+        }
+        col.addView(TextView(this).apply {
+            text = label; textSize = 17f; setTextColor(fg)
+            maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
+        })
+        if (sub.isNotEmpty()) col.addView(TextView(this).apply {
+            text = sub; textSize = 13f
+            setTextColor(Color.rgb(110, 110, 115))
+            setPadding(0, dp(2), 0, 0)
+            maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END
+        })
+        row.addView(col)
+        if (value.isNotEmpty()) row.addView(TextView(this).apply {
+            text = value; textSize = 15f
+            setTextColor(Color.rgb(110, 110, 115))
+            maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
+        })
+        if (onClick != null) row.addView(TextView(this).apply {
+            text = "›"; textSize = 22f
+            setTextColor(Color.rgb(180, 180, 185))
+            setPadding(dp(8), 0, 0, 0)
+        })
+        return row
+    }
+
+    private fun settingsDivider(): View = View(this).apply {
+        setBackgroundColor(Color.rgb(240, 240, 240))
+        layoutParams = LinearLayout.LayoutParams(-1, maxOf(1, dp(1))).apply {
+            leftMargin = dp(63); rightMargin = dp(18)
+        }
+    }
+
+    private fun showInfoDialog(title: String, body: String) {
+        val scroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(300), -2)
+            addView(TextView(this@MainActivity).apply {
+                text = body; textSize = 15f
+                setTextColor(Color.rgb(60, 60, 65))
+                setPadding(dp(2), 0, dp(2), dp(4))
+            })
+        }
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(18), dp(20), dp(14))
+            background = android.graphics.drawable.GradientDrawable().apply {
+                cornerRadius = dp(28).toFloat()
+                setColor(Color.WHITE)
+            }
+            addView(TextView(this@MainActivity).apply {
+                text = title; textSize = 18f
+                setTextColor(Color.rgb(28, 28, 30))
+                setPadding(dp(2), 0, 0, dp(12))
+            })
+            addView(scroll)
+        }
+        val dialog = android.app.Dialog(this).apply {
+            requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
+            setContentView(card)
+            window?.setBackgroundDrawable(
+                android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+            window?.setDimAmount(0.25f)
+        }
+        card.addView(TextView(this).apply {
+            text = "知道了"; textSize = 16f
+            setTextColor(Color.rgb(28, 28, 30))
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            gravity = Gravity.END
+            setPadding(dp(16), dp(12), dp(8), dp(10))
+            isClickable = true
+            setOnClickListener { dialog.dismiss() }
+        })
+        dialog.show()
+    }
+
+    private fun renderSettings() {
+        // 顶部资料卡：头像 + 名字 + 电话 + @账号
+        val profile = settingsCard().apply {
+            setPadding(dp(20), dp(20), dp(20), dp(20))
+        }
+        val profileRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        if (tg.meAvatarPath.isEmpty() && tg.meAvatarFileId != 0 &&
+            requestedPhotos.add(tg.meAvatarFileId)) {
+            tg.download(tg.meAvatarFileId, 8)
+        }
+        profileRow.addView(squareAvatar(tg.meAvatarPath, R.drawable.ic_contacts, 72))
+        val profileCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), 0, 0, 0)
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+        }
+        profileCol.addView(TextView(this).apply {
+            text = when {
+                authState == "READY" ->
+                    tg.meDisplayName.ifBlank { meName.ifBlank { "Telegram 用户" } }
+                else -> "未登录 Telegram"
+            }
+            textSize = 22f
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            setTextColor(Color.rgb(28, 28, 30))
+            maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
+        })
+        val phoneText = when {
+            tg.mePhone.isNotBlank() ->
+                if (tg.mePhone.startsWith("+")) tg.mePhone else "+${tg.mePhone}"
+            authState == "READY" -> "电话未公开"
+            else -> "登录后显示电话和账号"
+        }
+        profileCol.addView(TextView(this).apply {
+            text = phoneText; textSize = 15f
+            setTextColor(Color.rgb(110, 110, 115))
+            setPadding(0, dp(4), 0, 0)
+        })
+        if (tg.meUsername.isNotBlank()) profileCol.addView(TextView(this).apply {
+            text = "@${tg.meUsername}"; textSize = 15f
+            setTextColor(Color.rgb(110, 110, 115))
+            setPadding(0, dp(2), 0, 0)
+        })
+        profileRow.addView(profileCol)
+        profile.addView(profileRow)
+        content.addView(profile)
+
+        // 账号与频道
+        val accountCard = settingsCard()
+        accountCard.addView(settingsRow(
+            R.drawable.ic_folder, "小鹿网盘",
+            "频道消息=文件夹，留言=文件，标签=分类") {
+            tab = 0; openFolderId = null; showFolders = true; render()
+        })
+        accountCard.addView(settingsDivider())
+        accountCard.addView(settingsRow(
+            R.drawable.ic_refresh, "重新同步频道") {
+            tg.pushNetworkType()
+            if (authState == "READY") { tg.loadFolders(); toast("正在同步…") }
+            else toast("先登录 Telegram")
+        })
+        accountCard.addView(settingsDivider())
+        accountCard.addView(settingsRow(
+            R.drawable.ic_cloud, "连接状态", value = connState) {
+            showInfoDialog("连接状态",
+                "$statusText\nTelegram：$connState\n手机网络：${tg.networkDesc()}\n" +
+                    "代理：${tg.proxyDesc()}" +
+                    if (syncState.isNotBlank()) "\n同步：$syncState" else "")
+        })
+        accountCard.addView(settingsDivider())
+        accountCard.addView(settingsRow(
+            R.drawable.ic_doc, "内存", memSnapshot()))
+        content.addView(accountCard)
+
+        // SOCKS5 代理：输入框和三个操作收在一张卡里
+        val proxyCard = settingsCard()
+        proxyCard.addView(settingsRow(
+            R.drawable.ic_cloud, "SOCKS5 代理",
+            "连不上时填 127.0.0.1 + 代理软件的 SOCKS5 端口；或开 VPN 全局模式",
+            value = tg.proxyDesc()))
         val p = getSharedPreferences("proxy", MODE_PRIVATE)
         val (hostLayout, host) = input("代理地址，如 127.0.0.1")
         host.setText(p.getString("host", ""))
@@ -4222,9 +4713,14 @@ contactPrivates = tg.currentPrivates()
             InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
         )
         pass.setText(p.getString("pass", ""))
-        content.addView(hostLayout); content.addView(portLayout)
-        content.addView(userLayout); content.addView(passLayout)
-        content.addView(bigButton("保存并启用代理") {
+        for (layout in listOf(hostLayout, portLayout, userLayout, passLayout)) {
+            layout.layoutParams = LinearLayout.LayoutParams(-1, -2).apply {
+                leftMargin = dp(10); rightMargin = dp(10); bottomMargin = dp(10)
+            }
+            proxyCard.addView(layout)
+        }
+        proxyCard.addView(settingsDivider())
+        proxyCard.addView(settingsRow(R.drawable.ic_check, "保存并启用代理") {
             val h = host.text.toString().trim()
             val pt = port.text.toString().trim().toIntOrNull() ?: 0
             if (h.isBlank() || pt <= 0) toast("代理地址和端口填完整")
@@ -4233,7 +4729,8 @@ contactPrivates = tg.currentPrivates()
                 toast("代理已启用")
             }
         })
-        content.addView(bigButton("测试代理通不通", BtnKind.TONAL) {
+        proxyCard.addView(settingsDivider())
+        proxyCard.addView(settingsRow(R.drawable.ic_refresh, "测试代理通不通") {
             val h = host.text.toString().trim()
             val pt = port.text.toString().trim().toIntOrNull() ?: 0
             if (h.isBlank() || pt <= 0) toast("先填代理地址和端口")
@@ -4242,26 +4739,60 @@ contactPrivates = tg.currentPrivates()
                 toast("正在测试代理…")
             }
         })
-        content.addView(bigButton("停用代理", BtnKind.OUTLINED) {
+        proxyCard.addView(settingsDivider())
+        proxyCard.addView(settingsRow(
+            R.drawable.ic_close, "停用代理", danger = true) {
             tg.saveProxy(false, host.text.toString().trim(),
                 port.text.toString().trim().toIntOrNull() ?: 0,
                 user.text.toString().trim(), pass.text.toString())
             toast("代理已停用")
         })
-        content.addView(sectionTitle("日志与更新"))
-        content.addView(infoCard("连接日志（卡同步时看这里）", tg.netLogText()))
-        content.addView(bigButton("复制连接日志", BtnKind.OUTLINED) {
+        content.addView(proxyCard)
+
+        // 日志与更新
+        val logCard = settingsCard()
+        logCard.addView(settingsRow(
+            R.drawable.ic_doc, "版本",
+            value = "v${BuildConfig.VERSION_NAME}（${BuildConfig.VERSION_CODE}）"))
+        logCard.addView(settingsDivider())
+        logCard.addView(settingsRow(
+            R.drawable.ic_doc, "连接日志", "卡同步时看这里") {
+            showInfoDialog("连接日志", tg.netLogText())
+        })
+        logCard.addView(settingsDivider())
+        logCard.addView(settingsRow(R.drawable.ic_menu_copy, "复制连接日志") {
             val cm = getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager
             cm.setPrimaryClip(android.content.ClipData.newPlainText("netlog", tg.netLogText()))
             toast("日志已复制")
         })
-        content.addView(bigButton("检查更新（GitHub）", BtnKind.FILLED, R.drawable.ic_download) {
+        crashLogText()?.let { crash ->
+            logCard.addView(settingsDivider())
+            logCard.addView(settingsRow(
+                R.drawable.ic_doc, "上次闪退日志") {
+                showInfoDialog("上次闪退日志", crash)
+            })
+        }
+        logCard.addView(settingsDivider())
+        logCard.addView(settingsRow(
+            R.drawable.ic_download, "检查更新（GitHub）") {
             checkUpdate(true)
         })
+        content.addView(logCard)
+
         if (authState == "READY") {
-            content.addView(bigButton("退出 Telegram 登录", BtnKind.OUTLINED) {
-                tg.logOut(); toast("正在退出…")
+            val dangerCard = settingsCard()
+            dangerCard.addView(settingsRow(
+                R.drawable.ic_menu_delete, "退出 Telegram 登录", danger = true) {
+                androidx.appcompat.app.AlertDialog.Builder(this)
+                    .setTitle("退出 Telegram 登录？")
+                    .setMessage("退出后要重新用手机号验证码登录。")
+                    .setPositiveButton("退出") { _, _ ->
+                        tg.logOut(); toast("正在退出…")
+                    }
+                    .setNegativeButton("取消", null)
+                    .show()
             })
+            content.addView(dangerCard)
         }
     }
 

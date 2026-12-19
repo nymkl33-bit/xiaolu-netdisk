@@ -756,7 +756,10 @@ contactPrivates = tg.currentPrivates()
 
     // 新消息实时更新：联系人页未读数/最后消息预览刷新（打开的历史页走 onChatHistory）
     override fun onChatUpdated(chatId: Long) {
-        ui.post { if ((tab == 0 || tab == 1) && openChatId == null) scheduleRender(300) }
+        ui.post {
+            if ((tab == 0 || tab == 1) && openChatId == null) scheduleRender(300)
+            else if (openChatId == chatId) updateInputBarVisibility()
+        }
     }
 
     override fun onChatHistory(chatId: Long, msgs: List<ChatMsg>, loadComplete: Boolean) {
@@ -1173,6 +1176,14 @@ contactPrivates = tg.currentPrivates()
 
     // 推挤结束只换顶栏/底栏，不全量重建整页：旧版动画落稳那一帧再
     // render() 建一遍列表/气泡，落点就卡一下。
+    // 非管理员频道无发言权限：隐藏输入框（私聊/群组/Bot 照常显示）
+    private fun updateInputBarVisibility() {
+        if (!::chatInputBar.isInitialized) return
+        val cid = openChatId
+        chatInputBar.visibility =
+            if (cid == null || !::tg.isInitialized || tg.canPostIn(cid)) View.VISIBLE else View.GONE
+    }
+
     private fun applyChromeOnly() {
         if (::headerBack.isInitialized) {
             // 主页面返回箭头只管主页面的子层级；聊天页有自己的返回按钮
@@ -1186,7 +1197,7 @@ contactPrivates = tg.currentPrivates()
         // 导航胶囊常驻主页面、输入框常驻聊天页，两页高度互不影响，
         // 不再靠切换 visibility 换底栏（那正是重新布局跳动的根源）
         if (::navWrap.isInitialized) navWrap.visibility = View.VISIBLE
-        if (::chatInputBar.isInitialized) chatInputBar.visibility = View.VISIBLE
+        updateInputBarVisibility()
         if (openChatId == null && !pushAnimating && ::chatRoot.isInitialized) {
             chatRoot.visibility = View.GONE
             chatRoot.translationX = 0f
@@ -1807,7 +1818,7 @@ contactPrivates = tg.currentPrivates()
         // 导航胶囊常驻主页面、输入框常驻聊天单独页，不再切换底栏高度
         if (::navWrap.isInitialized) navWrap.visibility = View.VISIBLE
         if (::chatInputBar.isInitialized) {
-            chatInputBar.visibility = View.VISIBLE
+            updateInputBarVisibility()
             if (chatInputChatId != openChatId) {
                 chatInputChatId = openChatId
                 chatInputEdit.setText("")
@@ -2450,7 +2461,7 @@ contactPrivates = tg.currentPrivates()
             content.addView(emptyState(
                 R.drawable.ic_chat,
                 if (q.isNotEmpty()) "没找到相关会话"
-                else "暂无会话\n有新消息的会话会出现在这里，一直留到长按删除"
+                else "暂无会话\n有新消息的会话会出现在这里，一直留到长按删除\n静音的群组/频道不显示在这里"
             ))
             return
         }

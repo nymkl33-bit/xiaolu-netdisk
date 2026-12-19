@@ -27,7 +27,10 @@ var scopeKind: String = "private",
 var lastOutgoing: Boolean = false,
 var lastMsgId: Long = 0,
 // 已归档聊天：联系人分类里照常显示，但不播种进聊天页（归档多半是不想看的）
-var archived: Boolean = false
+var archived: Boolean = false,
+// 频道发言权：创建者或有发帖权限的管理员才 true，非管理员频道隐藏输入框
+var canPost: Boolean = true,
+var supergroupId: Long = 0
 )
 
 data class ChatMsg(
@@ -183,12 +186,28 @@ inIds.add(e.chatId); removed.remove(e.chatId); changed = true
 }
 if (changed) saveChatList(inIds, removed)
 }
-// 聊天页会话：按最后消息时间倒序，新消息在上面
+// 聊天页会话：按最后消息时间倒序，新消息在上面。
+// 静音的群组/频道不显示在聊天里（成员资格保留，取消静音自动回来；
+// 联系人页照常显示）；私聊（含 Bot）静音也保留。
 fun currentChatList(): List<ContactEntry> {
 val inIds = inChatIds()
-return allEntries().filter { it.chatId in inIds }
+return allEntries().filter {
+it.chatId in inIds && !(it.muted && it.scopeKind != "private")
+}
 .sortedWith(compareByDescending<ContactEntry> { it.lastMsgDate }
 .thenBy { it.name })
+}
+
+// 频道发言权：创建者可发；管理员要有 canPostMessages 权限；普通成员不能发
+private fun statusCanPost(status: TdApi.ChatMemberStatus?): Boolean = when (status) {
+is TdApi.ChatMemberStatusCreator -> true
+is TdApi.ChatMemberStatusAdministrator -> status.rights?.canPostMessages ?: false
+else -> false
+}
+// 当前会话能不能发消息：只有频道看 canPost，私聊/群组/Bot 一律可发
+fun canPostIn(chatId: Long): Boolean {
+val e = entryOf(chatId) ?: return true
+return e.scopeKind != "channel" || e.canPost
 }
 
 // ---- 静音判定：单聊单独设置优先，否则看分类（私聊/群组/频道）默认 ----
@@ -415,6 +434,15 @@ is TdApi.NotificationSettingsScopeChannelChats -> scopeMuteChannel = muteFor
 }
 refreshMuted()
 cb.onChatUpdated(0)
+}
+is TdApi.UpdateSupergroup -> {
+val sg = obj.supergroup
+if (sg != null && sg.isChannel) {
+for (e in cachedChannels) if (e.supergroupId == sg.id) {
+e.canPost = statusCanPost(sg.status)
+cb.onChatUpdated(e.chatId)
+}
+}
 }
 is TdApi.UpdateChatReadInbox -> {
 entryOf(obj.chatId)?.let {
@@ -796,9 +824,19 @@ return e
 }
 when (val type = chat.type) {
 is TdApi.ChatTypeSupergroup -> {
-if (type.isChannel) channels.add(entry(scopeKind = "channel"))
-else groups.add(entry(scopeKind = "group"))
-done()
+if (type.isChannel) {
+val e = entry(scopeKind = "channel")
+e.supergroupId = type.supergroupId
+e.canPost = false
+send(TdApi.GetSupergroup(type.supergroupId), { sgObj ->
+e.canPost = statusCanPost((sgObj as? TdApi.Supergroup)?.status)
+channels.add(e); done()
+}, { channels.add(e); done() }, quietError = true)
+} else {
+val e = entry(scopeKind = "group")
+e.supergroupId = type.supergroupId
+groups.add(e); done()
+}
 }
 is TdApi.ChatTypeBasicGroup -> {
 groups.add(entry(scopeKind = "group")); done()

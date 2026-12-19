@@ -46,6 +46,12 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
     private var snapshotView: ImageView? = null
     private var snapshotBmp: android.graphics.Bitmap? = null
     private var pushAnimating = false
+    // 推挤过渡期间顶栏/底栏先保持旧页的样子（截图只盖 pager 区，顶栏标题、
+    // 导航胶囊、输入框在截图外）：状态一变就立刻换 chrome，旧页还没推出去
+    // 底栏先变了，新旧重叠那一瞬就闪。动画结束再一次性换过来。
+    private var chromeHoldTitle: String? = null
+    private var chromeHoldInChat: Boolean? = null
+    private var chromeHoldBack: Boolean? = null
     private var swipeDir = 0
     private var swipeToTab = -1
     private var savedTab = 0
@@ -1065,16 +1071,37 @@ contactPrivates = tg.currentPrivates()
     }
 
     private fun goBack(): Boolean {
+        if (pushAnimating) return true
         saveChatScroll()
         chatHoldAnchor = null; chatHoldBottom = false; chatHistoryLoading = false
         val wasChat = openChatId
-        if (!goBackStateOnly()) return false
+        // 先截图旧页再改状态：返回也走推挤（旧页向右推出、上层页从左推入），
+        // 不再瞬间换页+下一帧恢复列表位置，进出都抽一下。
+        val snap = takeSnapshot()
+        if (snap && wasChat != null) {
+            chromeHoldTitle = openChatName.ifBlank { "消息" }
+            chromeHoldInChat = true; chromeHoldBack = true
+        }
+        if (!goBackStateOnly()) {
+            clearSnapshot(); clearChromeHold()
+            return false
+        }
         if (wasChat != null) {
             tg.closeChatHistory(wasChat)
             chatMsgs = emptyList()
         }
         render()
+        if (snap) {
+            pageScroll.translationX = -pager.width.toFloat()
+            animatePush(-1, true) {
+                clearChromeHold(); clearSnapshot(); render()
+            }
+        }
         return true
+    }
+
+    private fun clearChromeHold() {
+        chromeHoldTitle = null; chromeHoldInChat = null; chromeHoldBack = null
     }
 
     private fun applyTabState(newTab: Int) {
@@ -1172,6 +1199,11 @@ contactPrivates = tg.currentPrivates()
                             savedOpenChatName = openChatName
                             savedFilterTag = filterTag
                             swipeToTab = tab
+                            if (savedOpenChatId != null) {
+                                chromeHoldTitle =
+                                    savedOpenChatName.ifBlank { "消息" }
+                                chromeHoldInChat = true; chromeHoldBack = true
+                            }
                             goBackStateOnly()
                             render()
                         } else if (!swipeBack && openChatId == null &&
@@ -1211,6 +1243,7 @@ contactPrivates = tg.currentPrivates()
                         val dir = swipeDir
                         val wasBack = swipeBack
                         animatePush(dir, complete) {
+                            clearChromeHold()
                             if (!complete) {
                                 tab = savedTab
                                 openFolderId = savedOpenFolderId
@@ -1225,6 +1258,8 @@ contactPrivates = tg.currentPrivates()
                             } else if (wasBack && savedOpenChatId != null) {
                                 tg.closeChatHistory(savedOpenChatId!!)
                                 chatMsgs = emptyList()
+                                // 动画结束才换顶栏/底栏（推挤中保持聊天页样子）
+                                render()
                             }
                             swipeBack = false
                             swipeToTab = -1
@@ -1240,6 +1275,7 @@ contactPrivates = tg.currentPrivates()
                 if (swipeConsuming && swipeToTab != -1) {
                     val dir = swipeDir
                     animatePush(dir, false) {
+                        clearChromeHold()
                         tab = savedTab
                         openFolderId = savedOpenFolderId
                         contactsSection = savedContactsSection
@@ -1310,6 +1346,23 @@ contactPrivates = tg.currentPrivates()
         if (key.startsWith("chat:")) {
             key.removePrefix("chat:").toLongOrNull()?.let { chatScrollPos[it] = y }
         }
+    }
+
+    // 同步完成一次整页布局：render 建完新页后立刻 measure/layout，
+    // 锚点滚动在首帧画出来之前就落位。旧版靠 doAfterLayout 下一帧才滚，
+    // 中间必有一帧停在 scroll=0（或被新内容高度钳住的位置），
+    // 下一帧跳到锚点——进聊天抽搐一下就是这一帧。
+    private fun forceLayoutNow(): Boolean {
+        if (!::rootView.isInitialized) return false
+        val w = rootView.width; val h = rootView.height
+        if (w <= 0 || h <= 0) return false
+        return try {
+            rootView.measure(
+                View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY))
+            rootView.layout(rootView.left, rootView.top, rootView.right, rootView.bottom)
+            true
+        } catch (_: Throwable) { false }
     }
 
     // 等 content 完成一次布局再执行（高度/行位置才是新页的真值）
@@ -1387,9 +1440,10 @@ contactPrivates = tg.currentPrivates()
                 if (selected) cOnSurface else cOnSurfaceVariant)
         }
         if (::headerBack.isInitialized) {
-            headerBack.visibility = if (inSublevel()) View.VISIBLE else View.INVISIBLE
+            headerBack.visibility =
+                if (chromeHoldBack ?: inSublevel()) View.VISIBLE else View.INVISIBLE
         }
-        if (::headerTitle.isInitialized) headerTitle.text = when {
+        if (::headerTitle.isInitialized) headerTitle.text = chromeHoldTitle ?: when {
             openChatId != null -> openChatName.ifBlank { "消息" }
             contactsSection != null -> when (contactsSection) {
                 "privates" -> "私聊"
@@ -1418,8 +1472,8 @@ contactPrivates = tg.currentPrivates()
             preRenderAnchor = openChatId?.let { currentChatAnchor(it) }
         } else preRenderAnchor = null
         // 单聊天页不显示下面的导航胶囊，只留输入框；离开会话胶囊回来
-        val inChatPage = openChatId != null && (tab == 0 || tab == 1) &&
-            authState == "READY"
+        val inChatPage = chromeHoldInChat ?: (openChatId != null &&
+            (tab == 0 || tab == 1) && authState == "READY")
         if (::navWrap.isInitialized) {
             navWrap.visibility = if (inChatPage) View.GONE else View.VISIBLE
         }
@@ -1427,7 +1481,7 @@ contactPrivates = tg.currentPrivates()
             chatInputBar.visibility = if (inChatPage) View.VISIBLE else View.GONE
             // 胶囊藏了，输入框自己留底部安全边距
             chatInputBar.setPadding(dp(14), dp(8), dp(14), dp(14))
-            if (chatInputChatId != openChatId) {
+            if (chromeHoldInChat == null && chatInputChatId != openChatId) {
                 chatInputChatId = openChatId
                 chatInputEdit.setText("")
             }
@@ -1459,20 +1513,23 @@ contactPrivates = tg.currentPrivates()
                 else keepScrollY ?: pageScroll.scrollY
             val anchor = if (pageChanged) pageAnchors[newPageKey] else null
             val gen = scrollGen
-            doAfterLayout {
-                if (gen != scrollGen || displayedPageKey != newPageKey) return@doAfterLayout
-                val maxY = maxOf(0, content.height - pageScroll.height)
-                var y = targetY
-                if (anchor != null) {
-                    for (i in 0 until content.childCount) {
-                        val child = content.getChildAt(i)
-                        if ((child.tag as? Long) == anchor.id) {
-                            y = child.top - anchor.offset; break
+            val applyScroll = {
+                if (gen == scrollGen && displayedPageKey == newPageKey) {
+                    val maxY = maxOf(0, content.height - pageScroll.height)
+                    var y = targetY
+                    if (anchor != null) {
+                        for (i in 0 until content.childCount) {
+                            val child = content.getChildAt(i)
+                            if ((child.tag as? Long) == anchor.id) {
+                                y = child.top - anchor.offset; break
+                            }
                         }
                     }
+                    pageScroll.scrollTo(0, y.coerceIn(0, maxY))
                 }
-                pageScroll.scrollTo(0, y.coerceIn(0, maxY))
             }
+            // 能同步布局就首帧前落位；不行才退回下一帧
+            if (forceLayoutNow()) applyScroll() else doAfterLayout { applyScroll() }
         }
     }
 
@@ -2095,6 +2152,18 @@ contactPrivates = tg.currentPrivates()
     // 锚点在点开这一刻就定好，首帧就停在该停的地方，不先露列表的
     // scrollY 或最新一条、等历史批次到了再滚一下跳到锚点。
     private fun enterChat(chatId: Long, name: String) {
+        if (pushAnimating) return
+        // 进聊天走推挤：旧页截图向左推出、聊天页从右推入。
+        // 旧版瞬间换页，首帧停在 scroll=0、下一帧滚到锚点，就是抽搐那一下；
+        // 推挤期间历史分批回来也在画外把位置定好，落稳时已停在锚点。
+        val snap = takeSnapshot()
+        if (snap) {
+            chromeHoldTitle = if (::headerTitle.isInitialized)
+                headerTitle.text.toString() else null
+            chromeHoldInChat = false
+            chromeHoldBack = ::headerBack.isInitialized &&
+                headerBack.visibility == View.VISIBLE
+        }
         openChatId = chatId
         openChatName = name.ifBlank { "未命名" }
         val cached = chatMsgCache[chatId] ?: emptyList()
@@ -2110,6 +2179,12 @@ contactPrivates = tg.currentPrivates()
         chatAtBottom = chatHoldBottom
         scrollChatBottom = false
         render()
+        if (snap) {
+            pageScroll.translationX = pager.width.toFloat()
+            animatePush(1, true) {
+                clearChromeHold(); clearSnapshot(); render()
+            }
+        }
         tg.openChatHistory(chatId)
     }
 
@@ -2197,12 +2272,18 @@ contactPrivates = tg.currentPrivates()
         val gen = scrollGen
         val key = "chat:$chatId"
         fun postScroll(block: () -> Unit) {
-            // 等布局完再滚：post 时 content.height/行 top 还是旧的，
-            // 锚点位置算错、被 maxY 钳偏，看着就是进会话乱滚一截。
-            doAfterLayout {
-                if (gen != scrollGen || displayedPageKey != key ||
-                    openChatId != chatId) return@doAfterLayout
-                block()
+            // 同步布局完立刻滚，首帧画出来时已停在锚点；
+            // 旧版等下一帧布局回调，中间一帧停在 scroll=0 再跳过来，
+            // 历史每批回来都重演一次，进聊天就抽搐一下。
+            if (forceLayoutNow()) {
+                if (gen == scrollGen && displayedPageKey == key &&
+                    openChatId == chatId) block()
+            } else {
+                doAfterLayout {
+                    if (gen != scrollGen || displayedPageKey != key ||
+                        openChatId != chatId) return@doAfterLayout
+                    block()
+                }
             }
         }
         when {

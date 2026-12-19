@@ -34,6 +34,9 @@ import java.net.URL
 // 简洁排版、底部导航。底层仍用 Material Components 组件，
 // 但配色/圆角/间距按 Muse 风调（非谷歌蓝 Material 默认观感）。
 // 业务逻辑（TDLib 同步/下载/代理/更新）不变。
+// 启动检查更新弹窗：同一进程同一版本只弹一次，旋转/重建不重复弹
+private var updatePromptShownFor = ""
+
 class MainActivity : AppCompatActivity(), TgClient.Callback {
     private val repo = "nymkl33-bit/xiaolu-netdisk"
     private val ui = Handler(Looper.getMainLooper())
@@ -2094,21 +2097,13 @@ contactPrivates = tg.currentPrivates()
     // 图片/视频/文件/语音/贴纸等媒体能显示、下载、播放；底部输入框能发消息
     private fun renderChatHistory() {
         val chatId = openChatId ?: return
-        if (chatLoading) {
-            content.addView(emptyState(R.drawable.ic_chat, "正在读取消息…"))
-            return
-        }
+        // 不显示「正在读取消息」过渡页：直接进聊天页，
+        // 历史分批到了就直接显示；还没到时页面空白（输入框照常可用），
+        // 只有确认加载完且真没消息才显示暂无消息。
         if (chatMsgs.isEmpty()) {
-            content.addView(emptyState(R.drawable.ic_chat, "暂无消息\n在下面输入框发第一条吧"))
-            return
-        }
-        // 记住的那条消息还没随历史批次加载出来时先不露面：
-        // 露了也只能停在最新处，等锚点到了再跳过去，看着就是乱滚。
-        // 加载完成还没找到（消息已删/超出 50 条）则正常显示，停在最上面。
-        val holdAnchor = chatHoldAnchor
-        if (chatHistoryLoading && holdAnchor != null &&
-            chatMsgs.none { it.id == holdAnchor.msgId }) {
-            content.addView(emptyState(R.drawable.ic_chat, "正在读取消息…"))
+            if (!chatLoading && !chatHistoryLoading) {
+                content.addView(emptyState(R.drawable.ic_chat, "暂无消息\n在下面输入框发第一条吧"))
+            }
             return
         }
         val fmt = java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.CHINA)
@@ -2785,6 +2780,7 @@ contactPrivates = tg.currentPrivates()
                     httpGet("https://raw.githubusercontent.com/$repo/main/version.json?t=" + System.currentTimeMillis())
                 )
                 val tag = v.optString("version")
+                val notes = v.optString("notes")
                 val parts = mutableListOf<String>()
                 val arr = v.optJSONArray("parts")
                 if (arr != null) for (i in 0 until arr.length()) parts.add(arr.getString(i))
@@ -2792,7 +2788,23 @@ contactPrivates = tg.currentPrivates()
                 ui.post {
                     if (tag.isNotEmpty() && isNewer(tag, BuildConfig.VERSION_NAME) && parts.isNotEmpty()) {
                         status.text = "有新版本 v$tag，点设置里检查更新下载"
-                        if (manual) downloadAndInstall(parts, tag) else toast("有新版本 v$tag")
+                        if (manual) {
+                            downloadAndInstall(parts, tag)
+                        } else if (updatePromptShownFor != tag &&
+                            !isFinishing && !isDestroyed) {
+                            // 启动先检查更新：有新版弹窗提示，点立即更新才下载
+                            updatePromptShownFor = tag
+                            androidx.appcompat.app.AlertDialog.Builder(this)
+                                .setTitle("有新版本 v$tag")
+                                .setMessage(notes.ifBlank {
+                                    "当前 v${BuildConfig.VERSION_NAME}，可以更新到 v$tag。"
+                                })
+                                .setPositiveButton("立即更新") { _, _ ->
+                                    downloadAndInstall(parts, tag)
+                                }
+                                .setNegativeButton("以后再说", null)
+                                .show()
+                        }
                     } else if (manual) toast("已是最新版 v${BuildConfig.VERSION_NAME}")
                 }
             } catch (e: Exception) {

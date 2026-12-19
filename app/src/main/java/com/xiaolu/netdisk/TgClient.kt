@@ -84,7 +84,19 @@ data class MsgSpan(val start: Int, val end: Int, val kind: String, val value: St
 // 机器人内联键盘按钮（搜索机器人分页菜单就是这种）：
 // kind: callback/url/copy/user/switchInline/webapp/login/buy/game/password/other
 data class MsgButton(val text: String, val kind: String,
-val data: ByteArray? = null, val value: String = "")
+val data: ByteArray? = null, val value: String = "") {
+override fun equals(other: Any?): Boolean {
+if (this === other) return true
+if (other !is MsgButton) return false
+return text == other.text && kind == other.kind && value == other.value &&
+((data == null && other.data == null) ||
+(data != null && other.data != null && data.contentEquals(other.data)))
+}
+override fun hashCode(): Int {
+var r = text.hashCode(); r = 31 * r + kind.hashCode(); r = 31 * r + value.hashCode()
+r = 31 * r + (data?.contentHashCode() ?: 0); return r
+}
+}
 
 // 邀请链接信息（加入频道/群组前给用户看一眼再确认）
 data class InviteInfo(
@@ -105,6 +117,26 @@ var filesLoading: Boolean = false, var lastFilesMs: Long = 0
 */
 class TgClient private constructor(private val ctx: Context, cb: Callback) {
 @Volatile private var cb: Callback = cb
+// Activity 销毁时解绑：单例不许钉住旧 Activity 继续回调已销毁界面
+fun detach(old: Callback) {
+if (cb === old) cb = object : Callback {
+override fun onAuth(state: String, hint: String) {}
+override fun onFolders(folders: List<Folder>) {}
+override fun onFiles(folder: Folder) {}
+override fun onFile(fileId: Int, path: String, downloaded: Long, size: Long, completed: Boolean) {}
+override fun onError(msg: String) {}
+override fun onConnection(state: String) {}
+override fun onSync(state: String) {}
+override fun onContacts(groups: List<ContactEntry>, channels: List<ContactEntry>, bots: List<ContactEntry>, privates: List<ContactEntry>) {}
+override fun onChatUpdated(chatId: Long) {}
+override fun onChatHistory(chatId: Long, msgs: List<ChatMsg>, loadComplete: Boolean) {}
+override fun onComments(chatId: Long, msgId: Long, msgs: List<ChatMsg>, loadComplete: Boolean, error: String?) {}
+override fun onSearchResults(query: String, notJoined: List<ContactEntry>, joined: List<ContactEntry>, messages: List<SearchMessageHit>, error: String?) {}
+override fun onCreated(kind: String, chatId: Long, name: String) {}
+override fun onChatFolders(folders: List<ChatFolderEntry>) {}
+override fun onChatFolderChats(folderId: Int, entries: List<ContactEntry>) {}
+}
+}
 
 interface Callback {
 fun onAuth(state: String, hint: String)
@@ -175,8 +207,8 @@ private set
 @Volatile private var lastFoldersSig = ""
 @Volatile private var lastLogMs = 0L
 
-private var client: Client? = null
-private val foldersById = linkedMapOf<Long, Folder>()
+@Volatile private var client: Client? = null
+private val foldersById = java.util.concurrent.ConcurrentHashMap<Long, Folder>()
 @Volatile private var cachedGroups: List<ContactEntry> = emptyList()
 @Volatile private var cachedChannels: List<ContactEntry> = emptyList()
 @Volatile private var cachedBots: List<ContactEntry> = emptyList()
@@ -184,7 +216,7 @@ private val foldersById = linkedMapOf<Long, Folder>()
 @Volatile private var cachedChatFolders: List<ChatFolderEntry> = emptyList()
 // 本地已读水位：进会话立即标已读后，旧的未读数（重拉列表/迟到的
 // UpdateChatReadInbox）不许把角标顶回来——进出好几回 4 条未读还在就是它。
-private val locallyReadUpTo = mutableMapOf<Long, Long>()
+private val locallyReadUpTo = java.util.concurrent.ConcurrentHashMap<Long, Long>()
 private val senderNames = mutableMapOf<Long, String>()
 private val senderPhotos = mutableMapOf<Long, Pair<Int, String>>()
 private val senderFetchPending = mutableSetOf<Long>()
@@ -211,6 +243,7 @@ private val historyMsgs = mutableListOf<ChatMsg>()
 @Volatile private var threadInfoOk = false
 @Volatile private var threadExpectedCount = -1
 private val threadMsgs = mutableListOf<ChatMsg>()
+private val deletedMsgIds = java.util.Collections.synchronizedSet(mutableSetOf<Long>())
 @Volatile private var lastUnknownChatReloadMs = 0L
 fun currentPrivates(): List<ContactEntry> = cachedPrivates
 
@@ -236,16 +269,19 @@ chatListPrefs.edit()
 .putStringSet("removed", removed.map { "${it.key}:${it.value}" }.toSet())
 .apply()
 }
-fun markInChatList(chatId: Long) {
+private val chatListLock = Any()
+fun markInChatList(chatId: Long) = synchronized(chatListLock) {
 val inIds = inChatIds(); val removed = removedChatDates()
 if (inIds.add(chatId) or (removed.remove(chatId) != null)) saveChatList(inIds, removed)
 }
 // 手动删除：只从聊天列表移除，不删 Telegram 里的聊天
 fun removeFromChatList(chatId: Long) {
+synchronized(chatListLock) {
 val inIds = inChatIds(); val removed = removedChatDates()
 inIds.remove(chatId)
 removed[chatId] = entryOf(chatId)?.lastMsgDate ?: 0
 saveChatList(inIds, removed)
+}
 cb.onChatUpdated(chatId)
 }
 // 置顶/取消置顶（主列表，TG 同步；聊天页置顶排最上面）
@@ -284,9 +320,11 @@ val query: TdApi.Function<*> = if (scopeKind == "private")
 TdApi.DeleteChat(chatId) else TdApi.LeaveChat(chatId)
 send(query, {
 log("已删除/退出 chat=$chatId kind=$scopeKind")
+synchronized(chatListLock) {
 val inIds = inChatIds(); val removed = removedChatDates()
 inIds.remove(chatId); removed.remove(chatId)
 saveChatList(inIds, removed)
+}
 cachedGroups = cachedGroups.filter { it.chatId != chatId }
 cachedChannels = cachedChannels.filter { it.chatId != chatId }
 cachedBots = cachedBots.filter { it.chatId != chatId }
@@ -301,7 +339,7 @@ cb.onError(if (scopeKind == "private") "删除失败" else "退出失败，可�
 
 // 首次/重拉列表时播种：有未读（新消息）或最后一条是自己发的（主动发起）进聊天列表；
 // 手动删过的，只有出现比删除时更新的消息才回来
-private fun seedChatList(entries: List<ContactEntry>) {
+private fun seedChatList(entries: List<ContactEntry>) = synchronized(chatListLock) {
 val inIds = inChatIds(); val removed = removedChatDates()
 var changed = false
 for (e in entries) {
@@ -320,7 +358,7 @@ if (changed) saveChatList(inIds, removed)
 fun currentChatList(): List<ContactEntry> {
 val inIds = inChatIds()
 return allEntries().filter {
-it.chatId in inIds && !(it.muted && it.scopeKind != "private")
+it.chatId in inIds && !it.archived && !(it.muted && it.scopeKind != "private")
 }
 .sortedWith(compareByDescending<ContactEntry> { it.pinned }
 .thenByDescending { it.lastMsgDate }
@@ -396,7 +434,9 @@ System.loadLibrary("tdjni")
 cb.onError("TDLib 原生库加载失败：${e.message}")
 return
 }
-client = Client.create({ obj -> onUpdate(obj)}, null, null)
+client = Client.create({ obj -> onUpdate(obj) },
+{ e -> log("TDLib update 异常 ${e.javaClass.simpleName}: ${e.message}") },
+{ e -> log("TDLib 回调异常 ${e.javaClass.simpleName}: ${e.message}") })
 log("TDLib 启动")
 registerNetworkCallback()
 }
@@ -411,7 +451,9 @@ errHandler: ((TdApi.Error) -> Unit)?,
 quietError: Boolean = false
 ) {
 val c = client ?: run {
-errHandler?.invoke(TdApi.Error(0, "TDLib 未启动")); return
+if (errHandler != null) errHandler(TdApi.Error(0, "TDLib 未启动"))
+else cb.onError("Telegram 还没启动好，稍后重试")
+return
 }
 c.send(query) { obj ->
 if (obj is TdApi.Error) {
@@ -489,12 +531,15 @@ else -> TdApi.NetworkTypeOther()
 } catch (_: Throwable) { TdApi.NetworkTypeOther() }
 val key = type.javaClass.simpleName + "|" + networkDesc()
 if (key == lastNetworkKey) return
-lastNetworkKey = key
 log("网络类型 ${networkDesc()} -> ${type.javaClass.simpleName}")
-send(TdApi.SetNetworkType(type), {}, {})
+send(TdApi.SetNetworkType(type), { lastNetworkKey = key },
+{ if (lastNetworkKey == key) lastNetworkKey = "" }, quietError = true)
 }
 
+@Volatile private var networkCbRegistered = false
 private fun registerNetworkCallback() {
+if (networkCbRegistered) return
+networkCbRegistered = true
 try {
 val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
 cm.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
@@ -504,7 +549,22 @@ override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) 
 pushNetworkType()
 }
 })
-} catch (e: Throwable) { log("网络监听注册失败 ${e.message}") }
+} catch (e: Throwable) { networkCbRegistered = false; log("网络监听注册失败 ${e.message}") }
+}
+
+private fun renameEntry(chatId: Long, title: String) {
+fun map(list: List<ContactEntry>) = list.map {
+if (it.chatId != chatId || title.isBlank()) it else ContactEntry(
+it.chatId, title, it.photoFileId, it.photoPath, it.username,
+it.unreadCount, it.lastMsgText, it.lastMsgDate).also { n ->
+n.muted = it.muted; n.muteUseDefault = it.muteUseDefault; n.muteFor = it.muteFor
+n.scopeKind = it.scopeKind; n.lastOutgoing = it.lastOutgoing; n.lastMsgId = it.lastMsgId
+n.archived = it.archived; n.canPost = it.canPost; n.supergroupId = it.supergroupId
+n.pinned = it.pinned; n.joined = it.joined; n.isBot = it.isBot; n.isMine = it.isMine
+}
+}
+cachedGroups = map(cachedGroups); cachedChannels = map(cachedChannels)
+cachedBots = map(cachedBots); cachedPrivates = map(cachedPrivates)
 }
 
 private fun onUpdate(obj: Any?) {
@@ -741,10 +801,21 @@ h.buttons = newButtons; threadBtnChanged = true
 }
 if (threadBtnChanged) publishComments(true)
 }
+is TdApi.UpdateChatTitle -> {
+renameEntry(obj.chatId, obj.title ?: ""); cb.onChatUpdated(obj.chatId)
+}
+is TdApi.UpdateChatPhoto -> {
+entryOf(obj.chatId)?.let {
+it.photoPath = obj.photo?.small?.local?.path ?: ""
+cb.onChatUpdated(obj.chatId)
+}
+}
 is TdApi.UpdateDeleteMessages -> {
 if (authState == "READY" &&
 (obj.chatId == CHANNEL_ID || obj.chatId == DISCUSSION_ID)) scheduleReload()
 val delIds = obj.messageIds?.toSet() ?: emptySet()
+deletedMsgIds.addAll(delIds)
+if (deletedMsgIds.size > 2000) deletedMsgIds.clear()
 if (delIds.isNotEmpty() && obj.chatId == openHistoryChatId) {
 synchronized(historyMsgs) { historyMsgs.removeAll { it.id in delIds } }
 if (historyLoadingChatId != obj.chatId)
@@ -764,7 +835,7 @@ if (h.fileId == f.id) {
 h.downloaded = f.local?.downloadedSize ?: h.downloaded
 if (f.local?.isDownloadingCompleted == true && !f.local.path.isNullOrEmpty()) {
 h.localPath = f.local.path; h.downloading = false
-}
+} else if (f.local?.isDownloadingActive != true) h.downloading = false
 }
 if (h.thumbFileId == f.id &&
 f.local?.isDownloadingCompleted == true && !f.local.path.isNullOrEmpty()) {
@@ -782,7 +853,7 @@ if (h.fileId == f.id) {
 h.downloaded = f.local?.downloadedSize ?: h.downloaded
 if (f.local?.isDownloadingCompleted == true && !f.local.path.isNullOrEmpty()) {
 h.localPath = f.local.path; h.downloading = false
-}
+} else if (f.local?.isDownloadingActive != true) h.downloading = false
 }
 if (h.thumbFileId == f.id &&
 f.local?.isDownloadingCompleted == true && !f.local.path.isNullOrEmpty()) {
@@ -806,16 +877,43 @@ f.local?.isDownloadingCompleted == true
 }
 
 private fun scheduleReload() {
-if (reloadPending || syncInProgress) return
-val now = System.currentTimeMillis()
-if (now - lastAutoReloadMs < 30000) return
-lastAutoReloadMs = now
+if (reloadPending) return
 reloadPending = true
 Thread {
+while (true) {
 Thread.sleep(3000)
+if (authState != "READY") { reloadPending = false; break }
+if (syncInProgress) continue
+val wait = 30000 - (System.currentTimeMillis() - lastAutoReloadMs)
+if (lastAutoReloadMs != 0L && wait > 0) { Thread.sleep(wait); continue }
+lastAutoReloadMs = System.currentTimeMillis()
 reloadPending = false
-if (authState == "READY") loadFolders()
+loadFolders()
+break
+}
 }.start()
+}
+
+// 登出/关闭清全部缓存与加载标志，换账号不残留旧数据、标志不卡死
+private fun resetState() {
+cachedGroups = emptyList(); cachedChannels = emptyList()
+cachedBots = emptyList(); cachedPrivates = emptyList()
+cachedChatFolders = emptyList(); foldersById.clear()
+synchronized(historyMsgs) { historyMsgs.clear() }
+synchronized(threadMsgs) { threadMsgs.clear() }
+locallyReadUpTo.clear()
+synchronized(senderNames) { senderNames.clear() }
+synchronized(senderPhotos) { senderPhotos.clear() }
+synchronized(senderFetchPending) { senderFetchPending.clear() }
+meUserId = 0; meName = ""; meDisplayName = ""; meUsername = ""; mePhone = ""
+mePhotoFileId = 0; mePhotoPath = ""
+contactsLoading = false; contactsLoadedOnce = false; lastContactsMs = 0
+contactsPending = false
+syncInProgress = false; reloadPending = false; lastFoldersSig = ""
+openHistoryChatId = 0; historyLoadingChatId = 0; historyGen++
+openThreadChatId = 0; openThreadMsgId = 0; threadChatId = 0; threadId = 0
+threadGen++; threadInfoOk = false; threadExpectedCount = -1
+lastNetworkKey = ""
 }
 
 private fun onAuthState(state: TdApi.AuthorizationState) {
@@ -867,7 +965,7 @@ is TdApi.AuthorizationStateReady -> {
 authState = "READY"
 pushNetworkType()
 applySavedProxy()
-send(TdApi.GetMe()) { obj ->
+send(TdApi.GetMe(), { obj ->
 val u = obj as? TdApi.User
 if (u!= null) {
 meUserId = u.id
@@ -882,7 +980,10 @@ meName = meDisplayName +
 if (meUsername.isNotEmpty()) " @$meUsername" else ""
 }
 notifyAuth("READY", meName)
-}
+}, { e ->
+log("GetMe 失败 ${e.code} ${e.message}")
+notifyAuth("READY", meName)
+}, quietError = true)
 loadScopeMute()
 send(TdApi.SetOption("ignore_inline_thumbnails", TdApi.OptionValueBoolean(true)), {}, {}, quietError = true)
 send(TdApi.SetOption("disable_animated_emoji", TdApi.OptionValueBoolean(true)), {}, {}, quietError = true)
@@ -895,7 +996,7 @@ is TdApi.AuthorizationStateClosing -> {
 authState = "CLOSING"; notifyAuth(authState, "")
 }
 is TdApi.AuthorizationStateClosed -> {
-authState = "CLOSED"; client = null; notifyAuth(authState, "")
+authState = "CLOSED"; client = null; resetState(); notifyAuth(authState, "")
 }
 else -> {
 authState = "WAIT_OTHER"; notifyAuth(authState, state.javaClass.simpleName)
@@ -923,12 +1024,15 @@ if (!p.getBoolean("enabled", false)) return "未启用（直连/VPN）"
 return "已启用 ${p.getString("host", "")}:${p.getInt("port", 0)}"
 }
 
+@Volatile private var proxyApplying = false
 fun applySavedProxy() {
+if (proxyApplying) return
 val p = ctx.getSharedPreferences("proxy", Context.MODE_PRIVATE)
 if (!p.getBoolean("enabled", false)) return
 val host = p.getString("host", "") ?: ""
 val port = p.getInt("port", 0)
 if (host.isBlank() || port <= 0) return
+proxyApplying = true
 val user = p.getString("user", "") ?: ""
 val pass = p.getString("pass", "") ?: ""
 val proxy = TdApi.Proxy(host, port, TdApi.ProxyTypeSocks5(user, pass))
@@ -936,22 +1040,27 @@ val proxy = TdApi.Proxy(host, port, TdApi.ProxyTypeSocks5(user, pass))
 send(TdApi.GetProxies(), { obj ->
 val list = (obj as? TdApi.AddedProxies)?.proxies?.toList() ?: emptyList()
 val exist = list.firstOrNull {
-it.proxy?.server == host && it.proxy?.port == port
+val t = it.proxy?.type as? TdApi.ProxyTypeSocks5
+it.proxy?.server == host && it.proxy?.port == port &&
+t != null && (t.username ?: "") == user && (t.password ?: "") == pass
 }
 if (exist != null) {
 send(TdApi.EnableProxy(exist.id), {
+proxyApplying = false
 log("代理已启用 $host:$port")
 cb.onConnection(connState)
-}, { e -> cb.onError("代理启用失败，检查代理软件开没开") })
+}, { e -> proxyApplying = false; cb.onError("代理启用失败，检查代理软件开没开") })
 } else {
 send(TdApi.AddProxy(proxy, true, "xiaolu"), {
+proxyApplying = false
 log("代理已添加并启用 $host:$port")
-}, { e -> cb.onError("代理添加失败，检查地址和端口") })
+}, { e -> proxyApplying = false; cb.onError("代理添加失败，检查地址和端口") })
 }
 }, {
 send(TdApi.AddProxy(proxy, true, "xiaolu"), {
+proxyApplying = false
 log("代理已添加并启用 $host:$port")
-}, { e -> cb.onError("代理添加失败，检查地址和端口") })
+}, { e -> proxyApplying = false; cb.onError("代理添加失败，检查地址和端口") })
 })
 }
 
@@ -991,8 +1100,10 @@ cb.onSync("代理已停用，走直连/VPN")
 
 // ---- 联系人归档：群组 / 频道 / Bot（TDLib 聊天列表分类）----
 @Volatile private var contactsLoading = false
+@Volatile private var contactsPending = false
 fun loadContacts(force: Boolean = false) {
-if (authState != "READY" || contactsLoading) return
+if (authState != "READY") return
+if (contactsLoading) { if (force) contactsPending = true; return }
 val now = System.currentTimeMillis()
 if (!force && contactsLoadedOnce && now - lastContactsMs < 60000) return
 lastContactsMs = now
@@ -1023,6 +1134,7 @@ classifyChats(mainIds, archIds)
 }, { e ->
 contactsLoading = false
 contactsLoadedOnce = true
+if (contactsPending) { contactsPending = false; loadContacts(force = true) }
 log("联系人列表失败 ${e.code} ${e.message}")
 }, quietError = true)
 }
@@ -1037,14 +1149,15 @@ val privates = mutableListOf<ContactEntry>()
 if (ids.isEmpty()) {
 contactsLoading = false
 contactsLoadedOnce = true
+if (contactsPending) { contactsPending = false; loadContacts(force = true) }
 cachedGroups = groups; cachedChannels = channels; cachedBots = bots
 cachedPrivates = privates
 cb.onContacts(groups, channels, bots, privates)
 return
 }
-var remaining = ids.size
+val remaining = java.util.concurrent.atomic.AtomicInteger(ids.size)
 fun done() {
-if (--remaining == 0) {
+if (remaining.decrementAndGet() == 0) {
 contactsLoading = false
 contactsLoadedOnce = true
 log("联系人归档：私聊 ${privates.size} 群组 ${groups.size} 频道 ${channels.size} Bot ${bots.size}（聊天总数 ${ids.size}，其中归档 ${archIds.size}）；自建 Bot ${bots.count { it.isMine }} 频道 ${channels.count { it.isMine }} 群组 ${groups.count { it.isMine }}")
@@ -1053,6 +1166,7 @@ cachedGroups = groups.sortedWith(byDate); cachedChannels = channels.sortedWith(b
 cachedBots = bots.sortedWith(byDate); cachedPrivates = privates.sortedWith(byDate)
 seedChatList(allEntries())
 cb.onContacts(cachedGroups, cachedChannels, cachedBots, cachedPrivates)
+if (contactsPending) { contactsPending = false; loadContacts(force = true) }
 }
 }
 for (id in ids) {
@@ -1159,7 +1273,7 @@ val e = make(sg?.usernames?.activeUsernames?.firstOrNull() ?: "", kind)
 e.supergroupId = type.supergroupId
 if (kind == "channel") e.canPost = statusCanPost(sg?.status)
 done(e)
-}, { done(make("", kind)) }, quietError = true)
+}, { done(make("", kind).also { if (kind == "channel") it.canPost = false }) }, quietError = true)
 }
 is TdApi.ChatTypeBasicGroup -> done(make("", "group"))
 is TdApi.ChatTypePrivate -> {
@@ -1177,12 +1291,12 @@ private fun entriesForIds(ids: List<Long>, joinedIds: Set<Long>,
 done: (List<ContactEntry>) -> Unit) {
 if (ids.isEmpty()) { done(emptyList()); return }
 val out = mutableListOf<ContactEntry>()
-var remaining = ids.size
+val remaining = java.util.concurrent.atomic.AtomicInteger(ids.size)
 fun finishOne(e: ContactEntry?) {
-synchronized(out) { if (e != null) out.add(e) }
-if (--remaining == 0) {
+val snapshot = synchronized(out) { if (e != null) out.add(e); out.toList() }
+if (remaining.decrementAndGet() == 0) {
 val order = ids.withIndex().associate { it.value to it.index }
-done(out.sortedBy { order[it.chatId] ?: Int.MAX_VALUE })
+done(snapshot.sortedBy { order[it.chatId] ?: Int.MAX_VALUE })
 }
 }
 for (id in ids) {
@@ -1236,7 +1350,7 @@ notJoined = emptyList(); maybePublish()
 // 已添加
 send(TdApi.SearchChats(q, null, 50), { obj ->
 val ids = (obj as? TdApi.Chats)?.chatIds?.toList() ?: emptyList()
-val merged = (ids.filter { it in joinedIds } + localHitIds).distinct().take(50)
+val merged = (ids + localHitIds).distinct().take(50)
 entriesForIds(merged, joinedIds) { joined = it; maybePublish() }
 }, { e ->
 log("已添加搜索失败 ${e.code} ${e.message}")
@@ -1248,8 +1362,8 @@ TdApi.SearchMessagesFilterEmpty(), null, 0, 0), { obj ->
 val found = (obj as? TdApi.FoundMessages)?.messages?.toList() ?: emptyList()
 if (found.isEmpty()) { messages = emptyList(); maybePublish(); return@send }
 val chatIds = found.map { it.chatId }.distinct()
-val names = mutableMapOf<Long, Triple<String, Pair<Int, String>, String>>()
-var remaining = chatIds.size
+val names = java.util.concurrent.ConcurrentHashMap<Long, Triple<String, Pair<Int, String>, String>>()
+val remaining = java.util.concurrent.atomic.AtomicInteger(chatIds.size)
 fun buildHits() {
 messages = found.map { m ->
 val info = names[m.chatId]
@@ -1265,7 +1379,7 @@ val existing = entryOf(cid)
 if (existing != null) {
 names[cid] = Triple(existing.name,
 existing.photoFileId to existing.photoPath, existing.scopeKind)
-if (--remaining == 0) buildHits()
+if (remaining.decrementAndGet() == 0) buildHits()
 continue
 }
 send(TdApi.GetChat(cid), { chatObj ->
@@ -1279,8 +1393,8 @@ else -> "private"
 names[cid] = Triple(chat.title ?: "",
 (chat.photo?.small?.id ?: 0) to (chat.photo?.small?.local?.path ?: ""), kind)
 }
-if (--remaining == 0) buildHits()
-}, { if (--remaining == 0) buildHits() }, quietError = true)
+if (remaining.decrementAndGet() == 0) buildHits()
+}, { if (remaining.decrementAndGet() == 0) buildHits() }, quietError = true)
 }
 }, { e ->
 log("聊天记录搜索失败 ${e.code} ${e.message}")
@@ -1291,10 +1405,24 @@ messages = emptyList(); maybePublish()
 
 // 点未添加的群组/频道：先加入再打开
 fun joinChat(chatId: Long, onDone: (Boolean) -> Unit) {
-send(TdApi.JoinChat(chatId), {
+send(TdApi.JoinChat(chatId), { obj ->
+when (obj) {
+is TdApi.ChatJoinResultSuccess -> {
 markInChatList(chatId)
 loadContacts(force = true)
 onDone(true)
+}
+is TdApi.ChatJoinResultRequestSent -> {
+cb.onError("已提交加入申请，等管理员批准"); onDone(false)
+}
+is TdApi.ChatJoinResultDeclined -> {
+cb.onError("加入申请被拒绝"); onDone(false)
+}
+is TdApi.ChatJoinResultGuardBotApprovalRequired -> {
+cb.onError("需要先通过验证机器人才能加入"); onDone(false)
+}
+else -> onDone(false)
+}
 }, { e ->
 log("加入失败 chat=$chatId ${e.code} ${e.message}")
 onDone(false)
@@ -1470,9 +1598,9 @@ cb.onSync("还没登录 Telegram（$authState），连接状态：$connState")
 return
 }
 // 已有同步在跑就别再开新一轮（旧版更新事件每2秒触发一轮，gen 刷屏还互相打架）
-if (syncInProgress) return
+if (syncInProgress) { scheduleReload(); return }
 val nowMs = System.currentTimeMillis()
-if (nowMs - lastSyncStartMs < 8000) return
+if (nowMs - lastSyncStartMs < 8000) { scheduleReload(); return }
 lastSyncStartMs = nowMs
 syncInProgress = true
 val gen = ++syncGen
@@ -1555,7 +1683,7 @@ if (gen == syncGen) fetchHistory(gen, attempt, fromId, acc, emptyRetries + 1)
 syncDoneGen = gen
 syncInProgress = false
 log("频道历史拉到 ${acc.size} 条（空页重试 $emptyRetries 次确认到头）")
-finishFolders(acc)
+finishFolders(acc, true)
 }
 return@send
 }
@@ -1564,7 +1692,7 @@ if (acc.size >= 500) {
 syncDoneGen = gen
 syncInProgress = false
 log("频道历史拉到 ${acc.size} 条（封顶）")
-finishFolders(acc)
+finishFolders(acc, false)
 } else {
 // 不管这批多少条都继续往前翻，直到空页确认到头；
 // 一批只有一条也可能是本地缓存没加载全，不能就此收尾丢剧
@@ -1577,7 +1705,7 @@ retryOrFail(gen, attempt, "拉频道历史失败 ${e.code} ${e.message}$hint")
 })
 }
 
-private fun finishFolders(msgs: List<TdApi.Message>) {
+private fun finishFolders(msgs: List<TdApi.Message>, complete: Boolean = true) {
 val out = mutableListOf<Folder>()
 for (m in msgs) {
 try {
@@ -1601,7 +1729,7 @@ log("文件夹解析失败 msg=${m.id} ${e.javaClass.simpleName}: ${e.message}")
 }
 // 防丢剧兜底：这轮拉到的明显比已知少（历史没加载全），
 // 把没拉到的已知文件夹并回来，不覆盖丢掉；下轮同步拉全了自然以新为准
-if (foldersById.isNotEmpty() && out.size < foldersById.size) {
+if (!complete && foldersById.isNotEmpty() && out.size < foldersById.size) {
 val got = out.mapTo(mutableSetOf()) { it.msgId }
 val missing = foldersById.values.filter { it.msgId !in got }
 if (missing.isNotEmpty()) {
@@ -1610,7 +1738,7 @@ out.addAll(missing)
 }
 }
 out.sortByDescending { it.msgId }
-val sig = out.joinToString(",") { "${it.msgId}:${it.title}:${it.coverFileId}" }
+val sig = out.joinToString(",") { "${it.msgId}:${it.title}:${it.coverFileId}:${it.tags.joinToString("/")}:${it.desc.hashCode()}" }
 val unchanged = sig == lastFoldersSig && out.isNotEmpty()
 lastFoldersSig = sig
 foldersById.clear()
@@ -1642,20 +1770,26 @@ fetchThread(folder, 0, mutableListOf(), quiet)
 
 private fun fetchThread(
 folder: Folder, fromId: Long,
-acc: MutableList<TdApi.Message>, quiet: Boolean
+acc: MutableList<TdApi.Message>, quiet: Boolean, emptyRetries: Int = 0
 ) {
 send(TdApi.GetMessageThreadHistory(CHANNEL_ID, folder.msgId, fromId, 0, 100), { obj ->
 val msgs = (obj as? TdApi.Messages)?.messages?.toList()?: emptyList()
-if (msgs.isEmpty()) {
-finishFiles(folder, acc, quiet); return@send
+val seen = acc.mapTo(mutableSetOf()) { it.id }
+val fresh = msgs.filter { seen.add(it.id) }
+if (fresh.isEmpty()) {
+// 本地未加载全时可能暂时回空，延迟重试确认到头再收尾
+if (emptyRetries < 3 && acc.isNotEmpty()) {
+Thread { Thread.sleep(800); fetchThread(folder, fromId, acc, quiet, emptyRetries + 1) }.start()
+} else finishFiles(folder, acc, quiet)
+return@send
 }
-acc.addAll(msgs)
-if (msgs.size < 100 || acc.size >= 1000 || msgs.last().id == fromId) finishFiles(folder, acc, quiet)
-else fetchThread(folder, msgs.last().id, acc, quiet)
+acc.addAll(fresh)
+if (acc.size >= 1000 || msgs.last().id == fromId) finishFiles(folder, acc, quiet)
+else fetchThread(folder, msgs.last().id, acc, quiet, 0)
 }, { e ->
 log("拉留言失败 folder=${folder.msgId} ${e.code} ${e.message}")
 folder.filesLoading = false
-folder.filesLoaded = true
+folder.lastFilesMs = 0
 if (!quiet) cb.onError("留言读取失败，连接状态 $connState，点文件夹重试")
 cb.onFiles(folder)
 })
@@ -1671,7 +1805,12 @@ fileOf(m)?.let { files.add(it)}
 log("文件解析失败 msg=${m.id} ${e.javaClass.simpleName}: ${e.message}")
 }
 }
-files.sortBy { it.msgId}
+// 部分结果不冲掉已知更多文件（本地未加载全时防丢）
+if (folder.filesLoaded && files.size < folder.files.size) {
+val got = files.mapTo(mutableSetOf()) { it.msgId }
+files.addAll(folder.files.filter { it.msgId !in got })
+}
+files.sortBy { it.msgId }
 // 保留已下载状态
 val oldById = folder.files.associateBy { it.msgId}
 for (f in files) oldById[f.msgId]?.let {
@@ -1703,16 +1842,19 @@ publishComments(true)
 markRead(m.chatId, listOf(m.id))
 return
 }
-// 有新消息（或自己主动发消息）的会话进聊天页，一直留到手动删除
-markInChatList(m.chatId)
 val e = entryOf(m.chatId)
-if (e == null) { reloadContactsThrottled(); return }
+// 有新消息（或自己主动发消息）的会话进聊天页，一直留到手动删除；归档的不进
+if (e?.archived != true) markInChatList(m.chatId)
+if (e == null) {
+reloadContactsThrottled()
+} else {
 e.lastMsgText = messagePreview(m.content)
 e.lastMsgDate = m.date
 e.lastOutgoing = m.isOutgoing
 e.lastMsgId = m.id
 if (!m.isOutgoing && m.chatId != openHistoryChatId) e.unreadCount++
 cb.onChatUpdated(m.chatId)
+}
 if (m.chatId == openHistoryChatId) {
 synchronized(historyMsgs) {
 if (historyMsgs.none { it.id == m.id }) historyMsgs.add(toChatMsg(m))
@@ -1734,7 +1876,8 @@ send(TdApi.OpenChat(chatId), {}, {}, quietError = true)
 // 进会话立即标已读清未读，不等历史加载完成：旧版只在 finishHistoryLoad
 // 里 ViewMessages，进出太快（历史没拉完就退出）那次标已读直接丢了，
 // 再进再退都赶不上完成，未读角标一直挂着。
-entryOf(chatId)?.let { markRead(chatId, listOf(it.lastMsgId)) }
+if (aroundMsgId <= 0) entryOf(chatId)?.let { markRead(chatId, listOf(it.lastMsgId)) }
+else markRead(chatId, listOf(aroundMsgId))
 // 根源：TDLib 本地库里没加载过的会话，第一次 GetChatHistory 只回本地已知的
 // 最后一条（聊天列表带的那条），其余历史在后台从服务器拉，要继续分页
 // （fromMessageId=已拉到的最旧一条）才会一批批出来。旧版只拉一次就当完成，
@@ -1835,9 +1978,12 @@ h.senderPhotoFileId = it.first; h.senderPhotoPath = it.second
 }
 }
 val merged = synchronized(historyMsgs) {
-val extras = historyMsgs.filter { !acc.containsKey(it.id) }
+val current = historyMsgs.associateBy { it.id }
+val extras = historyMsgs.filter { !acc.containsKey(it.id) && it.id !in deletedMsgIds }
+val base = acc.values.filter { it.id !in deletedMsgIds }
+.map { current[it.id] ?: it }
 historyMsgs.clear()
-historyMsgs.addAll((acc.values + extras).sortedBy { it.id })
+historyMsgs.addAll((base + extras).sortedBy { it.id }.distinctBy { it.id })
 historyMsgs.toList()
 }
 cb.onChatHistory(chatId, merged, historyLoadingChatId != chatId)
@@ -1854,6 +2000,9 @@ markRead(chatId, readIds.ifEmpty { acc.keys.toList() })
 }
 
 fun closeChatHistory(chatId: Long) {
+if (openHistoryChatId != chatId) {
+send(TdApi.CloseChat(chatId), {}, {}, quietError = true); return
+}
 // 离开前再标一次已读（历史没拉完就退出也不能漏），并清掉消息列表释放内存
 val readIds = synchronized(historyMsgs) { historyMsgs.map { it.id } }
 markRead(chatId, readIds)
@@ -1950,9 +2099,11 @@ if (!acc.containsKey(m.id)) { acc[m.id] = toChatMsg(m); added++ }
 }
 if (added > 0) {
 synchronized(threadMsgs) {
-val extras = threadMsgs.filter { !acc.containsKey(it.id) }
+val current = threadMsgs.associateBy { it.id }
+val extras = threadMsgs.filter { !acc.containsKey(it.id) && it.id !in deletedMsgIds }
+val base = acc.values.filter { it.id !in deletedMsgIds }.map { current[it.id] ?: it }
 threadMsgs.clear()
-threadMsgs.addAll((acc.values + extras).sortedBy { it.id })
+threadMsgs.addAll((base + extras).sortedBy { it.id }.distinctBy { it.id })
 while (threadMsgs.size > 300) threadMsgs.removeAt(0)
 }
 publishComments(false)
@@ -1960,7 +2111,7 @@ publishComments(false)
 val oldest = acc.keys.minOrNull() ?: 0L
 when {
 acc.size >= 300 -> finishCommentsLoad(gen)
-added > 0 && page.size >= 100 ->
+added > 0 && (page.size >= 100 || acc.size < threadExpectedCount) ->
 fetchCommentsPage(chatId, msgId, gen, histChatId, histMsgId, oldest, acc, 0, canFallback)
 added > 0 -> finishCommentsLoad(gen)
 // 没新条：有评论数却拉不到时多等几轮服务器落地；
@@ -2031,50 +2182,52 @@ send(TdApi.CloseChat(wasThreadChat), {}, {}, quietError = true)
 fun sendComment(text: String) {
 val t = text.trim()
 if (t.isEmpty() || openThreadMsgId == 0L) return
+val gen = threadGen; val chatId = openThreadChatId; val msgId = openThreadMsgId
 if (threadChatId == 0L || threadId == 0L) {
-// 留言串信息还没拿到（刚打开就发/之前失败）：现拿一次再发
-val chatId = openThreadChatId; val msgId = openThreadMsgId
 send(TdApi.GetMessageThread(chatId, msgId), { obj ->
 val info = obj as? TdApi.MessageThreadInfo
-if (info == null || openThreadMsgId != msgId) {
+if (info == null || gen != threadGen || openThreadChatId != chatId || openThreadMsgId != msgId) {
 cb.onError("评论发送失败，频道可能未开启评论")
 return@send
 }
 threadInfoOk = true
 threadChatId = info.chatId
 threadId = info.messageThreadId
-doSendComment(t, 0)
+doSendComment(t, 0, gen, info.chatId, info.messageThreadId)
 }, { e ->
 log("发评论拿留言串失败 ${e.code} ${e.message}")
 cb.onError("评论发送失败，频道可能未开启评论")
 }, quietError = true)
 return
 }
-doSendComment(t, 0)
+doSendComment(t, 0, gen, threadChatId, threadId)
 }
 
-private fun doSendComment(text: String, attempt: Int) {
+private fun doSendComment(text: String, attempt: Int, gen: Int, tChatId: Long, tId: Long) {
+if (gen != threadGen) return
 val topic = if (attempt == 2) null
-else TdApi.MessageTopicThread(threadId)
+else TdApi.MessageTopicThread(tId)
 val replyTo = if (attempt == 1) null
-else TdApi.InputMessageReplyToMessage(threadId, null, 0, null)
+else TdApi.InputMessageReplyToMessage(tId, null, 0, null)
 send(
 TdApi.SendMessage(
-threadChatId, topic, replyTo, null, null,
+tChatId, topic, replyTo, null, null,
 TdApi.InputMessageText(TdApi.FormattedText(text, emptyArray()), null, true)
 ),
 { obj ->
 val m = obj as? TdApi.Message ?: return@send
 log("评论已发送 attempt=$attempt chat=${m.chatId} id=${m.id}")
+if (gen == threadGen) {
 synchronized(threadMsgs) {
 if (threadMsgs.none { it.id == m.id }) threadMsgs.add(toChatMsg(m))
 }
 publishComments(true)
+}
 },
 { e ->
 log("发评论失败 attempt=$attempt ${e.code} ${e.message}")
-if (attempt < 2 && openThreadMsgId != 0L) doSendComment(text, attempt + 1)
-else cb.onError("评论发送失败，可能被禁言或连接有问题")
+if (attempt < 2 && gen == threadGen) doSendComment(text, attempt + 1, gen, tChatId, tId)
+else if (gen == threadGen) cb.onError("评论发送失败，可能被禁言或连接有问题")
 }, quietError = true
 )
 }
@@ -2096,7 +2249,7 @@ return targets.size
 
 private fun markRead(chatId: Long, ids: List<Long>) {
 val e = entryOf(chatId)
-val upTo = maxOf(ids.maxOrNull() ?: 0L, e?.lastMsgId ?: 0L)
+val upTo = ids.maxOrNull() ?: 0L
 if (upTo > (locallyReadUpTo[chatId] ?: 0L)) locallyReadUpTo[chatId] = upTo
 // 本地先清角标并通知界面，不等服务器回 UpdateChatReadInbox
 if (e != null && e.unreadCount != 0) {
@@ -2117,20 +2270,22 @@ autoDownloadMedia(synchronized(historyMsgs) { historyMsgs.toList() })
 
 private fun autoDownloadMedia(list: List<ChatMsg>) {
 var budget = 40
+val requested = mutableSetOf<Int>()
+fun dl(id: Int, prio: Int) { if (requested.add(id)) download(id, prio) }
 for (h in list.asReversed()) {
 if (budget <= 0) break
 if (h.senderPhotoFileId != 0 && h.senderPhotoPath.isEmpty()) {
-download(h.senderPhotoFileId, 8); budget--
+dl(h.senderPhotoFileId, 8); budget--
 }
 if (budget <= 0) break
 if (h.thumbFileId != 0 && h.thumbPath.isEmpty() && h.thumbFileId != h.fileId) {
-download(h.thumbFileId, 8); budget--
+dl(h.thumbFileId, 8); budget--
 }
 if (budget <= 0) break
 if ((h.kind == "photo" || (h.kind == "sticker" && h.mimeType == "image/webp")) &&
 h.fileId != 0 && h.localPath.isEmpty()) {
 h.downloading = true
-download(h.fileId, 16); budget--
+dl(h.fileId, 16); budget--
 }
 }
 }
@@ -2618,14 +2773,17 @@ private fun captionSuffix(caption: String?): String =
 if (caption.isNullOrBlank()) "" else " " + caption.trim()
 
 fun download(fileId: Int, priority: Int = 16) {
-send(TdApi.DownloadFile(fileId, priority, 0, 0, false)) { obj ->
+send(TdApi.DownloadFile(fileId, priority, 0, 0, false), { obj ->
 val f = obj as? TdApi.File?: return@send
 cb.onFile(
 f.id, f.local?.path?: "", f.local?.downloadedSize?: 0,
 if (f.size > 0) f.size else f.expectedSize,
 f.local?.isDownloadingCompleted == true
 )
-}
+}, { e ->
+log("下载失败 file=$fileId ${e.code} ${e.message}")
+cb.onFile(fileId, "", 0, 0, false)
+}, quietError = true)
 }
 
 fun cancelDownload(fileId: Int) = send(TdApi.CancelDownloadFile(fileId, false))
@@ -2633,19 +2791,36 @@ fun cancelDownload(fileId: Int) = send(TdApi.CancelDownloadFile(fileId, false))
 // 黄果短剧边下边播：同步下载指定字节段，本地流媒体服务器在后台线程等它。
 // 一集几百 MB 不能等整集下完；播放器要哪段就下哪段（片头/片尾 moov/拖进度都行）。
 fun downloadRangeBlocking(fileId: Int, offset: Long, limit: Long): String? {
+// 同步下载被新请求打断时也会返回，未下载区间是零字节，必须验证区间真下完
+repeat(3) {
 val latch = java.util.concurrent.CountDownLatch(1)
 val pathRef = java.util.concurrent.atomic.AtomicReference<String?>(null)
 send(TdApi.DownloadFile(fileId, 32, offset, limit, true), { obj ->
+try {
 val f = obj as? TdApi.File
-val path = f?.local?.path?.takeIf { it.isNotEmpty() }
-pathRef.set(path)
-if (f != null) cb.onFile(f.id, path ?: "", f.local?.downloadedSize ?: 0,
+val loc = f?.local
+val path = loc?.path?.takeIf { it.isNotEmpty() }
+val covered = loc != null && (loc.isDownloadingCompleted ||
+(loc.downloadOffset <= offset &&
+loc.downloadOffset + loc.downloadedPrefixSize >= offset + limit))
+if (covered) pathRef.set(path)
+if (f != null) cb.onFile(f.id, path ?: "", loc?.downloadedSize ?: 0,
 if (f.size > 0) f.size else f.expectedSize,
-f.local?.isDownloadingCompleted == true)
-latch.countDown()
+loc?.isDownloadingCompleted == true)
+} finally { latch.countDown() }
 }, { latch.countDown() }, quietError = true)
-try { latch.await(90, java.util.concurrent.TimeUnit.SECONDS) } catch (_: Throwable) {}
-return pathRef.get()
+val done = try {
+latch.await(90, java.util.concurrent.TimeUnit.SECONDS)
+} catch (_: InterruptedException) {
+Thread.currentThread().interrupt(); false
+} catch (_: Throwable) { false }
+if (!done) {
+send(TdApi.CancelDownloadFile(fileId, false), {}, {}, quietError = true)
+return null
+}
+pathRef.get()?.let { return it }
+}
+return null
 }
 
 private fun captionOf(content: TdApi.MessageContent?): String? = when (content) {

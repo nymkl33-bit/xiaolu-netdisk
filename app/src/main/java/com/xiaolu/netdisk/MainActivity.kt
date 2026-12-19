@@ -274,6 +274,15 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
     private var videoCompleted = false
     private var videoError = false
     private var videoResumeOnShow = false
+    private var videoWantPlaying = true
+    private var dramaWantPlaying = true
+    private var dramaResumeOnShow = false
+    private var dramaWaitingFolderId = 0L
+    private var dramaFinished = false
+    private var updateDownloading = false
+    private var searchTriggeredFor = ""
+    private var pendingEnterChat: Triple<Long, String, Long>? = null
+    companion object { @Volatile private var crashLoggerInstalled = false }
     private var videoSeekOnPreparedMs = 0
 
     // 合并渲染 + 最小间隔：头像/缩略图/未读回调再密也至多约 0.7 秒全量重建一次。
@@ -423,6 +432,7 @@ chatFolders = tg.currentChatFolders()
         headerSearchBtn = iconBtn(R.drawable.ic_search, "搜索") {
             searchBar.visibility = if (searchBar.visibility == View.VISIBLE) View.GONE else View.VISIBLE
             if (searchBar.visibility == View.GONE && searchQuery.isNotEmpty()) {
+                searchBar.editText?.setText("")
                 searchQuery = ""; render()
             }
         }
@@ -936,9 +946,16 @@ chatFolders = tg.currentChatFolders()
 
     // ---------- 崩溃日志：写 filesDir/crash.log，下次打开在设置里可见 ----------
     private fun installCrashLogger() {
+        if (crashLoggerInstalled) return
+        crashLoggerInstalled = true
+        val appCtx = applicationContext
         val prev = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { t, e ->
-            try { logCrash(e) } catch (_: Throwable) {}
+            try {
+                File(appCtx.filesDir, "crash.log").writeText(
+                    java.util.Date().toString() + "\n" +
+                    android.util.Log.getStackTraceString(e).take(4000))
+            } catch (_: Throwable) {}
             prev?.uncaughtException(t, e)
         }
     }
@@ -1177,7 +1194,8 @@ chatFolders = tg.currentChatFolders()
     override fun onFiles(folder: Folder) {
         ui.post {
             if (dramaOverlay != null && folder.msgId == dramaFolderId &&
-                dramaVideo?.duration ?: 0 <= 0) {
+                dramaWaitingFolderId == folder.msgId) {
+                dramaWaitingFolderId = 0
                 playDrama(folder, resume = true)
             }
             if (openChatId == null && openThreadMsgId == null &&
@@ -1650,6 +1668,13 @@ chatFolders = tg.currentChatFolders()
         } catch (_: Throwable) { false }
     }
 
+    private fun runPendingEnterChat() {
+        val pending = pendingEnterChat ?: return
+        if (pushAnimating || openChatId != null) return
+        pendingEnterChat = null
+        enterChat(pending.first, pending.second, pending.third)
+    }
+
     private fun clearSnapshot() {
         // 截图层彻底清掉：不只清记住的那张，mainPager 里残留的截图
         // ImageView 一并摘掉（动画被打断时残留层会盖在列表上重叠闪烁）。
@@ -1714,7 +1739,7 @@ chatFolders = tg.currentChatFolders()
                 // 在滚动重建时互相透出，就是气泡重叠闪烁的来源之一。
                 mainRoot.visibility = View.GONE
                 mainRoot.translationX = 0f
-                onDone()
+                onDone(); runPendingEnterChat()
             }.start()
     }
 
@@ -1739,7 +1764,7 @@ chatFolders = tg.currentChatFolders()
                 pushAnimating = false
                 chatRoot.setLayerType(View.LAYER_TYPE_NONE, null)
                 mainRoot.setLayerType(View.LAYER_TYPE_NONE, null)
-                onDone()
+                onDone(); runPendingEnterChat()
             }.start()
     }
 
@@ -1867,7 +1892,7 @@ chatFolders = tg.currentChatFolders()
                 if (gen != pushGen) return@withEndAction
                 // 先解除动画期 render 延后，再跑结束回调（里面可能 render）
                 pushAnimating = false
-                onDone()
+                onDone(); runPendingEnterChat()
             }.start()
     }
 
@@ -2132,8 +2157,14 @@ chatFolders = tg.currentChatFolders()
                         swipeToTab = -1
                         clearSnapshot()
                     }
+                } else if (swipeConsuming) {
+                    // 橡皮筋/到头状态被系统打断：页面弹回原位不许永久偏移
+                    swipeConsuming = false
+                    mainPageScroll.animate().translationX(0f).setDuration(180)
+                        .withEndAction {
+                            mainPageScroll.setLayerType(View.LAYER_TYPE_NONE, null)
+                        }.start()
                 }
-                swipeConsuming = false
             }
         }
         return super.dispatchTouchEvent(ev)
@@ -2534,6 +2565,11 @@ chatFolders = tg.currentChatFolders()
             videoCenterBtn?.visibility = View.GONE
         }
         videoResumeOnShow = false
+        if (dramaOverlay != null && dramaResumeOnShow && dramaWantPlaying) {
+            dramaVideo?.start(); dramaPlaying = true
+            dramaPlayBtn?.setImageResource(R.drawable.ic_pause)
+        }
+        dramaResumeOnShow = false
     }
 
     override fun onPause() {
@@ -2541,6 +2577,11 @@ chatFolders = tg.currentChatFolders()
             videoResumeOnShow = true
             videoView?.pause()
             videoPlayBtn?.setImageResource(R.drawable.ic_play)
+        }
+        if (dramaOverlay != null && dramaVideo?.isPlaying == true) {
+            dramaResumeOnShow = true
+            dramaVideo?.pause(); dramaPlaying = false
+            dramaPlayBtn?.setImageResource(R.drawable.ic_play)
         }
         saveDramaHistory()
         activityResumed = false
@@ -2558,6 +2599,13 @@ chatFolders = tg.currentChatFolders()
         }
         try { updateDialog?.dismiss() } catch (_: Throwable) {}
         updateDialog = null
+        try { closeVideoPlayer() } catch (_: Throwable) {}
+        try { closeDramaPlayer() } catch (_: Throwable) {}
+        try { closePhotoViewer() } catch (_: Throwable) {}
+        try { viewerDecodeExec.shutdownNow() } catch (_: Throwable) {}
+        try { dramaServer?.close() } catch (_: Throwable) {}
+        dramaServer = null; dramaServerPort = 0
+        try { tg.detach(this) } catch (_: Throwable) {}
         clearSnapshot()
         coverCache.evictAll()
         ui.removeCallbacksAndMessages(null)
@@ -2822,7 +2870,7 @@ chatFolders = tg.currentChatFolders()
             minWidth = dp(56); minHeight = dp(40)
             cornerRadius = dp(12)
             setOnClickListener {
-                openLink("https://t.me/c/${-TgClient.DISCUSSION_ID - 1000000000000}/${file.msgId}")
+                openLink("https://t.me/c/${-TgClient.DISCUSSION_ID - 1000000000000}/${file.msgId shr 20}")
             }
         })
         col.addView(row)
@@ -2861,7 +2909,7 @@ chatFolders = tg.currentChatFolders()
         }
         when {
             file.kind == "text" || file.fileId == 0 ->
-                openLink("https://t.me/c/${-TgClient.DISCUSSION_ID - 1000000000000}/${file.msgId}")
+                openLink("https://t.me/c/${-TgClient.DISCUSSION_ID - 1000000000000}/${file.msgId shr 20}")
             file.localPath.isNotEmpty() && File(file.localPath).exists() -> playLocal(file)
             file.downloading -> {
                 tg.cancelDownload(file.fileId)
@@ -3078,7 +3126,7 @@ chatFolders = tg.currentChatFolders()
         for (e in shown.take(contactLimit)) {
             if (requestedPhotos.size > 800) requestedPhotos.clear()
             if (e.photoPath.isEmpty() && e.photoFileId != 0 &&
-                requestedPhotos.add(e.photoFileId) && avatarRequests < 20) {
+                avatarRequests < 20 && requestedPhotos.add(e.photoFileId)) {
                 avatarRequests++
                 tg.download(e.photoFileId, 8)
             }
@@ -3116,6 +3164,10 @@ chatFolders = tg.currentChatFolders()
     // 搜索结果三段，顺序固定：上面未添加的账号，中间已添加的账号，
     // 下面聊天记录。空段不显示；还在搜时显示正在搜索。
     private fun renderSearchResults(q: String) {
+        if (searchResultQuery != q && searchTriggeredFor != q) {
+            searchTriggeredFor = q
+            tg.searchGlobal(q)
+        }
         if (searchResultQuery != q) {
             content.addView(emptyState(R.drawable.ic_search, "正在搜索「$q」…"))
             return
@@ -3130,7 +3182,7 @@ chatFolders = tg.currentChatFolders()
         var avatarRequests = 0
         fun requestAvatar(photoPath: String, photoFileId: Int) {
             if (photoPath.isEmpty() && photoFileId != 0 &&
-                requestedPhotos.add(photoFileId) && avatarRequests < 20) {
+                avatarRequests < 20 && requestedPhotos.add(photoFileId)) {
                 avatarRequests++
                 tg.download(photoFileId, 8)
             }
@@ -3177,7 +3229,7 @@ chatFolders = tg.currentChatFolders()
                     hit.chatName.ifBlank { "未命名" }, hit.text,
                     hit.photoPath, iconOf(hit.scopeKind, false),
                     timeText = fmtChatTime(hit.date), rowTag = hit.msgId
-                ) { enterChat(hit.chatId, hit.chatName) })
+                ) { enterChat(hit.chatId, hit.chatName, hit.msgId) })
             }
         }
         searchError?.let {
@@ -3370,7 +3422,9 @@ chatFolders = tg.currentChatFolders()
     // 锚点在点开这一刻就定好，首帧就停在该停的地方，不先露列表的
     // scrollY 或最新一条、等历史批次到了再滚一下跳到锚点。
     private fun enterChat(chatId: Long, name: String, focusMsgId: Long = 0) {
-        if (pushAnimating) return
+        if (pushAnimating) {
+            pendingEnterChat = Triple(chatId, name, focusMsgId); return
+        }
         // 先存主页面列表位置（键盘弹出等会让底下主页面高度变化，
         // 返回刷新时按锚点恢复）；聊天单独页整页推入，
         // 主页面不重建、不因输入框/导航高度差重新布局。
@@ -3527,7 +3581,7 @@ chatFolders = tg.currentChatFolders()
                 // 原帖只在评论页里显示一份，不与频道页那份重叠。
                 chatRoot.visibility = View.GONE
                 chatRoot.translationX = 0f
-                onDone()
+                onDone(); runPendingEnterChat()
             }.start()
     }
 
@@ -3549,7 +3603,7 @@ chatFolders = tg.currentChatFolders()
                 pushAnimating = false
                 threadRoot.setLayerType(View.LAYER_TYPE_NONE, null)
                 chatRoot.setLayerType(View.LAYER_TYPE_NONE, null)
-                onDone()
+                onDone(); runPendingEnterChat()
             }.start()
     }
 
@@ -4561,19 +4615,21 @@ chatFolders = tg.currentChatFolders()
                 img.setViewerBitmap(it, false, enterDir)
             }
         }
+        val wasThumb = viewerShownPath == thumb && thumb.isNotEmpty()
         viewerDecodeExec.execute {
             val bmp = decodeViewerBitmap(path)
             ui.post {
                 if (bmp == null) return@post
                 if (viewerOverlay == null) { bmp.recycle(); return@post }
-                viewerCache[path] = bmp
+                val oldBmp = viewerCache.put(path, bmp)
+                if (oldBmp != null && oldBmp !== bmp && oldBmp !== viewerBmp &&
+                    !oldBmp.isRecycled) oldBmp.recycle()
                 if (gen == viewerGen &&
                     viewerItems.getOrNull(viewerIndex)?.fileId == item.fileId) {
                     viewerShownPath = path
                     viewerBmp = bmp
                     // 缩略图换原图保住当前缩放/位置，不把用户正看的局部打回全图
-                    img.setViewerBitmap(bmp, preserveTransform ||
-                        viewerShownPath == thumb, 0)
+                    img.setViewerBitmap(bmp, preserveTransform || wasThumb, 0)
                 }
                 trimViewerCache()
                 if (gen == viewerGen) prefetchViewerNeighbors()
@@ -4583,6 +4639,7 @@ chatFolders = tg.currentChatFolders()
 
     // 预取前后邻图（只解已下载的，不额外下原图耗流量），滑过去即显
     private fun prefetchViewerNeighbors() {
+        val gen = viewerGen
         for (idx in listOf(viewerIndex - 1, viewerIndex + 1)) {
             val n = viewerItems.getOrNull(idx) ?: continue
             val path = n.getPath()
@@ -4591,7 +4648,9 @@ chatFolders = tg.currentChatFolders()
             viewerDecodeExec.execute {
                 val bmp = decodeViewerBitmap(path) ?: return@execute
                 ui.post {
-                    if (viewerOverlay == null) { bmp.recycle(); return@post }
+                    if (viewerOverlay == null || gen != viewerGen) {
+                        bmp.recycle(); return@post
+                    }
                     if (!viewerCache.containsKey(path)) viewerCache[path] = bmp
                     else bmp.recycle()
                     trimViewerCache()
@@ -4656,7 +4715,7 @@ chatFolders = tg.currentChatFolders()
         }
         Thread {
             val ok = try {
-                val name = item.name.ifBlank {
+                val name = File(item.name).name.ifBlank {
                     "xiaolu_${System.currentTimeMillis()}.jpg"
                 }
                 if (android.os.Build.VERSION.SDK_INT >= 29) {
@@ -4671,9 +4730,14 @@ chatFolders = tg.currentChatFolders()
                     val uri = contentResolver.insert(
                         android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
                         values) ?: throw IllegalStateException("insert null")
-                    contentResolver.openOutputStream(uri)?.use { out ->
-                        File(path).inputStream().use { it.copyTo(out) }
-                    } ?: throw IllegalStateException("stream null")
+                    try {
+                        contentResolver.openOutputStream(uri)?.use { out ->
+                            File(path).inputStream().use { it.copyTo(out) }
+                        } ?: throw IllegalStateException("stream null")
+                    } catch (e: Throwable) {
+                        try { contentResolver.delete(uri, null, null) } catch (_: Throwable) {}
+                        throw e
+                    }
                     values.clear()
                     values.put(android.provider.MediaStore.Images.Media.IS_PENDING, 0)
                     contentResolver.update(uri, values, null, null)
@@ -4900,9 +4964,15 @@ chatFolders = tg.currentChatFolders()
             }
             videoCoverImg?.visibility = View.GONE
             videoStatusTv?.text = ""
-            videoCenterBtn?.visibility = View.GONE
-            video.start()
-            videoPlayBtn?.setImageResource(R.drawable.ic_pause)
+            if (videoWantPlaying && activityResumed) {
+                videoCenterBtn?.visibility = View.GONE
+                video.start()
+                videoPlayBtn?.setImageResource(R.drawable.ic_pause)
+            } else {
+                videoCenterBtn?.visibility = View.VISIBLE
+                videoPlayBtn?.setImageResource(R.drawable.ic_play)
+                if (!activityResumed) videoResumeOnShow = videoWantPlaying
+            }
         }
         video.setOnInfoListener { _, what, _ ->
             when (what) {
@@ -4934,6 +5004,7 @@ chatFolders = tg.currentChatFolders()
 
     private fun loadVideoSource(seekMs: Int) {
         val video = videoView ?: return
+        videoWantPlaying = true
         videoSeekOnPreparedMs = seekMs
         videoPrepared = false; videoCompleted = false; videoError = false
         videoCoverImg?.visibility = View.VISIBLE
@@ -4956,7 +5027,7 @@ chatFolders = tg.currentChatFolders()
                 return
             }
             video.setVideoURI(Uri.parse(
-                "http://127.0.0.1:$dramaServerPort/$videoFileId.mp4"))
+                "http://127.0.0.1:$dramaServerPort/$videoFileId.mp4?t=$dramaStreamToken"))
         } else {
             // 大小未知没法按段流：先整文件下载，下完再点开
             videoStatusTv?.text = "正在下载，下载完点开播放"
@@ -4972,16 +5043,26 @@ chatFolders = tg.currentChatFolders()
         val v = videoView ?: return
         if (videoOverlay == null) return
         when {
-            videoError || !videoPrepared -> {
+            videoError -> {
+                videoWantPlaying = true
                 val pos = try { v.currentPosition } catch (_: Throwable) { 0 }
                 loadVideoSource(if (videoCompleted) 0 else pos)
             }
+            !videoPrepared -> {
+                videoWantPlaying = !videoWantPlaying
+                videoPlayBtn?.setImageResource(
+                    if (videoWantPlaying) R.drawable.ic_pause else R.drawable.ic_play)
+                videoCenterBtn?.visibility =
+                    if (videoWantPlaying) View.GONE else View.VISIBLE
+            }
             v.isPlaying -> {
+                videoWantPlaying = false
                 v.pause()
                 videoPlayBtn?.setImageResource(R.drawable.ic_play)
                 videoCenterBtn?.visibility = View.VISIBLE
             }
             else -> {
+                videoWantPlaying = true
                 if (videoCompleted) {
                     v.seekTo(0); videoCompleted = false
                 }
@@ -5086,7 +5167,9 @@ private var dramaSpeedBtn: TextView? = null
 private var dramaSaveCounter = 0
 private var dramaServer: java.net.ServerSocket? = null
 private var dramaServerPort = 0
-private val dramaStreamSizes = mutableMapOf<Int, Long>()
+private val dramaStreamSizes = java.util.concurrent.ConcurrentHashMap<Int, Long>()
+private val dramaStreamToken = java.util.UUID.randomUUID().toString().replace("-", "")
+private val dramaStreamExec = java.util.concurrent.Executors.newFixedThreadPool(4) { r -> Thread(r, "drama-stream").apply { isDaemon = true } }
 
 private fun dramaFolders(): List<Folder> =
     folders.filter { it.tags.firstOrNull() == "黄果短剧" }.asReversed()
@@ -5343,9 +5426,14 @@ private fun openDramaPlayer(folder: Folder? = null) {
         }
         dramaCoverImg?.visibility = View.GONE
         dramaStatusTv?.text = ""
-        video.start()
-        dramaPlaying = true
-        dramaPlayBtn?.setImageResource(R.drawable.ic_pause)
+        if (dramaWantPlaying && activityResumed) {
+            video.start(); dramaPlaying = true
+            dramaPlayBtn?.setImageResource(R.drawable.ic_pause)
+        } else {
+            dramaPlaying = false
+            dramaPlayBtn?.setImageResource(R.drawable.ic_play)
+            if (!activityResumed) dramaResumeOnShow = dramaWantPlaying
+        }
     }
     video.setOnCompletionListener {
         // 一集播完自动下一集；最后一集播完停住并清进度
@@ -5353,7 +5441,7 @@ private fun openDramaPlayer(folder: Folder? = null) {
         val eps = f?.let { dramaEpisodes(it) } ?: emptyList()
         if (dramaEpIndex + 1 < eps.size) playDramaEpisode(dramaEpIndex + 1, 0)
         else {
-            dramaPlaying = false
+            dramaPlaying = false; dramaFinished = true; dramaWantPlaying = false
             dramaPlayBtn?.setImageResource(R.drawable.ic_play)
             dramaPrefs().edit().putInt("f${dramaFolderId}_pos", 0).apply()
         }
@@ -5389,15 +5477,22 @@ private fun playDrama(folder: Folder, resume: Boolean) {
             layoutParams = LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dp(8) }
         })
     }
+    dramaWantPlaying = true; dramaFinished = false
     if (!folder.filesLoaded) {
+        dramaWaitingFolderId = folder.msgId
+        try { dramaVideo?.stopPlayback() } catch (_: Throwable) {}
+        dramaPlaying = false
         dramaEpStrip?.removeAllViews()
         dramaEpTv?.text = "读取剧集…"
         dramaStatusTv?.text = ""
         tg.loadFiles(folder)
         return
     }
+    dramaWaitingFolderId = 0
     val eps = dramaEpisodes(folder)
     if (eps.isEmpty()) {
+        try { dramaVideo?.stopPlayback() } catch (_: Throwable) {}
+        dramaPlaying = false
         dramaEpStrip?.removeAllViews()
         dramaEpTv?.text = "留言区还没有视频"
         return
@@ -5436,8 +5531,13 @@ private fun playDramaEpisode(index: Int, posMs: Int) {
         // 本地流媒体：播放器按 Range 要哪段，TDLib 同步下哪段，不用等整集
         dramaStreamSizes[file.fileId] = file.size
         ensureDramaServer()
+        if (dramaServerPort == 0) {
+            dramaStatusTv?.text = "本地播放服务启动失败"
+            dramaPlaying = false
+            return
+        }
         video.setVideoURI(Uri.parse(
-            "http://127.0.0.1:$dramaServerPort/${file.fileId}.mp4"))
+            "http://127.0.0.1:$dramaServerPort/${file.fileId}.mp4?t=$dramaStreamToken"))
     }
     video.requestFocus()
 }
@@ -5493,12 +5593,19 @@ private fun toggleDramaPlay() {
     val v = dramaVideo ?: return
     if (dramaOverlay == null) return
     if (v.isPlaying) {
+        dramaWantPlaying = false
         v.pause(); dramaPlaying = false
         dramaPlayBtn?.setImageResource(R.drawable.ic_play)
         saveDramaHistory()
     } else {
-        if (v.duration > 0) {
+        dramaWantPlaying = true
+        if (dramaFinished) {
+            dramaFinished = false
+            playDramaEpisode(dramaEpIndex, 0)
+        } else if (v.duration > 0) {
             v.start(); dramaPlaying = true
+            dramaPlayBtn?.setImageResource(R.drawable.ic_pause)
+        } else if (dramaWaitingFolderId != 0L) {
             dramaPlayBtn?.setImageResource(R.drawable.ic_pause)
         } else {
             // 还没准备好/出错：重新拉当前集
@@ -5509,12 +5616,12 @@ private fun toggleDramaPlay() {
 
 private fun saveDramaHistory() {
     if (dramaOverlay == null || dramaFolderId == 0L) return
+    if (dramaFinished) return
     val pos = try { dramaVideo?.currentPosition ?: 0 } catch (_: Throwable) { 0 }
     dramaPrefs().edit()
         .putLong("last_folder", dramaFolderId)
         .putInt("f${dramaFolderId}_ep", dramaEpIndex)
-        .putInt("f${dramaFolderId}_pos", if (pos > 3000) pos else
-            dramaPrefs().getInt("f${dramaFolderId}_pos", 0))
+        .putInt("f${dramaFolderId}_pos", pos)
         .apply()
 }
 
@@ -6026,7 +6133,7 @@ private fun ensureDramaServer() {
             while (!server.isClosed) {
                 try {
                     val sock = server.accept()
-                    Thread { serveDramaStream(sock) }.start()
+                    try { dramaStreamExec.execute { serveDramaStream(sock) } } catch (_: Throwable) { try { sock.close() } catch (_: Throwable) {} }
                 } catch (_: Throwable) { break }
             }
         }.start()
@@ -6047,16 +6154,34 @@ private fun serveDramaStream(sock: java.net.Socket) {
             if (line.startsWith("Range:", true)) range = line.substring(6).trim()
         }
         val path = requestLine.split(" ").getOrNull(1) ?: return
+        if (!path.contains("t=$dramaStreamToken")) return
         val fileId = path.trim('/').substringBefore('.').toIntOrNull() ?: return
         val size = dramaStreamSizes[fileId] ?: return
+        if (size <= 0) return
         var start = 0L
         var end = size - 1
         if (range != null && range.startsWith("bytes=")) {
-            val parts = range.removePrefix("bytes=").split("-")
-            start = parts.getOrNull(0)?.toLongOrNull() ?: 0L
-            end = parts.getOrNull(1)?.toLongOrNull() ?: (size - 1)
-            if (end >= size) end = size - 1
-            if (start > end) start = end
+            val spec = range.removePrefix("bytes=").substringBefore(',')
+            val parts = spec.split("-", limit = 2)
+            val a = parts.getOrNull(0)?.trim().orEmpty()
+            val b = parts.getOrNull(1)?.trim().orEmpty()
+            if (a.isEmpty()) {
+                val suffix = b.toLongOrNull() ?: 0L
+                if (suffix <= 0) return
+                start = maxOf(0L, size - suffix); end = size - 1
+            } else {
+                start = a.toLongOrNull() ?: return
+                end = if (b.isEmpty()) size - 1 else (b.toLongOrNull() ?: return)
+                if (start >= size) {
+                    val out416 = sock.getOutputStream()
+                    out416.write(("HTTP/1.1 416 Range Not Satisfiable\r\n" +
+                        "Content-Range: bytes */$size\r\nContent-Length: 0\r\n" +
+                        "Connection: close\r\n\r\n").toByteArray())
+                    out416.flush(); return
+                }
+                if (end >= size) end = size - 1
+                if (start < 0 || start > end) return
+            }
         }
         val out = sock.getOutputStream().buffered()
         val head = buildString {
@@ -6275,7 +6400,7 @@ private fun serveDramaStream(sock: java.net.Socket) {
             // 头像懒下载：只下当前页、去重、单轮最多 20 个，不再整表一起下
             if (requestedPhotos.size > 800) requestedPhotos.clear()
             if (e.photoPath.isEmpty() && e.photoFileId != 0 &&
-                requestedPhotos.add(e.photoFileId) && avatarRequests < 20) {
+                avatarRequests < 20 && requestedPhotos.add(e.photoFileId)) {
                 avatarRequests++
                 tg.download(e.photoFileId, 8)
             }
@@ -6655,8 +6780,12 @@ private fun serveDramaStream(sock: java.net.Socket) {
 
     private fun fmtSize(bytes: Long): String {
         if (bytes <= 0) return ""
-        val mb = bytes / 1048576.0
-        return if (mb >= 1024) String.format("%.2f GB", mb / 1024) else String.format("%.0f MB", mb)
+        return when {
+            bytes < 1024 -> "$bytes B"
+            bytes < 1048576 -> String.format("%.0f KB", bytes / 1024.0)
+            bytes < 1073741824 -> String.format("%.1f MB", bytes / 1048576.0)
+            else -> String.format("%.2f GB", bytes / 1073741824.0)
+        }
     }
     private fun fmtDur(sec: Int): String {
         if (sec <= 0) return ""
@@ -6739,6 +6868,7 @@ private fun serveDramaStream(sock: java.net.Socket) {
                 toast("正在打开 @${span.value}…")
                 tg.resolveUsername(span.value) { e ->
                     ui.post {
+                        if (isFinishing || isDestroyed) return@post
                         if (e == null) toast("找不到 @${span.value}")
                         else enterChatFromLink(e)
                     }
@@ -6748,6 +6878,7 @@ private fun serveDramaStream(sock: java.net.Socket) {
                 val userId = span.value.toLongOrNull() ?: return
                 tg.openPrivateChat(userId) { e ->
                     ui.post {
+                        if (isFinishing || isDestroyed) return@post
                         if (e == null) toast("打不开这个人的私聊")
                         else enterChatFromLink(e)
                     }
@@ -6772,6 +6903,9 @@ private fun serveDramaStream(sock: java.net.Socket) {
                 if (inThread) { tg.sendComment(cmd); toast("已发送 $cmd") }
                 else {
                     val cid = openChatId ?: return
+                    if (!tg.canPostIn(cid)) {
+                        toast("这个频道你不能发言"); return
+                    }
                     tg.sendText(cid, cmd)
                     toast("已发送 $cmd")
                 }
@@ -6794,6 +6928,7 @@ private fun serveDramaStream(sock: java.net.Socket) {
                 ui.postDelayed({ view.isEnabled = true; view.alpha = 1f }, 900)
                 tg.pressCallbackButton(chatId, m.id, data) { text, showAlert, url ->
                     ui.post {
+                        if (isFinishing || isDestroyed) return@post
                         if (!url.isNullOrBlank()) handleLink(url)
                         else if (!text.isNullOrBlank()) {
                             if (showAlert) {
@@ -6819,6 +6954,7 @@ private fun serveDramaStream(sock: java.net.Socket) {
                 val userId = btn.value.toLongOrNull() ?: return
                 tg.openPrivateChat(userId) { e ->
                     ui.post {
+                        if (isFinishing || isDestroyed) return@post
                         if (e == null) toast("打不开这个人的私聊")
                         else enterChatFromLink(e)
                     }
@@ -6834,15 +6970,18 @@ private fun serveDramaStream(sock: java.net.Socket) {
 
     // 链接总入口：t.me/tg:// 在 App 内跳会话/加入，普通链接开浏览器
     private fun handleLink(raw: String) {
-        var link = raw.trim().trimEnd('.', ',', ';', ':', '!', '?', ')')
+        var link = raw.trim()
         if (link.isEmpty()) return
+        val hasScheme = link.startsWith("http://", true) ||
+            link.startsWith("https://", true) || link.startsWith("tg://", true)
+        if (!hasScheme) link = link.trimEnd('.', ',', ';', ':', '!', '?')
         if (link.startsWith("www.", true)) link = "https://$link"
         val lower = link.lowercase()
         val isTg = lower.startsWith("tg://") ||
             Regex("(?i)^(https?://)?(t\\.me|telegram\\.me|telegram\\.dog)/")
                 .containsMatchIn(link)
         if (!isTg) {
-            openLink(if (lower.startsWith("http")) link else "https://$link")
+            openLink(if (lower.startsWith("http://") || lower.startsWith("https://")) link else "https://$link")
             return
         }
         handleTelegramLink(link)
@@ -6885,7 +7024,9 @@ private fun serveDramaStream(sock: java.net.Socket) {
         val first = parts[0]
         when {
             // t.me/+邀请码（纯数字的是手机号链接，不是邀请）
-            first.startsWith("+") && !first.drop(1).all { it.isDigit() } ->
+            first.startsWith("+") && first.drop(1).all { it.isDigit() } ->
+                openLink("tel:$first")
+            first.startsWith("+") ->
                 showInviteDialog("https://t.me/$first")
             first == "joinchat" && parts.size >= 2 ->
                 showInviteDialog("https://t.me/joinchat/${parts[1]}")
@@ -6902,7 +7043,9 @@ private fun serveDramaStream(sock: java.net.Socket) {
             // t.me/用户名[/帖子id][?start=参数]
             else -> {
                 val post = parts.getOrNull(1)?.toLongOrNull() ?: 0
-                val start = uri.getQueryParameter("start") ?: ""
+                val start = uri.getQueryParameter("start")
+                    ?: uri.getQueryParameter("startgroup")
+                    ?: uri.getQueryParameter("startchannel") ?: ""
                 openUsername(first, post, start)
             }
         }
@@ -6912,6 +7055,7 @@ private fun serveDramaStream(sock: java.net.Socket) {
         toast("正在打开 @$username…")
         tg.resolveUsername(username) { e ->
             ui.post {
+                if (isFinishing || isDestroyed) return@post
                 if (e == null) toast("找不到 @$username，可能已改名或被封")
                 else enterChatFromLink(e, post, startParam)
             }
@@ -6929,6 +7073,7 @@ private fun serveDramaStream(sock: java.net.Socket) {
     // 已加入/私聊直接进；小鹿网盘频道进文件夹页
     private fun enterChatFromLink(e: ContactEntry, post: Long = 0,
                                   startParam: String = "") {
+        if (isFinishing || isDestroyed) return
         if (e.chatId == TgClient.CHANNEL_ID) {
             if (openThreadMsgId != null) finishExitThread()
             if (openChatId != null) finishExitChat()
@@ -6949,6 +7094,7 @@ private fun serveDramaStream(sock: java.net.Socket) {
                     toast("正在加入「${e.name}」…")
                     tg.joinChat(e.chatId) { ok ->
                         ui.post {
+                            if (isFinishing || isDestroyed) return@post
                             if (ok) {
                                 toast("已加入「${e.name}」")
                                 enterChatById(e.chatId, e.name, focusMsgId)
@@ -7007,6 +7153,7 @@ private fun serveDramaStream(sock: java.net.Socket) {
         toast("正在查看邀请…")
         tg.checkInviteLink(link) { info ->
             ui.post {
+                if (isFinishing || isDestroyed) return@post
                 if (info == null) {
                     toast("邀请链接无效或已过期")
                     return@post
@@ -7030,6 +7177,7 @@ private fun serveDramaStream(sock: java.net.Socket) {
                         toast("正在加入…")
                         tg.joinByInviteLink(link) { chatId, status ->
                             ui.post {
+                                if (isFinishing || isDestroyed) return@post
                                 when (status) {
                                     "success" -> {
                                         toast("已加入「${info.title}」")
@@ -7141,23 +7289,36 @@ private fun serveDramaStream(sock: java.net.Socket) {
     }
 
     private fun downloadAndInstall(parts: List<String>, tag: String) {
+        if (updateDownloading) { toast("正在下载更新，别重复点"); return }
+        updateDownloading = true
         toast("正在下载 v$tag…")
         Thread {
             try {
+                val safeTag = tag.replace(Regex("[^0-9A-Za-z._-]"), "_")
                 val dir = File(cacheDir, "updates").apply { mkdirs() }
-                val apk = File(dir, "xiaolu-netdisk-$tag.apk")
-                // 流式拼接+解码，避免整包 base64 字符串驻留内存
-                val streams = java.util.Vector<java.io.InputStream>()
-                for ((i, url) in parts.withIndex()) {
-                    // 分片加时间戳绕 raw CDN 缓存：刚发版时缓存里可能还是
-                    // 上一版的分片，拼出来就是坏包
-                    val sep = if (url.contains("?")) "&" else "?"
-                    streams.add(URL(url + sep + "t=" + System.currentTimeMillis()).openStream())
+                val apk = File(dir, "xiaolu-netdisk-$safeTag.apk")
+                val tmp = File(dir, "xiaolu-netdisk-$safeTag.apk.tmp")
+                // 逐片打开逐片关、带超时；先写临时文件，下完整再改名
+                java.util.Base64.getMimeDecoder().wrap(
+                    java.io.SequenceInputStream(java.util.Collections.enumeration(
+                        parts.map { url ->
+                            val sep = if (url.contains("?")) "&" else "?"
+                            val conn = URL(url + sep + "t=" +
+                                System.currentTimeMillis()).openConnection()
+                                as HttpURLConnection
+                            conn.connectTimeout = 15000; conn.readTimeout = 60000
+                            conn.setRequestProperty("User-Agent",
+                                "XiaoluNetdisk/${BuildConfig.VERSION_NAME}")
+                            conn.inputStream
+                        }))).use { input ->
+                    tmp.outputStream().use { input.copyTo(it, 64 * 1024) }
                 }
-                java.util.Base64.getMimeDecoder()
-                    .wrap(java.io.SequenceInputStream(streams.elements()))
-                    .use { input -> apk.outputStream().use { input.copyTo(it, 64 * 1024) } }
+                if (tmp.length() < 1024 * 1024) throw Exception("下载的安装包不完整")
+                if (apk.exists()) apk.delete()
+                if (!tmp.renameTo(apk)) throw Exception("安装包保存失败")
                 ui.post {
+                    updateDownloading = false
+                    if (isFinishing || isDestroyed) return@post
                     toast("更新已下载，正在安装 v$tag")
                     val uri = XiaoluFileProvider.uriFor(apk)
                     startActivity(Intent(Intent.ACTION_VIEW).apply {
@@ -7166,7 +7327,10 @@ private fun serveDramaStream(sock: java.net.Socket) {
                     })
                 }
             } catch (e: Exception) {
-                ui.post { toast("下载失败：${e.message}") }
+                ui.post {
+                    updateDownloading = false
+                    if (!isFinishing && !isDestroyed) toast("下载失败：${e.message}")
+                }
             }
         }.start()
     }
@@ -7291,12 +7455,14 @@ private class ZoomImageView(context: Context) : ImageView(context) {
                 ty = y0 + (targetTy - y0) * f
                 applyMatrix()
             }
+            var cancelled = false
             addListener(object : android.animation.AnimatorListenerAdapter() {
                 override fun onAnimationEnd(animation: android.animation.Animator) {
                     if (anim === this@apply) anim = null
-                    end?.invoke()
+                    if (!cancelled) end?.invoke()
                 }
                 override fun onAnimationCancel(animation: android.animation.Animator) {
+                    cancelled = true
                     if (anim === this@apply) anim = null
                 }
             })
@@ -7379,6 +7545,13 @@ private class ZoomImageView(context: Context) : ImageView(context) {
                 downX = ev.x; downY = ev.y; downMs = ev.eventTime
                 dragging = false
                 parent?.requestDisallowInterceptTouchEvent(true)
+            }
+            android.view.MotionEvent.ACTION_POINTER_UP -> {
+                val remain = if (ev.actionIndex == 0) 1 else 0
+                if (remain < ev.pointerCount) {
+                    lastX = ev.getX(remain); lastY = ev.getY(remain)
+                    downX = lastX; downY = lastY
+                }
             }
             android.view.MotionEvent.ACTION_MOVE -> {
                 if (ev.pointerCount == 1 && !scaleDetector.isInProgress) {

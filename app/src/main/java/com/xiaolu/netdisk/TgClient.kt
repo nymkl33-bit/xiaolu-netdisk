@@ -35,8 +35,13 @@ var supergroupId: Long = 0,
 var pinned: Boolean = false,
 // 搜索结果用：是否已添加（已加入/已在聊天列表里）；Bot 单独标出来选图标
 var joined: Boolean = true,
-var isBot: Boolean = false
+var isBot: Boolean = false,
+// 自建：群组/频道我是创建者，Bot 是我能编辑的（自己建的）
+var isMine: Boolean = false
 )
+
+// TG 聊天文件夹（联系人页中间那段）
+data class ChatFolderEntry(val id: Int, val name: String)
 
 data class SearchMessageHit(
 val chatId: Long, val chatName: String, val msgId: Long,
@@ -99,6 +104,9 @@ fun onSearchResults(query: String, notJoined: List<ContactEntry>,
 joined: List<ContactEntry>, messages: List<SearchMessageHit>, error: String?)
 // 新建群组/频道/聊天文件夹结果：chatId!=0 时界面打开新会话
 fun onCreated(kind: String, chatId: Long, name: String)
+// 聊天文件夹列表变化 / 某个文件夹里的会话
+fun onChatFolders(folders: List<ChatFolderEntry>)
+fun onChatFolderChats(folderId: Int, entries: List<ContactEntry>)
 }
 
 companion object {
@@ -152,6 +160,7 @@ private val foldersById = linkedMapOf<Long, Folder>()
 @Volatile private var cachedChannels: List<ContactEntry> = emptyList()
 @Volatile private var cachedBots: List<ContactEntry> = emptyList()
 @Volatile private var cachedPrivates: List<ContactEntry> = emptyList()
+@Volatile private var cachedChatFolders: List<ChatFolderEntry> = emptyList()
 // 本地已读水位：进会话立即标已读后，旧的未读数（重拉列表/迟到的
 // UpdateChatReadInbox）不许把角标顶回来——进出好几回 4 条未读还在就是它。
 private val locallyReadUpTo = mutableMapOf<Long, Long>()
@@ -349,6 +358,7 @@ private fun entryOf(chatId: Long): ContactEntry? = allEntries().firstOrNull { it
 fun currentFolders(): List<Folder> = foldersById.values.sortedByDescending { it.msgId }
 fun currentContacts(): Triple<List<ContactEntry>, List<ContactEntry>, List<ContactEntry>> =
 Triple(cachedGroups, cachedChannels, cachedBots)
+fun currentChatFolders(): List<ChatFolderEntry> = cachedChatFolders
 @Volatile private var reloadPending = false
 
 fun start() {
@@ -493,6 +503,13 @@ if (obj.state is TdApi.ConnectionStateReady && authState == "READY") {
 scheduleReload()
 }
 }
+is TdApi.UpdateChatFolders -> {
+cachedChatFolders = obj.chatFolders?.map {
+ChatFolderEntry(it.id, it.name?.text?.text ?: "未命名文件夹")
+} ?: emptyList()
+log("聊天文件夹 ${cachedChatFolders.size} 个")
+cb.onChatFolders(cachedChatFolders)
+}
 is TdApi.UpdateNewMessage -> {
 val m = obj.message
 val chatId = m.chatId
@@ -547,9 +564,10 @@ cb.onChatUpdated(0)
 }
 is TdApi.UpdateSupergroup -> {
 val sg = obj.supergroup
-if (sg != null && sg.isChannel) {
-for (e in cachedChannels) if (e.supergroupId == sg.id) {
-e.canPost = statusCanPost(sg.status)
+if (sg != null) {
+for (e in cachedChannels + cachedGroups) if (e.supergroupId == sg.id) {
+if (sg.isChannel) e.canPost = statusCanPost(sg.status)
+e.isMine = sg.status is TdApi.ChatMemberStatusCreator
 cb.onChatUpdated(e.chatId)
 }
 }
@@ -986,7 +1004,7 @@ fun done() {
 if (--remaining == 0) {
 contactsLoading = false
 contactsLoadedOnce = true
-log("联系人归档：私聊 ${privates.size} 群组 ${groups.size} 频道 ${channels.size} Bot ${bots.size}（聊天总数 ${ids.size}，其中归档 ${archIds.size}）")
+log("联系人归档：私聊 ${privates.size} 群组 ${groups.size} 频道 ${channels.size} Bot ${bots.size}（聊天总数 ${ids.size}，其中归档 ${archIds.size}）；自建 Bot ${bots.count { it.isMine }} 频道 ${channels.count { it.isMine }} 群组 ${groups.count { it.isMine }}")
 val byDate = compareByDescending<ContactEntry> { it.lastMsgDate }
 cachedGroups = groups.sortedWith(byDate); cachedChannels = channels.sortedWith(byDate)
 cachedBots = bots.sortedWith(byDate); cachedPrivates = privates.sortedWith(byDate)
@@ -1024,28 +1042,39 @@ return e
 }
 when (val type = chat.type) {
 is TdApi.ChatTypeSupergroup -> {
-if (type.isChannel) {
-val e = entry(scopeKind = "channel")
+val e = entry(scopeKind = if (type.isChannel) "channel" else "group")
 e.supergroupId = type.supergroupId
-e.canPost = false
+if (type.isChannel) e.canPost = false
+// 查成员状态：频道发言权 + 是不是我创建的（联系人页下面自建段）
 send(TdApi.GetSupergroup(type.supergroupId), { sgObj ->
-e.canPost = statusCanPost((sgObj as? TdApi.Supergroup)?.status)
-channels.add(e); done()
-}, { channels.add(e); done() }, quietError = true)
-} else {
-val e = entry(scopeKind = "group")
-e.supergroupId = type.supergroupId
-groups.add(e); done()
-}
+val sg = sgObj as? TdApi.Supergroup
+if (type.isChannel) e.canPost = statusCanPost(sg?.status)
+e.isMine = sg?.status is TdApi.ChatMemberStatusCreator
+if (type.isChannel) channels.add(e) else groups.add(e)
+done()
+}, {
+if (type.isChannel) channels.add(e) else groups.add(e)
+done()
+}, quietError = true)
 }
 is TdApi.ChatTypeBasicGroup -> {
-groups.add(entry(scopeKind = "group")); done()
+val e = entry(scopeKind = "group")
+send(TdApi.GetBasicGroup(type.basicGroupId), { bgObj ->
+e.isMine = (bgObj as? TdApi.BasicGroup)?.status is
+TdApi.ChatMemberStatusCreator
+groups.add(e); done()
+}, { groups.add(e); done() }, quietError = true)
 }
 is TdApi.ChatTypePrivate -> {
 send(TdApi.GetUser(type.userId), { userObj ->
 val user = userObj as? TdApi.User
 val username = user?.usernames?.activeUsernames?.firstOrNull() ?: ""
-if (user?.type is TdApi.UserTypeBot) bots.add(entry(username).also { it.isBot = true })
+val botType = user?.type as? TdApi.UserTypeBot
+if (botType != null) bots.add(entry(username).also {
+it.isBot = true
+// canBeEdited=这个 Bot 我能改设置，就是我自己建的
+it.isMine = botType.canBeEdited
+})
 else privates.add(entry(username))
 done()
 }, { privates.add(entry()); done() }, quietError = true)
@@ -1277,6 +1306,22 @@ cb.onCreated("聊天文件夹", 0, n)
 log("新建聊天文件夹失败 ${e.code} ${e.message}")
 cb.onError("新建聊天文件夹失败，名字别太长，或检查连接")
 }, quietError = true)
+}
+
+// 点开聊天文件夹：拉这个文件夹里的会话（LoadChats 到 404 拉全，
+// 再 GetChats 拿顺序，映射回已分类的条目）
+fun loadChatFolderChats(folderId: Int) {
+if (authState != "READY") { cb.onChatFolderChats(folderId, emptyList()); return }
+val list = TdApi.ChatListFolder(folderId)
+loadAllChats(list) {
+send(TdApi.GetChats(list, 5000), { obj ->
+val ids = (obj as? TdApi.Chats)?.chatIds?.toList() ?: emptyList()
+val byId = allEntries().associateBy { it.chatId }
+val entries = ids.mapNotNull { byId[it] }
+log("聊天文件夹 $folderId：${entries.size} 个会话")
+cb.onChatFolderChats(folderId, entries)
+}, { cb.onChatFolderChats(folderId, emptyList()) }, quietError = true)
+}
 }
 
 // ---- 频道 = 文件夹 ----
@@ -1837,6 +1882,16 @@ else cb.onError("评论发送失败，可能被禁言或连接有问题")
 // 打开着的会话新消息不断进来时封顶，免得 historyMsgs 无限累积
 private fun trimHistoryLocked() {
 while (historyMsgs.size > 90) historyMsgs.removeAt(0)
+}
+
+// 全部已读（联系人页加号菜单）：所有有未读的会话逐个标已读，
+// 本地角标先清，服务器 ViewMessages 同步（TG 官方端也变已读）
+fun markAllRead(): Int {
+val targets = allEntries().filter { it.unreadCount > 0 }
+for (e in targets) markRead(e.chatId, listOf(e.lastMsgId))
+log("全部已读：${targets.size} 个会话")
+cb.onChatUpdated(0)
+return targets.size
 }
 
 private fun markRead(chatId: Long, ids: List<Long>) {

@@ -133,6 +133,10 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
     private var contactBots: List<ContactEntry> = emptyList()
     private var contactPrivates: List<ContactEntry> = emptyList()
     private var contactsSection: String? = null
+    // TG 聊天文件夹（联系人页中间）+ 点开后里面的会话
+    private var chatFolders: List<ChatFolderEntry> = emptyList()
+    private val chatFolderChats = mutableMapOf<Int, List<ContactEntry>>()
+    private val chatFolderLoading = mutableSetOf<Int>()
     // 聊天页顶部「小鹿网盘」入口点开的文件夹子层级
     private var showFolders = false
     private var openChatId: Long? = null
@@ -335,6 +339,7 @@ folders = tg.currentFolders()
 val (cg, cc, cbots) = tg.currentContacts()
 contactGroups = cg; contactChannels = cc; contactBots = cbots
 contactPrivates = tg.currentPrivates()
+chatFolders = tg.currentChatFolders()
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(color(android.R.attr.colorBackground, Color.WHITE))
@@ -997,6 +1002,23 @@ contactPrivates = tg.currentPrivates()
         }
     }
 
+    override fun onChatFolders(folders: List<ChatFolderEntry>) {
+        ui.post {
+            chatFolders = folders
+            if (tab == 1 && openChatId == null && openThreadMsgId == null)
+                scheduleRender()
+        }
+    }
+
+    override fun onChatFolderChats(folderId: Int, entries: List<ContactEntry>) {
+        ui.post {
+            chatFolderChats[folderId] = entries
+            chatFolderLoading.remove(folderId)
+            if (tab == 1 && contactsSection == "chatfolder:$folderId" &&
+                openChatId == null) scheduleRender()
+        }
+    }
+
     // 新消息实时更新：联系人页未读数/最后消息预览刷新（打开的历史页走 onChatHistory）
     override fun onChatUpdated(chatId: Long) {
         ui.post {
@@ -1468,10 +1490,15 @@ contactPrivates = tg.currentPrivates()
 
     // 主页面顶栏标题（聊天页有自己的顶栏，不再借主页面的）
     private fun mainTitleText(): String = when {
-        contactsSection != null -> when (contactsSection) {
-            "privates" -> "私聊"
-            "groups" -> "群组"
-            "channels" -> "频道"
+        contactsSection != null -> when {
+            contactsSection == "privates" -> "私聊"
+            contactsSection == "groups" -> "群组"
+            contactsSection == "channels" -> "频道"
+            contactsSection!!.startsWith("chatfolder:") ->
+                chatFolders.firstOrNull {
+                    it.id == contactsSection!!.removePrefix("chatfolder:")
+                        .toIntOrNull()
+                }?.name ?: "聊天文件夹"
             else -> "Bot"
         }
         openFolderId != null ->
@@ -3062,6 +3089,11 @@ contactPrivates = tg.currentPrivates()
             },
             CardMenuItem(R.drawable.ic_menu_folder, "新建聊天文件夹") {
                 showCreateFolderDialog()
+            },
+            CardMenuItem(R.drawable.ic_check, "全部已读") {
+                val n = tg.markAllRead()
+                toast(if (n > 0) "已把 $n 个会话标为已读" else "没有未读消息")
+                scheduleRender(200)
             }
         ))
     }
@@ -4411,6 +4443,36 @@ contactPrivates = tg.currentPrivates()
         }
     }
 
+    // 会话行（自建段/聊天文件夹子列表共用）：头像懒下载、点开会话、
+    // 长按菜单和小鹿网盘频道特殊入口与聊天页一致
+    private fun entryRow(e: ContactEntry, icon: Int, allowAvatar: Boolean): View {
+        if (requestedPhotos.size > 800) requestedPhotos.clear()
+        if (allowAvatar && e.photoPath.isEmpty() && e.photoFileId != 0 &&
+            requestedPhotos.add(e.photoFileId)) {
+            tg.download(e.photoFileId, 8)
+        }
+        val sub = when {
+            e.chatId == TgClient.CHANNEL_ID -> "小鹿网盘 · 点开看文件夹"
+            e.lastMsgText.isNotBlank() -> e.lastMsgText
+            e.username.isNotEmpty() -> "@${e.username}"
+            e.chatId == TgClient.DISCUSSION_ID -> "小鹿网盘讨论群"
+            else -> ""
+        }
+        return contactRow(
+            e.name.ifBlank { "未命名" }, sub, e.photoPath, icon,
+            unread = e.unreadCount, muted = e.muted,
+            timeText = fmtChatTime(e.lastMsgDate), rowTag = e.chatId,
+            onLongClick = { showChatMenu(e) }
+        ) {
+            if (e.chatId == TgClient.CHANNEL_ID) {
+                tab = 0; contactsSection = null; openFolderId = null
+                showFolders = true; render()
+            } else {
+                enterChat(e.chatId, e.name)
+            }
+        }
+    }
+
     private fun renderContacts() {
         val section = contactsSection
         if (section == null) {
@@ -4452,6 +4514,88 @@ contactPrivates = tg.currentPrivates()
             ) {
                 enterContactsSection("bots")
             })
+            // 中间：聊天文件夹
+            content.addView(sectionTitle("聊天文件夹"))
+            if (chatFolders.isEmpty()) {
+                content.addView(contactRow(
+                    "暂无聊天文件夹", "点右上角加号新建", "",
+                    R.drawable.ic_menu_folder
+                ) { showCreateMenu() })
+            } else {
+                for (f in chatFolders) {
+                    val inside = chatFolderChats[f.id]
+                    val unread = inside?.sumOf { it.unreadCount } ?: 0
+                    content.addView(contactRow(
+                        f.name,
+                        if (inside == null) "点开看"
+                        else "${inside.size} 个会话" +
+                            if (unread > 0) " · $unread 条未读" else "",
+                        "", R.drawable.ic_menu_folder,
+                        unread = unread,
+                        muted = inside?.none {
+                            !it.muted && it.unreadCount > 0
+                        } ?: true
+                    ) {
+                        enterContactsSection("chatfolder:${f.id}")
+                    })
+                }
+            }
+            // 下面：自建 Bot、频道和群组（我创建的，直接列出来）
+            var avatarBudget = 20
+            fun mineSection(title: String, list: List<ContactEntry>, icon: Int) {
+                val mine = list.filter { it.isMine }
+                if (mine.isEmpty()) return
+                content.addView(sectionTitle(title))
+                for (e in mine.take(100)) {
+                    val allow = avatarBudget > 0
+                    if (allow && e.photoPath.isEmpty() && e.photoFileId != 0)
+                        avatarBudget--
+                    content.addView(entryRow(e, icon, allow))
+                }
+            }
+            mineSection("自建 Bot", contactBots, R.drawable.ic_chat)
+            mineSection("自建频道", contactChannels, R.drawable.ic_discover)
+            mineSection("自建群组", contactGroups, R.drawable.ic_contacts)
+            return
+        }
+        // 聊天文件夹子列表
+        if (section.startsWith("chatfolder:")) {
+            val fid = section.removePrefix("chatfolder:").toIntOrNull() ?: 0
+            val inside = chatFolderChats[fid]
+            if (inside == null) {
+                if (chatFolderLoading.add(fid)) tg.loadChatFolderChats(fid)
+                content.addView(emptyState(
+                    R.drawable.ic_menu_folder, "正在加载这个文件夹…"))
+                return
+            }
+            if (inside.isEmpty()) {
+                content.addView(emptyState(
+                    R.drawable.ic_menu_folder,
+                    "这个文件夹里暂无会话\n在 Telegram 里往文件夹加会话后会出现"))
+                content.addView(bigButton(
+                    "重新加载", BtnKind.FILLED, R.drawable.ic_refresh) {
+                    chatFolderChats.remove(fid); render()
+                })
+                return
+            }
+            var avatarBudget = 20
+            for (e in inside.take(contactLimit)) {
+                val allow = avatarBudget > 0
+                if (allow && e.photoPath.isEmpty() && e.photoFileId != 0)
+                    avatarBudget--
+                val icon = when (e.scopeKind) {
+                    "channel" -> R.drawable.ic_discover
+                    "group" -> R.drawable.ic_contacts
+                    else -> R.drawable.ic_chat
+                }
+                content.addView(entryRow(e, icon, allow))
+            }
+            if (inside.size > contactLimit) content.addView(
+                bigButton(
+                    "显示更多（还有 ${inside.size - contactLimit} 个）",
+                    BtnKind.OUTLINED) {
+                    contactLimit += 40; render()
+                })
             return
         }
         val (title, list, icon) = when (section) {

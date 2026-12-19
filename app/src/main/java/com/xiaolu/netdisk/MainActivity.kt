@@ -79,6 +79,13 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
     private var snapshotView: ImageView? = null
     private var snapshotBmp: android.graphics.Bitmap? = null
     private var pushAnimating = false
+    // 推挤动画代次：旧动画被新动画取代时，旧的结束回调不许再动图层/位移，
+    // 否则新页推到一半旧回调把底下那页拉回 0、摘掉硬件层，两页重叠闪一下。
+    private var pushGen = 0
+    // 最近一次滚动时间：滚动/惯性滑动中不全量重建气泡（头像/缩略图回调
+    // 每 0.7 秒 removeAllViews 重建整页，滚动中重建就是气泡重叠闪烁）。
+    private var lastScrollMs = 0L
+    private var renderUrgent = false
     // 推挤/跟手拖动期间外部回调的 render 先延后：动画中途全量重建整页
     // （50 个气泡重新建+同步布局）主线程一卡，推挤就掉帧卡一下。
     // 过渡自己的 render（建新页）用 transitionRender 放行。
@@ -224,6 +231,7 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
     // 旧版每个文件下载完成都重建整页（50 个气泡重新解图、旧视图树与新树并存），
     // 进出会话几回堆就涨满、GC 跟不上。历史批次是用户正等的内容，走 urgent 不限速。
     private fun scheduleRender(delayMs: Long = 400, urgent: Boolean = false) {
+        if (urgent) renderUrgent = true
         if (renderPending) return
         renderPending = true
         val wait = if (urgent) delayMs else maxOf(
@@ -415,6 +423,9 @@ contactPrivates = tg.currentPrivates()
             setBackgroundColor(color(android.R.attr.colorBackground, Color.WHITE))
         }
         mainPager.addView(mainPageScroll)
+        mainPageScroll.setOnScrollChangeListener { _, _, _, _, _ ->
+            lastScrollMs = System.currentTimeMillis()
+        }
         content = mainContent; pageScroll = mainPageScroll; pager = mainPager
         // 聊天页（单独一页）：自有顶栏（左返回+居中单行标题）、固定高状态行、
         // 自有滚动区、底部输入框；与主页面的导航胶囊互不影响高度。
@@ -488,6 +499,7 @@ contactPrivates = tg.currentPrivates()
         }
         chatPager.addView(jumpLatestBtn)
         chatPageScroll.setOnScrollChangeListener { _, _, scrollY, _, _ ->
+            lastScrollMs = System.currentTimeMillis()
             val cid = openChatId
             // 只认当前真正显示的聊天页：切走后残余滚动事件不许改聊天状态，
             // 更不许把上一级列表的位置记成聊天位置。
@@ -744,6 +756,7 @@ contactPrivates = tg.currentPrivates()
         }
         threadPager.addView(threadJumpBtn)
         threadScroll.setOnScrollChangeListener { _, _, scrollY, _, _ ->
+            lastScrollMs = System.currentTimeMillis()
             if (openThreadMsgId != null &&
                 displayedPageKey?.startsWith("thread:") == true) {
                 val maxY = maxOf(0, threadContent.height - threadScroll.height)
@@ -914,7 +927,8 @@ contactPrivates = tg.currentPrivates()
             this.folders = folders
             updateStatus()
             logMem("folders")
-            scheduleRender(200)
+            // 聊天/评论页盖在上面时文件夹同步不许重建气泡，返回时再刷
+            if (openChatId == null && openThreadMsgId == null) scheduleRender(200)
         }
     }
 
@@ -926,7 +940,8 @@ contactPrivates = tg.currentPrivates()
             contactGroups = groups; contactChannels = channels
             contactBots = bots; contactPrivates = privates
             logMem("contacts")
-            if (tab == 0 || tab == 1) scheduleRender()
+            if ((tab == 0 || tab == 1) && openChatId == null &&
+                openThreadMsgId == null) scheduleRender()
         }
     }
 
@@ -1043,7 +1058,8 @@ contactPrivates = tg.currentPrivates()
 
     override fun onFiles(folder: Folder) {
         ui.post {
-            if (openFolderId == folder.msgId || tab == 0 || tab == 2) scheduleRender(600)
+            if (openChatId == null && openThreadMsgId == null &&
+                (openFolderId == folder.msgId || tab == 0 || tab == 2)) scheduleRender(600)
         }
     }
 
@@ -1064,45 +1080,42 @@ contactPrivates = tg.currentPrivates()
 
     override fun onFile(fileId: Int, path: String, downloaded: Long, size: Long, completed: Boolean) {
         ui.post {
-            var changed = false
-            for (m in chatMsgs) {
+            // 只认当前真正显示的那一页：底下页面（聊天页下的联系人、
+            // 评论页下的频道消息）的文件回调只更新数据，不许触发重建——
+            // 旧版不管在哪页、哪个文件完成都全量重建当前气泡，
+            // 滚动时头像/缩略图接连完成就是气泡一闪一闪重叠。
+            var visibleChanged = false
+            fun touchMsg(m: ChatMsg, visible: Boolean) {
                 if (m.fileId == fileId) {
                     m.downloaded = downloaded
                     if (completed && path.isNotEmpty()) {
                         m.localPath = path; m.downloading = false
                     }
-                    changed = true
+                    if (visible) visibleChanged = true
                 }
                 if (m.thumbFileId == fileId && completed && path.isNotEmpty()) {
-                    m.thumbPath = path; changed = true
+                    m.thumbPath = path; if (visible) visibleChanged = true
                 }
                 if (m.senderPhotoFileId == fileId && completed && path.isNotEmpty()) {
-                    m.senderPhotoPath = path; changed = true
+                    m.senderPhotoPath = path; if (visible) visibleChanged = true
                 }
             }
-            for (m in threadMsgs) {
-                if (m.fileId == fileId) {
-                    m.downloaded = downloaded
-                    if (completed && path.isNotEmpty()) {
-                        m.localPath = path; m.downloading = false
-                    }
-                    changed = true
-                }
-                if (m.thumbFileId == fileId && completed && path.isNotEmpty()) {
-                    m.thumbPath = path; changed = true
-                }
-                if (m.senderPhotoFileId == fileId && completed && path.isNotEmpty()) {
-                    m.senderPhotoPath = path; changed = true
-                }
-            }
+            val chatVisible = openThreadMsgId == null && openChatId != null
+            for (m in chatMsgs) touchMsg(m, chatVisible)
+            val threadVisible = openThreadMsgId != null
+            threadRootMsg?.let { touchMsg(it, threadVisible) }
+            for (m in threadMsgs) touchMsg(m, threadVisible)
+            val mainVisible = openChatId == null && openThreadMsgId == null
             for (e in contactPrivates + contactGroups + contactChannels + contactBots) {
                 if (e.photoFileId == fileId && completed && path.isNotEmpty()) {
-                    e.photoPath = path; changed = true
+                    e.photoPath = path
+                    if (mainVisible && tab == 1) visibleChanged = true
                 }
             }
             for (f in folders) {
                 if (f.coverFileId == fileId && completed && path.isNotEmpty()) {
-                    f.coverPath = path; changed = true
+                    f.coverPath = path
+                    if (mainVisible) visibleChanged = true
                 }
                 for (file in f.files) {
                     if (file.fileId == fileId) {
@@ -1110,7 +1123,7 @@ contactPrivates = tg.currentPrivates()
                         if (completed && path.isNotEmpty()) {
                             file.localPath = path; file.downloading = false
                         }
-                        changed = true
+                        if (mainVisible && openFolderId == f.msgId) visibleChanged = true
                     }
                 }
             }
@@ -1119,17 +1132,11 @@ contactPrivates = tg.currentPrivates()
                 viewerItems.getOrNull(viewerIndex)?.fileId == fileId) {
                 showViewerImage()
             }
-            if (changed) {
-                // 只在相关页面可见时重建：联系人头像只刷联系人页，封面只刷聊天/发现，
-                // 下载进度只刷打开的文件夹。旧版不管在哪页每个文件回调都全量重建。
-                val relevant = tab == 0 || tab == 1 || tab == 2 ||
-                    openFolderId != null
-                if (relevant) {
-                    val now = System.currentTimeMillis()
-                    if (completed || now - lastFileRenderMs > 800) {
-                        lastFileRenderMs = now
-                        scheduleRender(if (completed) 500 else 150)
-                    }
+            if (visibleChanged) {
+                val now = System.currentTimeMillis()
+                if (completed || now - lastFileRenderMs > 800) {
+                    lastFileRenderMs = now
+                    scheduleRender(if (completed) 500 else 150)
                 }
             }
         }
@@ -1288,6 +1295,19 @@ contactPrivates = tg.currentPrivates()
     // ---------- 页面 ----------
     private fun render() {
         if (!::content.isInitialized) return
+        // 同页重建先等滚动停稳：滚动中 removeAllViews 全量重建气泡，
+        // 旧树摘掉、新树还没布局的那一帧与惯性滚动叠在一起，
+        // 就是滚动时气泡重叠闪烁。历史批次等 urgent 渲染不等。
+        if (!transitionRender && !renderUrgent && displayedPageKey != null &&
+            displayedPageKey == pageKey() &&
+            System.currentTimeMillis() - lastScrollMs < 220) {
+            if (!renderDeferred) {
+                renderDeferred = true
+                ui.postDelayed({ renderDeferred = false; render() }, 240)
+            }
+            return
+        }
+        renderUrgent = false
         if (!transitionRender && (pushAnimating ||
                 (swipeConsuming && swipeToTab != -1))) {
             if (!renderDeferred) {
@@ -1427,7 +1447,10 @@ contactPrivates = tg.currentPrivates()
         if (openChatId == null && !pushAnimating && ::chatRoot.isInitialized) {
             chatRoot.visibility = View.GONE
             chatRoot.translationX = 0f
-            if (::mainRoot.isInitialized) mainRoot.translationX = 0f
+            if (::mainRoot.isInitialized) {
+                mainRoot.visibility = View.VISIBLE
+                mainRoot.translationX = 0f
+            }
         }
         if (openThreadMsgId == null && !pushAnimating && ::threadRoot.isInitialized) {
             threadRoot.visibility = View.GONE
@@ -1469,7 +1492,16 @@ contactPrivates = tg.currentPrivates()
     }
 
     private fun clearSnapshot() {
-        snapshotView?.let { mainPager.removeView(it) }
+        // 截图层彻底清掉：不只清记住的那张，mainPager 里残留的截图
+        // ImageView 一并摘掉（动画被打断时残留层会盖在列表上重叠闪烁）。
+        // mainPager 正常子视图只有 mainPageScroll，其余 ImageView 都是截图。
+        snapshotView?.let { (it.parent as? android.view.ViewGroup)?.removeView(it) }
+        if (::mainPager.isInitialized) {
+            for (i in mainPager.childCount - 1 downTo 0) {
+                val child = mainPager.getChildAt(i)
+                if (child is ImageView) mainPager.removeViewAt(i)
+            }
+        }
         snapshotView = null
         try { snapshotBmp?.recycle() } catch (_: Throwable) {}
         snapshotBmp = null
@@ -1497,32 +1529,46 @@ contactPrivates = tg.currentPrivates()
 
     // 聊天单独页整页推入：聊天页从右推入、主页面向左推出（一页推着一页），
     // 主页面布局/滚动位置原样保留在底下，不因底栏高度变化重新布局。
-    private fun animateChatIn(onDone: () -> Unit) {
+    private fun animateChatIn(fromSwipe: Boolean = false, onDone: () -> Unit) {
         val w = rootView.width.toFloat()
         if (w <= 0) { onDone(); return }
         pushAnimating = true
+        val gen = ++pushGen
+        chatRoot.visibility = View.VISIBLE
+        mainRoot.visibility = View.VISIBLE
         chatRoot.setLayerType(View.LAYER_TYPE_HARDWARE, null)
         mainRoot.setLayerType(View.LAYER_TYPE_HARDWARE, null)
-        chatRoot.translationX = w
-        mainRoot.translationX = 0f
+        if (!fromSwipe) {
+            chatRoot.translationX = w
+            mainRoot.translationX = 0f
+        }
         mainRoot.animate().translationX(-w).setDuration(260)
             .setInterpolator(android.view.animation.DecelerateInterpolator()).start()
         chatRoot.animate().translationX(0f).setDuration(260)
             .setInterpolator(android.view.animation.DecelerateInterpolator())
             .withEndAction {
+                if (gen != pushGen) return@withEndAction
                 pushAnimating = false
                 chatRoot.setLayerType(View.LAYER_TYPE_NONE, null)
                 mainRoot.setLayerType(View.LAYER_TYPE_NONE, null)
+                // 落稳就藏掉底下的主页面：两整页常驻叠加、硬件层纹理
+                // 在滚动重建时互相透出，就是气泡重叠闪烁的来源之一。
+                mainRoot.visibility = View.GONE
+                mainRoot.translationX = 0f
                 onDone()
             }.start()
     }
 
     // 聊天页整页推出、主页面推回；动画结束才清状态并刷新主页面列表
     // （未读/预览变化），推挤中途不重建任何一页。
-    private fun animateChatOut(onDone: () -> Unit) {
+    private fun animateChatOut(fromSwipe: Boolean = false, onDone: () -> Unit) {
         val w = rootView.width.toFloat()
         if (w <= 0) { onDone(); return }
         pushAnimating = true
+        val gen = ++pushGen
+        // 主页面落稳时藏掉了，推出前先露出来并停在左外侧推回
+        mainRoot.visibility = View.VISIBLE
+        if (!fromSwipe) mainRoot.translationX = -w
         chatRoot.setLayerType(View.LAYER_TYPE_HARDWARE, null)
         mainRoot.setLayerType(View.LAYER_TYPE_HARDWARE, null)
         mainRoot.animate().translationX(0f).setDuration(260)
@@ -1530,6 +1576,7 @@ contactPrivates = tg.currentPrivates()
         chatRoot.animate().translationX(w).setDuration(260)
             .setInterpolator(android.view.animation.DecelerateInterpolator())
             .withEndAction {
+                if (gen != pushGen) return@withEndAction
                 pushAnimating = false
                 chatRoot.setLayerType(View.LAYER_TYPE_NONE, null)
                 mainRoot.setLayerType(View.LAYER_TYPE_NONE, null)
@@ -1549,7 +1596,10 @@ contactPrivates = tg.currentPrivates()
             chatRoot.visibility = View.GONE
             chatRoot.translationX = 0f
         }
-        if (::mainRoot.isInitialized) mainRoot.translationX = 0f
+        if (::mainRoot.isInitialized) {
+            mainRoot.visibility = View.VISIBLE
+            mainRoot.translationX = 0f
+        }
         clearChromeHold()
         render()
     }
@@ -1624,7 +1674,9 @@ contactPrivates = tg.currentPrivates()
         if (::chatRoot.isInitialized) {
             chatRoot.visibility = View.GONE; chatRoot.translationX = 0f
         }
-        if (::mainRoot.isInitialized) mainRoot.translationX = 0f
+        if (::mainRoot.isInitialized) {
+            mainRoot.visibility = View.VISIBLE; mainRoot.translationX = 0f
+        }
         contactsSection = null
         folderLimit = 30; contactLimit = 100; fileLimit = 60
         if (tab == 0) filterTag = null
@@ -1634,6 +1686,7 @@ contactPrivates = tg.currentPrivates()
     private fun animatePush(dir: Int, complete: Boolean, onDone: () -> Unit) {
         val w = mainPager.width.toFloat()
         pushAnimating = true
+        val gen = ++pushGen
         // 新页也走硬件层：ScrollView 里是整表/50 个气泡，不开层的话
         // 平移每一帧都重绘可见区全部气泡，就是推挤卡一下的主因。
         mainPageScroll.setLayerType(View.LAYER_TYPE_HARDWARE, null)
@@ -1647,6 +1700,7 @@ contactPrivates = tg.currentPrivates()
         mainPageScroll.animate().translationX(pageTarget).setDuration(260)
             .setInterpolator(android.view.animation.DecelerateInterpolator())
             .withEndAction {
+                if (gen != pushGen) return@withEndAction
                 // 先解除动画期 render 延后，再跑结束回调（里面可能 render）
                 pushAnimating = false
                 onDone()
@@ -1718,6 +1772,7 @@ contactPrivates = tg.currentPrivates()
                             // 评论页右滑返回：评论整页跟手，频道页从左推入
                             swipeThreadBack = true
                             swipeToTab = tab
+                            chatRoot.visibility = View.VISIBLE
                             threadRoot.setLayerType(View.LAYER_TYPE_HARDWARE, null)
                             chatRoot.setLayerType(View.LAYER_TYPE_HARDWARE, null)
                         } else if (swipeBack && openChatId != null) {
@@ -1726,6 +1781,7 @@ contactPrivates = tg.currentPrivates()
                             swipeChatBack = true
                             swipeToTab = tab
                             saveChatScroll()
+                            mainRoot.visibility = View.VISIBLE
                             chatRoot.setLayerType(View.LAYER_TYPE_HARDWARE, null)
                             mainRoot.setLayerType(View.LAYER_TYPE_HARDWARE, null)
                         } else if (swipeBack && takeSnapshot()) {
@@ -1789,8 +1845,8 @@ contactPrivates = tg.currentPrivates()
                         swipeThreadBack = false
                         swipeBack = false
                         swipeToTab = -1
-                        if (complete) animateThreadOut { finishExitThread() }
-                        else animateThreadIn { }
+                        if (complete) animateThreadOut(true) { finishExitThread() }
+                        else animateThreadIn(true) { }
                     } else if (swipeChatBack) {
                         swipeChatBack = false
                         swipeBack = false
@@ -1798,9 +1854,9 @@ contactPrivates = tg.currentPrivates()
                         if (complete) {
                             chatHoldAnchor = null; chatHoldBottom = false
                             chatHistoryLoading = false
-                            animateChatOut { finishExitChat() }
+                            animateChatOut(true) { finishExitChat() }
                         } else {
-                            animateChatIn { }
+                            animateChatIn(true) { }
                         }
                     } else if (swipeToTab != -1) {
                         val dir = swipeDir
@@ -1836,12 +1892,12 @@ contactPrivates = tg.currentPrivates()
                     swipeThreadBack = false
                     swipeBack = false
                     swipeToTab = -1
-                    animateThreadIn { }
+                    animateThreadIn(true) { }
                 } else if (swipeConsuming && swipeChatBack) {
                     swipeChatBack = false
                     swipeBack = false
                     swipeToTab = -1
-                    animateChatIn { }
+                    animateChatIn(true) { }
                 } else if (swipeConsuming && swipeToTab != -1) {
                     val dir = swipeDir
                     animatePush(dir, false) {
@@ -1989,7 +2045,9 @@ contactPrivates = tg.currentPrivates()
             if (::chatRoot.isInitialized) {
                 chatRoot.visibility = View.GONE; chatRoot.translationX = 0f
             }
-            if (::mainRoot.isInitialized) mainRoot.translationX = 0f
+            if (::mainRoot.isInitialized) {
+                mainRoot.visibility = View.VISIBLE; mainRoot.translationX = 0f
+            }
         }
         // 渲染目标页：开着评论只重建评论页，开着聊天只重建聊天页，
         // 底下页面内容/位置原样保留，互不重新布局。
@@ -1999,22 +2057,36 @@ contactPrivates = tg.currentPrivates()
             when {
                 targetThread -> {
                     content = threadContent; pageScroll = threadScroll; pager = threadPager
-                    if (chatRoot.visibility != View.VISIBLE) chatRoot.visibility = View.VISIBLE
+                    // 不在这里把频道页露出来：推挤期间由动画管它显隐，
+                    // 落稳后它藏在评论页底下；旧版每次 render 都设 VISIBLE，
+                    // 评论滚动重建时底下频道页跟着透出来重叠。
                     if (threadRoot.visibility != View.VISIBLE) threadRoot.visibility = View.VISIBLE
+                    if (::threadTitle.isInitialized) setTitleText(threadTitle, "评论")
+                    if (snapshotView != null && !pushAnimating) clearSnapshot()
                 }
                 targetChat -> {
                     content = chatContent; pageScroll = chatPageScroll; pager = chatPager
                     if (chatRoot.visibility != View.VISIBLE) chatRoot.visibility = View.VISIBLE
                     if (!pushAnimating) {
                         threadRoot.visibility = View.GONE; threadRoot.translationX = 0f
+                        // 聊天页已落稳时主页面藏在底下不参与绘制
+                        if (::mainRoot.isInitialized &&
+                            chatRoot.translationX == 0f) {
+                            mainRoot.visibility = View.GONE
+                            mainRoot.translationX = 0f
+                        }
                     }
+                    if (snapshotView != null && !pushAnimating) clearSnapshot()
                 }
                 else -> {
                     content = mainContent; pageScroll = mainPageScroll; pager = mainPager
                     if (!pushAnimating) {
                         chatRoot.visibility = View.GONE; chatRoot.translationX = 0f
                         threadRoot.visibility = View.GONE; threadRoot.translationX = 0f
-                        if (::mainRoot.isInitialized) mainRoot.translationX = 0f
+                        if (::mainRoot.isInitialized) {
+                            mainRoot.visibility = View.VISIBLE
+                            mainRoot.translationX = 0f
+                        }
                     }
                 }
             }
@@ -2840,6 +2912,13 @@ contactPrivates = tg.currentPrivates()
         if (::chatTitle.isInitialized) {
             setTitleText(chatTitle, openChatName)
         }
+        // 先停到右外侧再露面渲染：旧版先 VISIBLE+render（translationX=0），
+        // 聊天页整页盖在列表上画一帧，再被动画拉到右外侧推入，
+        // 进聊天就闪一下重叠。截图层残留也一并清掉。
+        clearSnapshot()
+        mainRoot.visibility = View.VISIBLE
+        mainRoot.translationX = 0f
+        chatRoot.translationX = rootView.width.toFloat()
         chatRoot.visibility = View.VISIBLE
         renderForTransition()
         animateChatIn {
@@ -2926,6 +3005,13 @@ contactPrivates = tg.currentPrivates()
         threadPendingNew = 0
         if (::threadTitle.isInitialized) setTitleText(threadTitle, "评论")
         if (::threadInputEdit.isInitialized) threadInputEdit.setText("")
+        // 同 enterChat：先停右外侧再露面。旧版评论页先整页盖住频道页
+        // 画一帧（标题「评论」+气泡底部「评论」入口同屏，就是标题重复），
+        // 再拉到右外侧推入，推挤中两页重叠闪。
+        clearSnapshot()
+        chatRoot.visibility = View.VISIBLE
+        chatRoot.translationX = 0f
+        threadRoot.translationX = rootView.width.toFloat()
         threadRoot.visibility = View.VISIBLE
         renderForTransition()
         animateThreadIn {
@@ -2934,30 +3020,43 @@ contactPrivates = tg.currentPrivates()
         }
     }
 
-    private fun animateThreadIn(onDone: () -> Unit) {
+    private fun animateThreadIn(fromSwipe: Boolean = false, onDone: () -> Unit) {
         val w = rootView.width.toFloat()
         if (w <= 0) { onDone(); return }
         pushAnimating = true
+        val gen = ++pushGen
+        threadRoot.visibility = View.VISIBLE
+        chatRoot.visibility = View.VISIBLE
         threadRoot.setLayerType(View.LAYER_TYPE_HARDWARE, null)
         chatRoot.setLayerType(View.LAYER_TYPE_HARDWARE, null)
-        if (threadRoot.translationX == 0f) threadRoot.translationX = w
+        if (!fromSwipe) {
+            threadRoot.translationX = w
+            chatRoot.translationX = 0f
+        }
         chatRoot.animate().translationX(-w).setDuration(260)
             .setInterpolator(android.view.animation.DecelerateInterpolator()).start()
         threadRoot.animate().translationX(0f).setDuration(260)
             .setInterpolator(android.view.animation.DecelerateInterpolator())
             .withEndAction {
+                if (gen != pushGen) return@withEndAction
                 pushAnimating = false
                 threadRoot.setLayerType(View.LAYER_TYPE_NONE, null)
                 chatRoot.setLayerType(View.LAYER_TYPE_NONE, null)
+                // 落稳藏掉底下的频道页，不再两整页叠着滚动重建互相透出；
+                // 原帖只在评论页里显示一份，不与频道页那份重叠。
+                chatRoot.visibility = View.GONE
                 chatRoot.translationX = 0f
                 onDone()
             }.start()
     }
 
-    private fun animateThreadOut(onDone: () -> Unit) {
+    private fun animateThreadOut(fromSwipe: Boolean = false, onDone: () -> Unit) {
         val w = rootView.width.toFloat()
         if (w <= 0) { onDone(); return }
         pushAnimating = true
+        val gen = ++pushGen
+        chatRoot.visibility = View.VISIBLE
+        if (!fromSwipe) chatRoot.translationX = -w
         threadRoot.setLayerType(View.LAYER_TYPE_HARDWARE, null)
         chatRoot.setLayerType(View.LAYER_TYPE_HARDWARE, null)
         chatRoot.animate().translationX(0f).setDuration(260)
@@ -2965,6 +3064,7 @@ contactPrivates = tg.currentPrivates()
         threadRoot.animate().translationX(w).setDuration(260)
             .setInterpolator(android.view.animation.DecelerateInterpolator())
             .withEndAction {
+                if (gen != pushGen) return@withEndAction
                 pushAnimating = false
                 threadRoot.setLayerType(View.LAYER_TYPE_NONE, null)
                 chatRoot.setLayerType(View.LAYER_TYPE_NONE, null)
@@ -2984,7 +3084,10 @@ contactPrivates = tg.currentPrivates()
             threadRoot.visibility = View.GONE
             threadRoot.translationX = 0f
         }
-        if (::chatRoot.isInitialized) chatRoot.translationX = 0f
+        if (::chatRoot.isInitialized) {
+            chatRoot.visibility = View.VISIBLE
+            chatRoot.translationX = 0f
+        }
         // 回到频道消息：停在进去前的位置（聊天页视图没被动过，
         // renderChatHistory 按锚点/底部状态恢复，不滚到别处）
         render()

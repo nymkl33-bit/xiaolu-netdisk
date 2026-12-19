@@ -75,6 +75,9 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
     private var openChatId: Long? = null
     private var openChatName: String = ""
     private var chatMsgs: List<ChatMsg> = emptyList()
+    // 每个会话上次加载的消息缓存（内存，封顶 8 个会话）：再进同一会话
+    // 直接用缓存渲染到锚点位置，不等历史分批回来、先露最新一条再跳锚点。
+    private val chatMsgCache = LinkedHashMap<Long, List<ChatMsg>>()
     private lateinit var chatInputBar: LinearLayout
     private lateinit var chatInputEdit: EditText
     private var chatInputChatId: Long? = null
@@ -720,6 +723,10 @@ contactPrivates = tg.currentPrivates()
             prevChatMsgCount = msgs.size
             prevFirstMsgId = msgs.firstOrNull()?.id ?: 0L
             chatMsgs = msgs
+            chatMsgCache[chatId] = msgs
+            while (chatMsgCache.size > 8) {
+                chatMsgCache.remove(chatMsgCache.keys.first())
+            }
             chatLoading = false
             if (loadComplete && msgs.isEmpty()) {
                 chatHoldAnchor = null; chatHoldBottom = false
@@ -2052,16 +2059,7 @@ contactPrivates = tg.currentPrivates()
                 if (e.chatId == TgClient.CHANNEL_ID) {
                     showFolders = true; render()
                 } else {
-                    openChatId = e.chatId
-                    openChatName = e.name.ifBlank { "未命名" }
-                    chatMsgs = emptyList(); chatLoading = true
-                    pendingNewMsgs = 0; prevChatMsgCount = 0; prevFirstMsgId = 0L
-                    pendingPrependAdjust = false; historyLoadedForChatId = null
-                    chatHistoryLoading = true
-                    chatHoldAnchor = null; chatHoldBottom = false
-                    scrollChatBottom = false
-                    render()
-                    tg.openChatHistory(e.chatId)
+                    enterChat(e.chatId, e.name)
                 }
             }
             content.addView(contactRow(
@@ -2093,6 +2091,28 @@ contactPrivates = tg.currentPrivates()
             })
     }
 
+    // 进单聊天页：有缓存直接渲染缓存并锚住上次位置；没缓存锚住底部。
+    // 锚点在点开这一刻就定好，首帧就停在该停的地方，不先露列表的
+    // scrollY 或最新一条、等历史批次到了再滚一下跳到锚点。
+    private fun enterChat(chatId: Long, name: String) {
+        openChatId = chatId
+        openChatName = name.ifBlank { "未命名" }
+        val cached = chatMsgCache[chatId] ?: emptyList()
+        chatMsgs = cached
+        chatLoading = cached.isEmpty()
+        pendingNewMsgs = 0
+        prevChatMsgCount = cached.size
+        prevFirstMsgId = cached.firstOrNull()?.id ?: 0L
+        pendingPrependAdjust = false; historyLoadedForChatId = null
+        chatHistoryLoading = true
+        chatHoldAnchor = chatAnchorOf(chatId)
+        chatHoldBottom = chatHoldAnchor == null
+        chatAtBottom = chatHoldBottom
+        scrollChatBottom = false
+        render()
+        tg.openChatHistory(chatId)
+    }
+
     // 点联系人看消息历史：气泡宽度跟消息内容走（自适应），时间居中在每条消息下面，
     // 图片/视频/文件/语音/贴纸等媒体能显示、下载、播放；底部输入框能发消息
     private fun renderChatHistory() {
@@ -2104,6 +2124,14 @@ contactPrivates = tg.currentPrivates()
             if (!chatLoading && !chatHistoryLoading) {
                 content.addView(emptyState(R.drawable.ic_chat, "暂无消息\n在下面输入框发第一条吧"))
             }
+            return
+        }
+        // 记住的锚点消息还没随历史批次到时先不露消息（无过渡文字，
+        // 直接进聊天页空白等一瞬）：先露最新几条、锚点到了再跳过去，
+        // 看着就是进聊天自动滚一下。锚点一到整页一次渲染停在原处。
+        val holdAnchor = chatHoldAnchor
+        if (chatHistoryLoading && holdAnchor != null &&
+            chatMsgs.none { it.id == holdAnchor.msgId }) {
             return
         }
         val fmt = java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.CHINA)
@@ -2121,9 +2149,11 @@ contactPrivates = tg.currentPrivates()
                 gravity = if (m.outgoing) Gravity.END else Gravity.START
                 layoutParams = LinearLayout.LayoutParams(-2, -2)
             }
-            if (!m.outgoing && m.senderName.isNotBlank()) {
+            if (!m.outgoing) {
+                // 名字还没查到时也占一行：名字后到再撑高气泡，
+                // 上方每条都变高，进聊天就一跳一跳。占位与有字同高。
                 bubbleCol.addView(text(
-                    m.senderName,
+                    m.senderName.ifBlank { " " },
                     com.google.android.material.R.style.TextAppearance_Material3_LabelMedium,
                     cOnSurfaceVariant
                 ).apply {
@@ -2436,7 +2466,8 @@ contactPrivates = tg.currentPrivates()
             "text" -> bubble.addView(bubbleText(m.text.ifBlank { "[消息]" }))
             "photo" -> {
                 bubble.addView(mediaImage(dp(240), dp(320), false))
-                if (m.localPath.isEmpty()) mediaMeta(stateLabel())
+                // 状态行常驻：下载完去掉这一行气泡变矮，视口跟着跳
+                mediaMeta(stateLabel())
                 captionView()
             }
             "video", "animation" -> {
@@ -2453,30 +2484,35 @@ contactPrivates = tg.currentPrivates()
                     .filter { it.isNotEmpty() }.joinToString(" · "))
             }
             "sticker" -> {
+                // 固定尺寸框：没下时 emoji 占位、下完换图，高度不变不跳
                 val path = m.localPath.ifEmpty { m.thumbPath }
                 val bmp = if (path.isNotEmpty()) decodeCover(path, 256, 256) else null
+                val (w, h) = mediaSize(dp(150), dp(150))
+                val frame = FrameLayout(this).apply {
+                    layoutParams = LinearLayout.LayoutParams(w, h)
+                    isClickable = true
+                    setOnClickListener { onChatMediaTap(m) }
+                }
                 if (bmp != null) {
-                    val (w, h) = mediaSize(dp(150), dp(150))
-                    bubble.addView(ImageView(this).apply {
+                    frame.addView(ImageView(this).apply {
                         setImageBitmap(bmp)
                         scaleType = ImageView.ScaleType.FIT_CENTER
-                        layoutParams = LinearLayout.LayoutParams(w, h)
-                        isClickable = true
-                        setOnClickListener { onChatMediaTap(m) }
+                        layoutParams = FrameLayout.LayoutParams(-1, -1)
                     })
                 } else {
                     // 动态贴纸（tgs/webm）解不了图，显示对应 emoji，点按下载
-                    bubble.addView(bubbleText(m.text.ifBlank { "[贴纸]" }, 56f).apply {
-                        isClickable = true
-                        setOnClickListener { onChatMediaTap(m) }
-                    })
-                    if (m.mimeType != "image/webp") bubble.addView(TextView(this).apply {
-                        text = "动态贴纸 · ${stateLabel()}"
-                        textSize = 12f
-                        setTextColor(cOnSurfaceVariant)
-                        layoutParams = LinearLayout.LayoutParams(-2, -2)
+                    frame.addView(bubbleText(m.text.ifBlank { "[贴纸]" }, 56f).apply {
+                        gravity = Gravity.CENTER
+                        layoutParams = FrameLayout.LayoutParams(-1, -1)
                     })
                 }
+                bubble.addView(frame)
+                if (m.mimeType != "image/webp") bubble.addView(TextView(this).apply {
+                    text = "动态贴纸 · ${stateLabel()}"
+                    textSize = 12f
+                    setTextColor(cOnSurfaceVariant)
+                    layoutParams = LinearLayout.LayoutParams(-2, -2)
+                })
             }
             "document" -> {
                 fileRow(R.drawable.ic_doc,
@@ -2625,16 +2661,7 @@ contactPrivates = tg.currentPrivates()
                 if (e.chatId == TgClient.CHANNEL_ID) {
                     tab = 0; contactsSection = null; openFolderId = null; showFolders = true; render()
                 } else {
-                    openChatId = e.chatId
-                    openChatName = e.name.ifBlank { "未命名" }
-                    chatMsgs = emptyList(); chatLoading = true
-                    pendingNewMsgs = 0; prevChatMsgCount = 0; prevFirstMsgId = 0L
-                    pendingPrependAdjust = false; historyLoadedForChatId = null
-                    chatHistoryLoading = true
-                    chatHoldAnchor = null; chatHoldBottom = false
-                    scrollChatBottom = false
-                    render()
-                    tg.openChatHistory(e.chatId)
+                    enterChat(e.chatId, e.name)
                 }
             }
             content.addView(contactRow(

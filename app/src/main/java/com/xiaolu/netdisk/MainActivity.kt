@@ -87,6 +87,12 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
     private var historyLoadedForChatId: Long? = null
     private var restoreScrollY: Int? = null
     private var preRenderScrollY = 0
+    // 每个页面单独记录滚动位置：聊天列表/联系人各分类/文件夹/发现/设置/单聊天
+    // 各记各的。比如从联系人列表进群聊，在群聊里怎么翻消息，
+    // 回到联系人列表还停在进去前的位置，不被消息页的滚动带偏。
+    private val pageScrollPos = mutableMapOf<String, Int>()
+    private var currentPageKey: String? = null
+    private lateinit var navWrap: LinearLayout
     private lateinit var jumpLatestBtn: FrameLayout
     private lateinit var jumpLatestBadge: TextView
     private var suppressNav = false
@@ -436,7 +442,8 @@ contactPrivates = tg.currentPrivates()
         }
         root.addView(chatInputBar)
         // 底部导航：Muse 悬浮胶囊白底，图标+文字，选中项灰色胶囊底
-        val navWrap = LinearLayout(this).apply {
+        // 单聊天页不显示导航胶囊，只留输入框（renderInternal 里切 visibility）
+        navWrap = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             // 不裁剪子视图：胶囊阴影和选中跳动动画不被切掉
             clipChildren = false
@@ -1165,7 +1172,43 @@ contactPrivates = tg.currentPrivates()
         pageScroll.translationX = clamped + swipeDir * w
     }
 
+    // 当前页面标识：每个页面（每个列表、每个单聊天、每个文件夹）各记各的滚动位置。
+    // 搜索词/分类标签不同算不同列表，互不串位置；清掉搜索回原列表原位置。
+    private fun pageKey(): String {
+        val open = folders.firstOrNull { it.msgId == openFolderId }
+        return when {
+            authState != "READY" && tab != 3 -> "login"
+            openChatId != null && (tab == 0 || tab == 1) -> "chat:$openChatId"
+            open != null && tab != 3 -> "folder:${open.msgId}"
+            tab == 0 && showFolders -> "folders:${filterTag ?: ""}:$searchQuery"
+            tab == 0 -> "chatList:$searchQuery"
+            tab == 1 && contactsSection == null -> "contacts:home"
+            tab == 1 -> "contacts:$contactsSection:$searchQuery"
+            tab == 2 -> "discover:$searchQuery"
+            else -> "settings"
+        }
+    }
+
+    private fun savePageScroll(key: String) {
+        if (!::pageScroll.isInitialized) return
+        val y = pageScroll.scrollY
+        pageScrollPos[key] = y
+        // 单聊天位置与 chatScrollPos 同步（进会话时靠它决定停原处还是拉最新）
+        if (key.startsWith("chat:")) {
+            key.removePrefix("chat:").toLongOrNull()?.let { chatScrollPos[it] = y }
+        }
+    }
+
     private fun renderInternal() {
+        // 切页先存旧页位置（此刻 ScrollView 里还是旧页内容，scrollY 就是旧页的），
+        // 建完新页再恢复新页自己记的位置。单聊天页的位置由消息页逻辑管
+        // （停原处/拉最新/下箭头），这里不插手，只负责离开时存好。
+        val newPageKey = pageKey()
+        val pageChanged = currentPageKey != null && currentPageKey != newPageKey
+        if (pageChanged) savePageScroll(currentPageKey!!)
+        val keepScrollY = if (!pageChanged && !newPageKey.startsWith("chat:") &&
+            ::pageScroll.isInitialized) pageScroll.scrollY else null
+        currentPageKey = newPageKey
         suppressNav = true
         val navTabOf = listOf(0, 1, 3, 2)
         val tabChanged = tab != prevNavTab
@@ -1212,10 +1255,16 @@ contactPrivates = tg.currentPrivates()
         if (openChatId != null && ::pageScroll.isInitialized) {
             preRenderScrollY = pageScroll.scrollY
         }
+        // 单聊天页不显示下面的导航胶囊，只留输入框；离开会话胶囊回来
+        val inChatPage = openChatId != null && (tab == 0 || tab == 1) &&
+            authState == "READY"
+        if (::navWrap.isInitialized) {
+            navWrap.visibility = if (inChatPage) View.GONE else View.VISIBLE
+        }
         if (::chatInputBar.isInitialized) {
-            val showInput = openChatId != null && (tab == 0 || tab == 1) &&
-                authState == "READY"
-            chatInputBar.visibility = if (showInput) View.VISIBLE else View.GONE
+            chatInputBar.visibility = if (inChatPage) View.VISIBLE else View.GONE
+            // 胶囊藏了，输入框自己留底部安全边距
+            chatInputBar.setPadding(dp(14), dp(8), dp(14), dp(14))
             if (chatInputChatId != openChatId) {
                 chatInputChatId = openChatId
                 chatInputEdit.setText("")
@@ -1225,17 +1274,29 @@ contactPrivates = tg.currentPrivates()
         content.removeAllViews()
         if (authState != "READY" && tab != 3) {
             renderLogin()
-            return
+        } else {
+            val open = folders.firstOrNull { it.msgId == openFolderId }
+            when {
+                openChatId != null && (tab == 0 || tab == 1) -> renderChatHistory()
+                open != null && tab != 3 -> renderFolderDetail(open)
+                tab == 0 && showFolders -> renderFolders()
+                tab == 0 -> renderChatList()
+                tab == 1 -> renderContacts()
+                tab == 2 -> renderDiscover()
+                else -> renderSettings()
+            }
         }
-        val open = folders.firstOrNull { it.msgId == openFolderId }
-        when {
-            openChatId != null && (tab == 0 || tab == 1) -> renderChatHistory()
-            open != null && tab != 3 -> renderFolderDetail(open)
-            tab == 0 && showFolders -> renderFolders()
-            tab == 0 -> renderChatList()
-            tab == 1 -> renderContacts()
-            tab == 2 -> renderDiscover()
-            else -> renderSettings()
+        // 恢复本页自己的位置：切页回来停在离开时的地方；
+        // 同页重建（头像/未读/同步回调）保持当前处不跳。单聊天页除外（见上）。
+        if (!newPageKey.startsWith("chat:") && ::pageScroll.isInitialized) {
+            val targetY = if (pageChanged) pageScrollPos[newPageKey] ?: 0
+                else keepScrollY ?: pageScroll.scrollY
+            pageScroll.post {
+                // post 执行时若已切到别的页，别把位置写到新页上
+                if (currentPageKey != newPageKey) return@post
+                val maxY = maxOf(0, content.height - pageScroll.height)
+                pageScroll.scrollTo(0, targetY.coerceIn(0, maxY))
+            }
         }
     }
 
@@ -1254,7 +1315,10 @@ contactPrivates = tg.currentPrivates()
 
     private fun saveChatScroll() {
         val id = openChatId ?: return
-        if (::pageScroll.isInitialized) chatScrollPos[id] = pageScroll.scrollY
+        if (::pageScroll.isInitialized) {
+            chatScrollPos[id] = pageScroll.scrollY
+            pageScrollPos["chat:$id"] = pageScroll.scrollY
+        }
         if (chatAtBottom) {
             chatMsgs.maxOfOrNull { it.id }?.let { chatLastSeenMsgId[id] = it }
         }

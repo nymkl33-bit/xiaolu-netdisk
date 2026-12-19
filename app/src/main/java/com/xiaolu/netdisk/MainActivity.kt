@@ -169,6 +169,20 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
     private var renderPending = false
     private var lastRenderMs = 0L
     private val requestedPhotos = mutableSetOf<Int>()
+    // 内置图片查看器：全屏覆盖层，缩放拖动、左右滑看同会话图片、保存/分享
+    private class ViewerItem(
+        val fileId: Int, val caption: String, val mime: String, val name: String,
+        val getPath: () -> String, val getThumb: () -> String,
+        val isDownloading: () -> Boolean, val startDownload: () -> Unit
+    )
+    private var viewerOverlay: FrameLayout? = null
+    private var viewerItems: List<ViewerItem> = emptyList()
+    private var viewerIndex = 0
+    private var viewerImg: ZoomImageView? = null
+    private var viewerCounter: TextView? = null
+    private var viewerCaption: TextView? = null
+    private var viewerTopBar: View? = null
+    private var viewerBmp: android.graphics.Bitmap? = null
 
     // 合并渲染 + 最小间隔：头像/缩略图/未读回调再密也至多约 0.7 秒全量重建一次。
     // 旧版每个文件下载完成都重建整页（50 个气泡重新解图、旧视图树与新树并存），
@@ -810,6 +824,11 @@ contactPrivates = tg.currentPrivates()
                     }
                 }
             }
+            // 查看器正看的这张原图下完了：把缩略图换成原图
+            if (viewerOverlay != null && completed && path.isNotEmpty() &&
+                viewerItems.getOrNull(viewerIndex)?.fileId == fileId) {
+                showViewerImage()
+            }
             if (changed) {
                 // 只在相关页面可见时重建：联系人头像只刷联系人页，封面只刷聊天/发现，
                 // 下载进度只刷打开的文件夹。旧版不管在哪页每个文件回调都全量重建。
@@ -1139,6 +1158,7 @@ contactPrivates = tg.currentPrivates()
     }
 
     private fun goBack(): Boolean {
+        if (viewerOverlay != null) { closePhotoViewer(); return true }
         if (pushAnimating) return true
         saveChatScroll()
         chatHoldAnchor = null; chatHoldBottom = false; chatHistoryLoading = false
@@ -1227,6 +1247,8 @@ contactPrivates = tg.currentPrivates()
     // 左右滑切换标签页：横向位移明显大于纵向才判定，判定后旧页截图+新页一起跟手推挤；
     // 松手过阈值完成推挤，否则两页一起滑回、恢复原标签。纵向滚动不受影响
     override fun dispatchTouchEvent(ev: android.view.MotionEvent): Boolean {
+        // 图片查看器打开时手势全归它（缩放/拖动/左右滑翻图），不触发翻页
+        if (viewerOverlay != null) return super.dispatchTouchEvent(ev)
         if (pushAnimating) return true
         when (ev.actionMasked) {
             android.view.MotionEvent.ACTION_DOWN -> {
@@ -1982,6 +2004,19 @@ contactPrivates = tg.currentPrivates()
     }
 
     private fun onFileTap(file: TgFile) {
+        // 文件夹里的图片也进内置查看器，左右滑看同文件夹图片
+        if (file.kind == "photo" && file.fileId != 0) {
+            val folder = folders.firstOrNull { it.msgId == openFolderId }
+            val photos = folder?.files?.filter { it.kind == "photo" && it.fileId != 0 }
+                ?: listOf(file)
+            openPhotoViewer(photos.map { p ->
+                ViewerItem(p.fileId, "", "image/jpeg", p.name,
+                    { p.localPath }, { "" }, { p.downloading },
+                    { if (!p.downloading && p.localPath.isEmpty()) {
+                        p.downloading = true; tg.download(p.fileId) } })
+            }, photos.indexOf(file).coerceAtLeast(0))
+            return
+        }
         when {
             file.kind == "text" || file.fileId == 0 ->
                 openLink("https://t.me/c/${-TgClient.DISCUSSION_ID - 1000000000000}/${file.msgId}")
@@ -2723,6 +2758,18 @@ contactPrivates = tg.currentPrivates()
 
     private fun onChatMediaTap(m: ChatMsg) {
         if (m.fileId == 0) return
+        // 图片进内置查看器：同会话所有图片左右滑翻，原图没下完先看缩略图自动下
+        if (m.kind == "photo") {
+            val photos = chatMsgs.filter { it.kind == "photo" && it.fileId != 0 }
+            openPhotoViewer(photos.map { p ->
+                ViewerItem(p.fileId, p.caption, p.mimeType.ifBlank { "image/jpeg" },
+                    p.fileName, { p.localPath }, { p.thumbPath },
+                    { p.downloading },
+                    { if (!p.downloading && p.localPath.isEmpty()) {
+                        p.downloading = true; tg.download(p.fileId) } })
+            }, photos.indexOf(m).coerceAtLeast(0))
+            return
+        }
         when {
             m.localPath.isNotEmpty() && File(m.localPath).exists() -> {
                 try {
@@ -2748,6 +2795,190 @@ contactPrivates = tg.currentPrivates()
                 tg.download(m.fileId)
                 render()
             }
+        }
+    }
+
+    // ---------- 内置图片查看器 ----------
+    // 点图片全屏查看：双指缩放、拖动、双击放大/还原，未放大时左右滑看
+    // 同会话（或同文件夹）图片，顶栏关闭/计数/保存/分享，点一下显隐顶栏。
+    private fun openPhotoViewer(items: List<ViewerItem>, index: Int) {
+        if (items.isEmpty()) return
+        closePhotoViewer()
+        viewerItems = items
+        viewerIndex = index.coerceIn(0, items.size - 1)
+        val overlay = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+            layoutParams = FrameLayout.LayoutParams(-1, -1)
+            isClickable = true
+        }
+        val img = ZoomImageView(this)
+        img.layoutParams = FrameLayout.LayoutParams(-1, -1)
+        img.onSwipe = { dir ->
+            val next = viewerIndex + dir
+            if (next in viewerItems.indices) {
+                viewerIndex = next
+                showViewerImage()
+            }
+        }
+        img.onTap = {
+            val show = viewerTopBar?.visibility != View.VISIBLE
+            viewerTopBar?.visibility = if (show) View.VISIBLE else View.GONE
+            viewerCaption?.visibility =
+                if (show && viewerCaption?.text?.isNotBlank() == true)
+                    View.VISIBLE else View.GONE
+        }
+        overlay.addView(img)
+        viewerImg = img
+        // 顶栏：关闭 + 计数 + 保存 + 分享，半透明黑底
+        val topBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(6), dp(10), dp(6), dp(10))
+            setBackgroundColor(Color.argb(140, 0, 0, 0))
+            layoutParams = FrameLayout.LayoutParams(-1, -2).apply {
+                gravity = Gravity.TOP
+            }
+        }
+        fun barBtn(res: Int, desc: String, onClick: () -> Unit) =
+            ImageButton(this).apply {
+                setImageResource(res)
+                contentDescription = desc
+                setColorFilter(Color.WHITE)
+                setBackgroundResource(android.R.drawable.list_selector_background)
+                layoutParams = LinearLayout.LayoutParams(dp(46), dp(46))
+                setOnClickListener { onClick() }
+            }
+        topBar.addView(barBtn(R.drawable.ic_close, "关闭") { closePhotoViewer() })
+        viewerCounter = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            textSize = 16f
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+        }
+        topBar.addView(viewerCounter)
+        topBar.addView(barBtn(R.drawable.ic_download, "保存") { saveViewerImage() })
+        topBar.addView(barBtn(R.drawable.ic_share, "分享") { shareViewerImage() })
+        overlay.addView(topBar)
+        viewerTopBar = topBar
+        viewerCaption = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            textSize = 15f
+            setPadding(dp(18), dp(12), dp(18), dp(18))
+            setBackgroundColor(Color.argb(140, 0, 0, 0))
+            layoutParams = FrameLayout.LayoutParams(-1, -2).apply {
+                gravity = Gravity.BOTTOM
+            }
+            visibility = View.GONE
+        }
+        overlay.addView(viewerCaption)
+        viewerOverlay = overlay
+        (window.decorView as android.view.ViewGroup).addView(overlay)
+        showViewerImage()
+    }
+
+    private fun closePhotoViewer() {
+        val overlay = viewerOverlay ?: return
+        (overlay.parent as? android.view.ViewGroup)?.removeView(overlay)
+        viewerOverlay = null
+        viewerImg = null; viewerCounter = null
+        viewerCaption = null; viewerTopBar = null
+        viewerItems = emptyList()
+        viewerBmp?.recycle(); viewerBmp = null
+    }
+
+    private fun showViewerImage() {
+        val item = viewerItems.getOrNull(viewerIndex) ?: return
+        val img = viewerImg ?: return
+        // 原图没下完先看缩略图，后台下原图，下完 onFile 回调换图
+        if (item.getPath().isEmpty()) item.startDownload()
+        val path = item.getPath().ifEmpty { item.getThumb() }
+        val bmp = if (path.isNotEmpty() && File(path).exists())
+            decodeViewerBitmap(path) else null
+        val old = viewerBmp
+        viewerBmp = bmp
+        img.setViewerBitmap(bmp)
+        if (old != null && old !== bmp) old.recycle()
+        viewerCounter?.text = "${viewerIndex + 1} / ${viewerItems.size}"
+        val state = if (item.getPath().isEmpty()) "原图下载中…" else ""
+        val cap = listOf(item.caption, state).filter { it.isNotBlank() }
+            .joinToString("\n")
+        viewerCaption?.text = cap
+        viewerCaption?.visibility =
+            if (cap.isNotBlank() && viewerTopBar?.visibility == View.VISIBLE)
+                View.VISIBLE else View.GONE
+    }
+
+    // 查看器解码：长边采样到 2048 内，ARGB 保证画质，单张封顶防爆内存
+    private fun decodeViewerBitmap(path: String): android.graphics.Bitmap? = try {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(path, bounds)
+        var sample = 1
+        while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= 1024)
+            sample *= 2
+        BitmapFactory.decodeFile(path, BitmapFactory.Options().apply {
+            inSampleSize = sample
+        })
+    } catch (_: OutOfMemoryError) {
+        coverCache.evictAll(); logMem("viewerOOM"); null
+    } catch (_: Throwable) { null }
+
+    private fun saveViewerImage() {
+        val item = viewerItems.getOrNull(viewerIndex) ?: return
+        val path = item.getPath()
+        if (path.isEmpty() || !File(path).exists()) {
+            toast("原图还没下载完，稍等再保存"); return
+        }
+        Thread {
+            val ok = try {
+                val name = item.name.ifBlank {
+                    "xiaolu_${System.currentTimeMillis()}.jpg"
+                }
+                if (android.os.Build.VERSION.SDK_INT >= 29) {
+                    val values = android.content.ContentValues().apply {
+                        put(android.provider.MediaStore.Images.Media.DISPLAY_NAME, name)
+                        put(android.provider.MediaStore.Images.Media.MIME_TYPE,
+                            item.mime.takeIf { it.contains("/") } ?: "image/jpeg")
+                        put(android.provider.MediaStore.Images.Media.RELATIVE_PATH,
+                            android.os.Environment.DIRECTORY_PICTURES + "/小鹿网盘")
+                        put(android.provider.MediaStore.Images.Media.IS_PENDING, 1)
+                    }
+                    val uri = contentResolver.insert(
+                        android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                        values) ?: throw IllegalStateException("insert null")
+                    contentResolver.openOutputStream(uri)?.use { out ->
+                        File(path).inputStream().use { it.copyTo(out) }
+                    } ?: throw IllegalStateException("stream null")
+                    values.clear()
+                    values.put(android.provider.MediaStore.Images.Media.IS_PENDING, 0)
+                    contentResolver.update(uri, values, null, null)
+                    true
+                } else {
+                    val dir = File(getExternalFilesDir(
+                        android.os.Environment.DIRECTORY_PICTURES), "小鹿网盘")
+                    dir.mkdirs()
+                    File(path).copyTo(File(dir, name), overwrite = true)
+                    true
+                }
+            } catch (_: Throwable) { false }
+            ui.post { toast(if (ok) "已保存到相册「小鹿网盘」" else "保存失败") }
+        }.start()
+    }
+
+    private fun shareViewerImage() {
+        val item = viewerItems.getOrNull(viewerIndex) ?: return
+        val path = item.getPath().ifEmpty { item.getThumb() }
+        if (path.isEmpty() || !File(path).exists()) {
+            toast("图片还没下载完，稍等再分享"); return
+        }
+        try {
+            val uri = XiaoluFileProvider.uriFor(File(path))
+            startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
+                type = item.mime.takeIf { it.contains("/") } ?: "image/*"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }, "分享图片"))
+        } catch (_: Exception) {
+            toast("分享失败")
         }
     }
 
@@ -3086,5 +3317,136 @@ contactPrivates = tg.currentPrivates()
                 ui.post { toast("下载失败：${e.message}") }
             }
         }.start()
+    }
+}
+
+// 查看器图片控件：矩阵缩放拖动。双指捏合缩放（1~5 倍）、放大后单指拖动、
+// 双击放大 2.5 倍/还原、未放大时左右滑翻图、单击显隐顶栏。
+private class ZoomImageView(context: Context) : ImageView(context) {
+    var onSwipe: ((Int) -> Unit)? = null
+    var onTap: (() -> Unit)? = null
+    private val matrix = android.graphics.Matrix()
+    private var bmpW = 0
+    private var bmpH = 0
+    private var fitScale = 1f
+    private var scale = 1f
+    private var tx = 0f
+    private var ty = 0f
+    private var lastX = 0f
+    private var lastY = 0f
+    private var downX = 0f
+    private var downY = 0f
+    private var dragging = false
+
+    init { scaleType = ScaleType.MATRIX }
+
+    fun setViewerBitmap(bmp: android.graphics.Bitmap?) {
+        setImageBitmap(bmp)
+        bmpW = bmp?.width ?: 0
+        bmpH = bmp?.height ?: 0
+        scale = 1f
+        fit()
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, ow: Int, oh: Int) {
+        super.onSizeChanged(w, h, ow, oh)
+        fit()
+    }
+
+    private fun fit() {
+        if (bmpW == 0 || width == 0) return
+        fitScale = minOf(width.toFloat() / bmpW, height.toFloat() / bmpH)
+        clamp()
+        applyMatrix()
+    }
+
+    private fun clamp() {
+        val dispW = bmpW * fitScale * scale
+        val dispH = bmpH * fitScale * scale
+        tx = if (dispW <= width) (width - dispW) / 2f
+             else tx.coerceIn(width - dispW, 0f)
+        ty = if (dispH <= height) (height - dispH) / 2f
+             else ty.coerceIn(height - dispH, 0f)
+    }
+
+    private fun applyMatrix() {
+        matrix.reset()
+        matrix.postScale(fitScale * scale, fitScale * scale)
+        matrix.postTranslate(tx, ty)
+        imageMatrix = matrix
+    }
+
+    private fun zoomTo(newScale: Float, focusX: Float, focusY: Float) {
+        val target = newScale.coerceIn(1f, 5f)
+        if (target == scale) return
+        // 以手指焦点为中心缩放：焦点下的图片点不动
+        val ratio = target / scale
+        tx = focusX - (focusX - tx) * ratio
+        ty = focusY - (focusY - ty) * ratio
+        scale = target
+        clamp(); applyMatrix()
+    }
+
+    private val scaleDetector = android.view.ScaleGestureDetector(context,
+        object : android.view.ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            override fun onScale(d: android.view.ScaleGestureDetector): Boolean {
+                zoomTo(scale * d.scaleFactor, d.focusX, d.focusY)
+                return true
+            }
+        })
+
+    private val gestureDetector = android.view.GestureDetector(context,
+        object : android.view.GestureDetector.SimpleOnGestureListener() {
+            override fun onDoubleTap(e: android.view.MotionEvent): Boolean {
+                if (scale > 1.05f) zoomTo(1f, e.x, e.y)
+                else zoomTo(2.5f, e.x, e.y)
+                return true
+            }
+            override fun onSingleTapConfirmed(e: android.view.MotionEvent): Boolean {
+                onTap?.invoke(); return true
+            }
+        })
+
+    override fun onTouchEvent(ev: android.view.MotionEvent): Boolean {
+        scaleDetector.onTouchEvent(ev)
+        gestureDetector.onTouchEvent(ev)
+        when (ev.actionMasked) {
+            android.view.MotionEvent.ACTION_DOWN -> {
+                lastX = ev.x; lastY = ev.y
+                downX = ev.x; downY = ev.y
+                dragging = false
+                parent?.requestDisallowInterceptTouchEvent(true)
+            }
+            android.view.MotionEvent.ACTION_MOVE -> {
+                if (ev.pointerCount == 1 && !scaleDetector.isInProgress) {
+                    val dx = ev.x - lastX
+                    val dy = ev.y - lastY
+                    if (scale > 1.05f) {
+                        // 放大状态单指拖动看图
+                        tx += dx; ty += dy
+                        clamp(); applyMatrix()
+                        dragging = true
+                    } else if (kotlin.math.abs(ev.x - downX) > width * 0.04f) {
+                        dragging = true
+                    }
+                }
+                lastX = ev.x; lastY = ev.y
+            }
+            android.view.MotionEvent.ACTION_UP,
+            android.view.MotionEvent.ACTION_CANCEL -> {
+                if (scale <= 1.05f && ev.actionMasked ==
+                    android.view.MotionEvent.ACTION_UP) {
+                    val dx = ev.x - downX
+                    val dy = ev.y - downY
+                    // 未放大左右滑翻图：横向明显大于纵向且过阈值
+                    if (kotlin.math.abs(dx) > width * 0.18f &&
+                        kotlin.math.abs(dx) > kotlin.math.abs(dy) * 1.5f) {
+                        onSwipe?.invoke(if (dx < 0) 1 else -1)
+                    }
+                }
+                if (scale < 1.05f && scale != 1f) zoomTo(1f, width / 2f, height / 2f)
+            }
+        }
+        return true
     }
 }

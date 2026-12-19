@@ -39,7 +39,10 @@ var localPath: String = "", var thumbPath: String = "",
 var size: Long = 0, var downloaded: Long = 0, var downloading: Boolean = false,
 var duration: Int = 0, var width: Int = 0, var height: Int = 0,
 var fileName: String = "", var mimeType: String = "",
-var sending: Boolean = false, var sendFailed: Boolean = false
+var sending: Boolean = false, var sendFailed: Boolean = false,
+// 发送者头像（气泡旁方形小圆角显示）
+var senderId: Long = 0, var senderIsChat: Boolean = false,
+var senderPhotoFileId: Int = 0, var senderPhotoPath: String = ""
 )
 
 data class Folder(
@@ -111,6 +114,11 @@ private val foldersById = linkedMapOf<Long, Folder>()
 @Volatile private var cachedBots: List<ContactEntry> = emptyList()
 @Volatile private var cachedPrivates: List<ContactEntry> = emptyList()
 private val senderNames = mutableMapOf<Long, String>()
+private val senderPhotos = mutableMapOf<Long, Pair<Int, String>>()
+private val senderFetchPending = mutableSetOf<Long>()
+@Volatile private var meUserId: Long = 0
+@Volatile private var mePhotoFileId: Int = 0
+@Volatile private var mePhotoPath: String = ""
 @Volatile private var openHistoryChatId: Long = 0
 private val historyMsgs = mutableListOf<ChatMsg>()
 @Volatile private var lastUnknownChatReloadMs = 0L
@@ -467,8 +475,14 @@ if (h.thumbFileId == f.id &&
 f.local?.isDownloadingCompleted == true && !f.local.path.isNullOrEmpty()) {
 h.thumbPath = f.local.path
 }
+if (h.senderPhotoFileId == f.id &&
+f.local?.isDownloadingCompleted == true && !f.local.path.isNullOrEmpty()) {
+h.senderPhotoPath = f.local.path
 }
 }
+}
+if (mePhotoFileId == f.id && f.local?.isDownloadingCompleted == true &&
+!f.local.path.isNullOrEmpty()) mePhotoPath = f.local.path
 cb.onFile(
 f.id, f.local?.path?: "", f.local?.downloadedSize?: 0,
 if (f.size > 0) f.size else f.expectedSize,
@@ -543,6 +557,10 @@ applySavedProxy()
 send(TdApi.GetMe()) { obj ->
 val u = obj as? TdApi.User
 if (u!= null) {
+meUserId = u.id
+mePhotoFileId = u.profilePhoto?.small?.id ?: 0
+mePhotoPath = localPathOf(u.profilePhoto?.small)
+if (mePhotoFileId != 0 && mePhotoPath.isEmpty()) download(mePhotoFileId, 8)
 meName = listOf(u.firstName, u.lastName)
 .filter {!it.isNullOrBlank()}.joinToString(" ")
 if (!u.usernames?.activeUsernames.isNullOrEmpty()) {
@@ -1004,6 +1022,10 @@ val list = synchronized(historyMsgs) { historyMsgs.toList() }
 var budget = 40
 for (h in list.asReversed()) {
 if (budget <= 0) break
+if (h.senderPhotoFileId != 0 && h.senderPhotoPath.isEmpty()) {
+download(h.senderPhotoFileId, 8); budget--
+}
+if (budget <= 0) break
 if (h.thumbFileId != 0 && h.thumbPath.isEmpty() && h.thumbFileId != h.fileId) {
 download(h.thumbFileId, 8); budget--
 }
@@ -1180,29 +1202,91 @@ else -> msg.kind = "other"
 }
 }
 
+// 发送者名字+头像：按 user/chat 去重拉一次，回来更新历史里该发送者的全部消息
+private fun applySenderInfo(id: Long, isChat: Boolean, name: String,
+fileId: Int, path: String, chatId: Long) {
+synchronized(senderNames) { if (name.isNotBlank()) senderNames[id] = name }
+synchronized(senderPhotos) { senderPhotos[id] = fileId to path }
+synchronized(historyMsgs) {
+for (h in historyMsgs) {
+if (h.senderId == id && h.senderIsChat == isChat && !h.outgoing) {
+if (name.isNotBlank() && h.senderName.isBlank()) h.senderName = name
+h.senderPhotoFileId = fileId
+if (path.isNotEmpty()) h.senderPhotoPath = path
+}
+}
+}
+if (fileId != 0 && path.isEmpty()) download(fileId, 8)
+if (openHistoryChatId == chatId) {
+cb.onChatHistory(chatId, synchronized(historyMsgs) { historyMsgs.toList() })
+}
+}
+
+private fun fetchSenderUser(userId: Long, chatId: Long) {
+synchronized(senderFetchPending) {
+if (!senderFetchPending.add(userId)) return
+}
+send(TdApi.GetUser(userId), { obj ->
+synchronized(senderFetchPending) { senderFetchPending.remove(userId) }
+val u = obj as? TdApi.User ?: return@send
+val name = listOf(u.firstName, u.lastName)
+.filter { !it.isNullOrBlank() }.joinToString(" ")
+applySenderInfo(userId, false, name,
+u.profilePhoto?.small?.id ?: 0, localPathOf(u.profilePhoto?.small), chatId)
+}, {
+synchronized(senderFetchPending) { senderFetchPending.remove(userId) }
+}, quietError = true)
+}
+
+private fun fetchSenderChat(senderChatId: Long, chatId: Long) {
+synchronized(senderFetchPending) {
+if (!senderFetchPending.add(senderChatId)) return
+}
+send(TdApi.GetChat(senderChatId), { obj ->
+synchronized(senderFetchPending) { senderFetchPending.remove(senderChatId) }
+val chat = obj as? TdApi.Chat ?: return@send
+applySenderInfo(senderChatId, true, chat.title ?: "",
+chat.photo?.small?.id ?: 0, localPathOf(chat.photo?.small), chatId)
+}, {
+synchronized(senderFetchPending) { senderFetchPending.remove(senderChatId) }
+}, quietError = true)
+}
+
 private fun toChatMsg(m: TdApi.Message): ChatMsg {
 val msg = ChatMsg(m.id, "", m.date, m.isOutgoing, m.authorSignature ?: "")
 msg.sending = m.sendingState is TdApi.MessageSendingStatePending
 msg.sendFailed = m.sendingState is TdApi.MessageSendingStateFailed
 fillContent(msg, m.content)
 val sender = m.senderId
-if (!m.isOutgoing && msg.senderName.isBlank() && sender is TdApi.MessageSenderUser) {
-val cached = synchronized(senderNames) { senderNames[sender.userId] }
-if (cached != null) msg.senderName = cached
-else send(TdApi.GetUser(sender.userId), { obj ->
-val u = obj as? TdApi.User
-if (u != null) {
-val name = listOf(u.firstName, u.lastName)
-.filter { !it.isNullOrBlank() }.joinToString(" ")
-synchronized(senderNames) { senderNames[sender.userId] = name }
-synchronized(historyMsgs) {
-for (h in historyMsgs) if (h.id == m.id) h.senderName = name
+when {
+m.isOutgoing -> {
+msg.senderId = meUserId
+msg.senderPhotoFileId = mePhotoFileId
+msg.senderPhotoPath = mePhotoPath
 }
-if (openHistoryChatId == m.chatId) {
-cb.onChatHistory(m.chatId, synchronized(historyMsgs) { historyMsgs.toList() })
+sender is TdApi.MessageSenderUser -> {
+msg.senderId = sender.userId
+val cachedName = synchronized(senderNames) { senderNames[sender.userId] }
+if (cachedName != null && msg.senderName.isBlank()) msg.senderName = cachedName
+val cachedPhoto = synchronized(senderPhotos) { senderPhotos[sender.userId] }
+if (cachedPhoto != null) {
+msg.senderPhotoFileId = cachedPhoto.first
+msg.senderPhotoPath = cachedPhoto.second
 }
+if (cachedName == null || cachedPhoto == null) fetchSenderUser(sender.userId, m.chatId)
 }
-}, {}, quietError = true)
+sender is TdApi.MessageSenderChat -> {
+msg.senderId = sender.chatId
+msg.senderIsChat = true
+val cachedName = synchronized(senderNames) { senderNames[sender.chatId] }
+if (cachedName != null && msg.senderName.isBlank()) msg.senderName = cachedName
+val cachedPhoto = synchronized(senderPhotos) { senderPhotos[sender.chatId] }
+if (cachedPhoto != null) {
+msg.senderPhotoFileId = cachedPhoto.first
+msg.senderPhotoPath = cachedPhoto.second
+}
+if (cachedName == null || cachedPhoto == null) fetchSenderChat(sender.chatId, m.chatId)
+}
 }
 return msg
 }

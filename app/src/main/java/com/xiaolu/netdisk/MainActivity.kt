@@ -77,6 +77,18 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
     private var chatInputChatId: Long? = null
     private var chatLoading = false
     private var scrollChatBottom = false
+    // 聊天窗口不强制拉最新：每个会话记住上次停的位置，下次进来还在哪；
+    // 不在底部时右下圆形下箭头按钮出现，带未读数角标，点它拉到最新
+    private val chatScrollPos = mutableMapOf<Long, Int>()
+    private val chatLastSeenMsgId = mutableMapOf<Long, Long>()
+    private var chatAtBottom = true
+    private var pendingNewMsgs = 0
+    private var prevChatMsgCount = 0
+    private var historyLoadedForChatId: Long? = null
+    private var restoreScrollY: Int? = null
+    private var preRenderScrollY = 0
+    private lateinit var jumpLatestBtn: FrameLayout
+    private lateinit var jumpLatestBadge: TextView
     private var suppressNav = false
     private var folders: List<Folder> = emptyList()
     private var tab = 0
@@ -308,6 +320,67 @@ contactPrivates = tg.currentPrivates()
             setBackgroundColor(color(android.R.attr.colorBackground, Color.WHITE))
         }
         pager.addView(pageScroll)
+        // 右下圆形下箭头：不在最新消息处时出现，未读数角标在右上角
+        jumpLatestBadge = TextView(this).apply {
+            textSize = 11f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            minWidth = dp(20); minHeight = dp(20)
+            setPadding(dp(5), 0, dp(5), 0)
+            background = android.graphics.drawable.GradientDrawable().apply {
+                cornerRadius = dp(10).toFloat()
+                setColor(Color.rgb(250, 81, 81))
+            }
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(-2, dp(20)).apply {
+                gravity = Gravity.TOP or Gravity.END
+            }
+        }
+        jumpLatestBtn = FrameLayout(this).apply {
+            visibility = View.GONE
+            elevation = dp(6).toFloat()
+            layoutParams = FrameLayout.LayoutParams(dp(56), dp(56)).apply {
+                gravity = Gravity.BOTTOM or Gravity.END
+                rightMargin = dp(16); bottomMargin = dp(16)
+            }
+            addView(ImageButton(this@MainActivity).apply {
+                setImageResource(R.drawable.ic_arrow_down)
+                contentDescription = "拉到最新消息"
+                imageTintList = ColorStateList.valueOf(cOnSurface)
+                setPadding(dp(13), dp(13), dp(13), dp(13))
+                background = android.graphics.drawable.GradientDrawable().apply {
+                    shape = android.graphics.drawable.GradientDrawable.OVAL
+                    setColor(cSurface)
+                    setStroke(maxOf(1, dp(1)), cOutlineVariant)
+                }
+                layoutParams = FrameLayout.LayoutParams(dp(50), dp(50)).apply {
+                    gravity = Gravity.BOTTOM or Gravity.START
+                }
+                setOnClickListener {
+                    pendingNewMsgs = 0
+                    chatAtBottom = true
+                    pageScroll.post {
+                        pageScroll.smoothScrollTo(0, content.height)
+                    }
+                    updateJumpLatestBtn()
+                }
+            })
+            addView(jumpLatestBadge)
+        }
+        pager.addView(jumpLatestBtn)
+        pageScroll.setOnScrollChangeListener { _, _, scrollY, _, _ ->
+            if (openChatId != null) {
+                val maxY = maxOf(0, content.height - pageScroll.height)
+                chatAtBottom = scrollY >= maxY - dp(48)
+                if (chatAtBottom) {
+                    if (pendingNewMsgs != 0) pendingNewMsgs = 0
+                    chatMsgs.maxOfOrNull { it.id }?.let { lastId ->
+                        openChatId?.let { chatLastSeenMsgId[it] = lastId }
+                    }
+                }
+                updateJumpLatestBtn()
+            }
+        }
         root.addView(pager)
         // 单聊天页输入框：放在底部导航胶囊上面，发送按钮在输入框里面右侧。
         // 输入框不在 content 里，消息刷新重建界面不会把正在打的字清掉。
@@ -536,9 +609,39 @@ contactPrivates = tg.currentPrivates()
     override fun onChatHistory(chatId: Long, msgs: List<ChatMsg>) {
         ui.post {
             if (openChatId != chatId) return@post
+            val initial = historyLoadedForChatId != chatId
+            if (initial) {
+                historyLoadedForChatId = chatId
+                val saved = chatScrollPos[chatId]
+                if (saved != null) {
+                    // 上次停哪这次还在哪，不强制拉最新；之后的新消息数进角标
+                    restoreScrollY = saved
+                    chatAtBottom = false
+                    val lastSeen = chatLastSeenMsgId[chatId] ?: 0L
+                    pendingNewMsgs = if (lastSeen > 0)
+                        msgs.count { it.id > lastSeen && !it.outgoing } else 0
+                } else {
+                    scrollChatBottom = true
+                    chatAtBottom = true
+                    pendingNewMsgs = 0
+                }
+            } else {
+                val delta = msgs.size - prevChatMsgCount
+                if (delta > 0) {
+                    val newOnes = msgs.takeLast(delta)
+                    if (chatAtBottom || newOnes.any { it.outgoing }) {
+                        // 在底部（或自己发的）才跟到最新
+                        scrollChatBottom = true
+                        pendingNewMsgs = 0
+                    } else {
+                        // 正在看旧消息：不打扰，角标计数，点下箭头再拉最新
+                        pendingNewMsgs += newOnes.count { !it.outgoing }
+                    }
+                }
+            }
+            prevChatMsgCount = msgs.size
             chatMsgs = msgs
             chatLoading = false
-            scrollChatBottom = true
             scheduleRender(100)
         }
     }
@@ -577,6 +680,9 @@ contactPrivates = tg.currentPrivates()
                 }
                 if (m.thumbFileId == fileId && completed && path.isNotEmpty()) {
                     m.thumbPath = path; changed = true
+                }
+                if (m.senderPhotoFileId == fileId && completed && path.isNotEmpty()) {
+                    m.senderPhotoPath = path; changed = true
                 }
             }
             for (e in contactPrivates + contactGroups + contactChannels + contactBots) {
@@ -865,6 +971,7 @@ contactPrivates = tg.currentPrivates()
     }
 
     private fun goBack(): Boolean {
+        saveChatScroll()
         val wasChat = openChatId
         if (!goBackStateOnly()) return false
         if (wasChat != null) {
@@ -876,6 +983,7 @@ contactPrivates = tg.currentPrivates()
     }
 
     private fun applyTabState(newTab: Int) {
+        saveChatScroll()
         tab = newTab
         openFolderId = null
         showFolders = false
@@ -930,8 +1038,12 @@ contactPrivates = tg.currentPrivates()
                 if (!swipeConsuming) {
                     val dx = ev.x - touchDownX
                     val dy = ev.y - touchDownY
-                    if (kotlin.math.abs(dx) > dp(24) &&
-                        kotlin.math.abs(dx) > kotlin.math.abs(dy) * 1.8f) {
+                    // 子层级（尤其单聊天页）右滑返回更灵敏：位移和横纵比门槛都放低
+                    val backCandidate = dx > 0 && inSublevel()
+                    val swipeThreshold = if (backCandidate) dp(16) else dp(24)
+                    val swipeRatio = if (backCandidate) 1.2f else 1.8f
+                    if (kotlin.math.abs(dx) > swipeThreshold &&
+                        kotlin.math.abs(dx) > kotlin.math.abs(dy) * swipeRatio) {
                         swipeConsuming = true
                         val cancel = android.view.MotionEvent.obtain(ev).apply {
                             action = android.view.MotionEvent.ACTION_CANCEL
@@ -945,6 +1057,7 @@ contactPrivates = tg.currentPrivates()
                         val idx = tabOrder.indexOf(tab)
                         val next = idx + swipeDir
                         if (swipeBack && takeSnapshot()) {
+                            saveChatScroll()
                             savedTab = tab
                             savedOpenFolderId = openFolderId
                             savedContactsSection = contactsSection
@@ -955,7 +1068,9 @@ contactPrivates = tg.currentPrivates()
                             swipeToTab = tab
                             goBackStateOnly()
                             render()
-                        } else if (!swipeBack && next in tabOrder.indices && takeSnapshot()) {
+                        } else if (!swipeBack && openChatId == null &&
+                            next in tabOrder.indices && takeSnapshot()) {
+                            // 单聊天页左滑不切标签，避免误滑离开会话；右滑返回上一级
                             savedTab = tab
                             savedOpenFolderId = openFolderId
                             savedContactsSection = contactsSection
@@ -983,7 +1098,7 @@ contactPrivates = tg.currentPrivates()
                     val dt = ev.eventTime - touchDownMs
                     val fling = dt < 300 && kotlin.math.abs(dx) > dp(36)
                     val complete = swipeToTab != -1 &&
-                        (kotlin.math.abs(dx) > dp(64) || fling) &&
+                        (kotlin.math.abs(dx) > dp(if (swipeBack) 48 else 64) || fling) &&
                         kotlin.math.abs(dx) > kotlin.math.abs(dy) * 1.5f
                     if (swipeToTab != -1) {
                         val dir = swipeDir
@@ -997,6 +1112,7 @@ contactPrivates = tg.currentPrivates()
                                 openChatId = savedOpenChatId
                                 openChatName = savedOpenChatName
                                 filterTag = savedFilterTag
+                                restoreScrollY = savedOpenChatId?.let { chatScrollPos[it] }
                                 render()
                             } else if (wasBack && savedOpenChatId != null) {
                                 tg.closeChatHistory(savedOpenChatId!!)
@@ -1023,6 +1139,7 @@ contactPrivates = tg.currentPrivates()
                         openChatId = savedOpenChatId
                         openChatName = savedOpenChatName
                         filterTag = savedFilterTag
+                        restoreScrollY = savedOpenChatId?.let { chatScrollPos[it] }
                         render()
                         swipeBack = false
                         swipeToTab = -1
@@ -1092,6 +1209,9 @@ contactPrivates = tg.currentPrivates()
             else -> "聊天"
         }
         suppressNav = false
+        if (openChatId != null && ::pageScroll.isInitialized) {
+            preRenderScrollY = pageScroll.scrollY
+        }
         if (::chatInputBar.isInitialized) {
             val showInput = openChatId != null && (tab == 0 || tab == 1) &&
                 authState == "READY"
@@ -1101,6 +1221,7 @@ contactPrivates = tg.currentPrivates()
                 chatInputEdit.setText("")
             }
         }
+        updateJumpLatestBtn()
         content.removeAllViews()
         if (authState != "READY" && tab != 3) {
             renderLogin()
@@ -1115,6 +1236,27 @@ contactPrivates = tg.currentPrivates()
             tab == 1 -> renderContacts()
             tab == 2 -> renderDiscover()
             else -> renderSettings()
+        }
+    }
+
+    private fun updateJumpLatestBtn() {
+        if (!::jumpLatestBtn.isInitialized) return
+        val show = openChatId != null && (tab == 0 || tab == 1) &&
+            authState == "READY" && (!chatAtBottom || pendingNewMsgs > 0)
+        jumpLatestBtn.visibility = if (show) View.VISIBLE else View.GONE
+        if (pendingNewMsgs > 0) {
+            jumpLatestBadge.text = if (pendingNewMsgs > 99) "99+" else pendingNewMsgs.toString()
+            jumpLatestBadge.visibility = View.VISIBLE
+        } else {
+            jumpLatestBadge.visibility = View.GONE
+        }
+    }
+
+    private fun saveChatScroll() {
+        val id = openChatId ?: return
+        if (::pageScroll.isInitialized) chatScrollPos[id] = pageScroll.scrollY
+        if (chatAtBottom) {
+            chatMsgs.maxOfOrNull { it.id }?.let { chatLastSeenMsgId[id] = it }
         }
     }
 
@@ -1625,6 +1767,7 @@ contactPrivates = tg.currentPrivates()
                     openChatId = e.chatId
                     openChatName = e.name.ifBlank { "未命名" }
                     chatMsgs = emptyList(); chatLoading = true
+                    pendingNewMsgs = 0; prevChatMsgCount = 0
                     render()
                     tg.openChatHistory(e.chatId)
                 }
@@ -1672,14 +1815,20 @@ contactPrivates = tg.currentPrivates()
         }
         val fmt = java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.CHINA)
         for (m in chatMsgs) {
+            // 气泡旁发送者头像：方形小圆角，自己在右、对方在左
             val bubbleRow = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
+                orientation = LinearLayout.HORIZONTAL
                 gravity = if (m.outgoing) Gravity.END else Gravity.START
                 setPadding(dp(16), dp(3), dp(16), dp(1))
                 layoutParams = LinearLayout.LayoutParams(-1, -2)
             }
+            val bubbleCol = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = if (m.outgoing) Gravity.END else Gravity.START
+                layoutParams = LinearLayout.LayoutParams(-2, -2)
+            }
             if (!m.outgoing && m.senderName.isNotBlank()) {
-                bubbleRow.addView(text(
+                bubbleCol.addView(text(
                     m.senderName,
                     com.google.android.material.R.style.TextAppearance_Material3_LabelMedium,
                     cOnSurfaceVariant
@@ -1688,7 +1837,20 @@ contactPrivates = tg.currentPrivates()
                     layoutParams = LinearLayout.LayoutParams(-2, -2)
                 })
             }
-            bubbleRow.addView(chatBubble(m))
+            bubbleCol.addView(chatBubble(m))
+            val avatar = squareAvatar(m.senderPhotoPath, R.drawable.ic_contacts, 36)
+            val spacer = View(this).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(8), dp(1))
+            }
+            if (m.outgoing) {
+                bubbleRow.addView(bubbleCol)
+                bubbleRow.addView(spacer)
+                bubbleRow.addView(avatar)
+            } else {
+                bubbleRow.addView(avatar)
+                bubbleRow.addView(spacer)
+                bubbleRow.addView(bubbleCol)
+            }
             content.addView(bubbleRow)
             // 时间居中，放在每条消息下面
             val timeLabel = fmt.format(java.util.Date(m.date * 1000L)) + when {
@@ -1706,15 +1868,46 @@ contactPrivates = tg.currentPrivates()
                 layoutParams = LinearLayout.LayoutParams(-1, -2)
             })
         }
-        if (scrollChatBottom) {
-            scrollChatBottom = false
-            pageScroll.post { pageScroll.fullScroll(View.FOCUS_DOWN) }
+        when {
+            scrollChatBottom -> {
+                scrollChatBottom = false
+                pageScroll.post {
+                    pageScroll.fullScroll(View.FOCUS_DOWN)
+                    chatAtBottom = true
+                    pendingNewMsgs = 0
+                    chatMsgs.maxOfOrNull { it.id }?.let { lastId ->
+                        openChatId?.let { chatLastSeenMsgId[it] = lastId }
+                    }
+                    updateJumpLatestBtn()
+                }
+            }
+            restoreScrollY != null -> {
+                val y = restoreScrollY!!
+                restoreScrollY = null
+                pageScroll.post {
+                    val maxY = maxOf(0, content.height - pageScroll.height)
+                    pageScroll.scrollTo(0, y.coerceIn(0, maxY))
+                    chatAtBottom = pageScroll.scrollY >= maxY - dp(48)
+                    if (chatAtBottom) pendingNewMsgs = 0
+                    updateJumpLatestBtn()
+                }
+            }
+            else -> {
+                // 界面重建（头像/媒体下载回调）保持当前阅读位置，不跳
+                val y = preRenderScrollY
+                pageScroll.post {
+                    val maxY = maxOf(0, content.height - pageScroll.height)
+                    if (y in 1..maxY) pageScroll.scrollTo(0, y)
+                    updateJumpLatestBtn()
+                }
+            }
         }
+        updateJumpLatestBtn()
     }
 
     // 气泡：宽度自适应内容（wrap_content，上限屏宽 78%），不撑满整行
     private fun chatBubble(m: ChatMsg): View {
-        val maxBubbleW = (resources.displayMetrics.widthPixels * 0.78f).toInt()
+        val maxBubbleW = (resources.displayMetrics.widthPixels * 0.72f).toInt()
         val noBubble = m.kind == "sticker" || m.kind == "emoji"
         val bubble = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -2055,6 +2248,7 @@ contactPrivates = tg.currentPrivates()
                     openChatId = e.chatId
                     openChatName = e.name.ifBlank { "未命名" }
                     chatMsgs = emptyList(); chatLoading = true
+                    pendingNewMsgs = 0; prevChatMsgCount = 0
                     render()
                     tg.openChatHistory(e.chatId)
                 }

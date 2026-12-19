@@ -108,6 +108,12 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
     // displayedPageKey 是 ScrollView 里此刻真正显示的那一页；
     // 存位置、延迟滚动都必须与它对上，否则一律作废，绝不写到别的页上。
     private val pageScrollPos = mutableMapOf<String, Int>()
+    // 列表位置也用锚点记（顶部那一行的 id + 偏移），不用裸 scrollY：
+    // 进会话标已读/新消息会让聊天列表重排，裸 scrollY 回来就落在别的会话上，
+    // 看着就是位置乱跳；锚住进去前顶部那个会话，回来还停在它那儿。
+    private data class PageAnchor(val id: Long, val offset: Int)
+    private val pageAnchors = mutableMapOf<String, PageAnchor>()
+    private var preRenderAnchor: ChatAnchor? = null
     private var currentPageKey: String? = null
     private var displayedPageKey: String? = null
     private var scrollGen = 0
@@ -140,13 +146,18 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
     private var contactLimit = 40
     private var fileLimit = 60
     private var renderPending = false
+    private var lastRenderMs = 0L
     private val requestedPhotos = mutableSetOf<Int>()
 
-    // 合并渲染：头像/封面/进度回调再密也只重建一次界面（旧版每个回调全量重建，内存 churn）
-    private fun scheduleRender(delayMs: Long = 400) {
+    // 合并渲染 + 最小间隔：头像/缩略图/未读回调再密也至多约 0.7 秒全量重建一次。
+    // 旧版每个文件下载完成都重建整页（50 个气泡重新解图、旧视图树与新树并存），
+    // 进出会话几回堆就涨满、GC 跟不上。历史批次是用户正等的内容，走 urgent 不限速。
+    private fun scheduleRender(delayMs: Long = 400, urgent: Boolean = false) {
         if (renderPending) return
         renderPending = true
-        ui.postDelayed({ renderPending = false; render() }, delayMs)
+        val wait = if (urgent) delayMs else maxOf(
+            delayMs, lastRenderMs + 700 - System.currentTimeMillis())
+        ui.postDelayed({ renderPending = false; render() }, wait)
     }
 
     private fun memSnapshot(): String {
@@ -174,7 +185,7 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
     // 按显示尺寸采样解码 + LruCache。旧版头像也按封面 252x336 解、方图采样条件
     // 两个维度都要够导致 640 方图整张进内存（单张近 1MB），联系人一多就爆。
     private fun decodeCover(path: String, reqW: Int = 168, reqH: Int = 224): android.graphics.Bitmap? {
-        val key = "$path@$reqW"
+        val key = "$path@${reqW}x$reqH"
         coverCache.get(key)?.let { return it }
         return try {
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -186,7 +197,8 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
                 inSampleSize = sample
                 inPreferredConfig = android.graphics.Bitmap.Config.RGB_565
             })
-            if (bmp != null) coverCache.put(key, bmp)
+            // 大图不进缓存：一张就挤掉全部头像，之后每轮重建都要重解头像
+            if (bmp != null && bmp.byteCount <= 512 * 1024) coverCache.put(key, bmp)
             bmp
         } catch (_: OutOfMemoryError) {
             coverCache.evictAll(); logMem("decodeOOM"); null
@@ -709,7 +721,7 @@ contactPrivates = tg.currentPrivates()
             if (loadComplete && msgs.isEmpty()) {
                 chatHoldAnchor = null; chatHoldBottom = false
             }
-            scheduleRender(100)
+            scheduleRender(60, urgent = true)
         }
     }
 
@@ -780,7 +792,7 @@ contactPrivates = tg.currentPrivates()
                     val now = System.currentTimeMillis()
                     if (completed || now - lastFileRenderMs > 800) {
                         lastFileRenderMs = now
-                        scheduleRender(if (completed) 300 else 100)
+                        scheduleRender(if (completed) 500 else 150)
                     }
                 }
             }
@@ -994,10 +1006,15 @@ contactPrivates = tg.currentPrivates()
         if (!::pager.isInitialized) return false
         val w = pager.width; val h = pager.height
         if (w <= 0 || h <= 0) return false
+        // 上一张截图还没清（动画被打断）先回收，别让全屏 Bitmap 一张张累积
+        clearSnapshot()
         return try {
+            // 半分辨率截图：推挤动画一闪而过看不出差别，内存只有全屏的 1/4
+            // （全屏 RGB_565 约 5MB，进出会话反复滑就是反复分配大块）
             val bmp = android.graphics.Bitmap.createBitmap(
-                w, h, android.graphics.Bitmap.Config.RGB_565)
+                maxOf(1, w / 2), maxOf(1, h / 2), android.graphics.Bitmap.Config.RGB_565)
             val canvas = android.graphics.Canvas(bmp)
+            canvas.scale(0.5f, 0.5f)
             canvas.drawColor(color(android.R.attr.colorBackground, Color.WHITE))
             pageScroll.draw(canvas)
             val img = ImageView(this).apply {
@@ -1058,6 +1075,7 @@ contactPrivates = tg.currentPrivates()
         showFolders = false
         openChatId?.let { tg.closeChatHistory(it) }
         openChatId = null
+        chatMsgs = emptyList()
         contactsSection = null
         folderLimit = 30; contactLimit = 40; fileLimit = 60
         if (tab == 0) filterTag = null
@@ -1081,6 +1099,7 @@ contactPrivates = tg.currentPrivates()
     // 切标签（胶囊点击）：推挤过渡
     private fun switchTab(newTab: Int, slideDir: Int = 0) {
         if (pushAnimating) return
+        currentPageKey?.let { savePageScroll(it) }
         if (newTab == tab && openFolderId == null && contactsSection == null && openChatId == null && !showFolders) return
         if (slideDir == 0 || !takeSnapshot()) {
             applyTabState(newTab); render(); return
@@ -1134,6 +1153,7 @@ contactPrivates = tg.currentPrivates()
                         val next = idx + swipeDir
                         if (swipeBack && takeSnapshot()) {
                             saveChatScroll()
+                            currentPageKey?.let { savePageScroll(it) }
                             savedTab = tab
                             savedOpenFolderId = openFolderId
                             savedContactsSection = contactsSection
@@ -1154,6 +1174,7 @@ contactPrivates = tg.currentPrivates()
                             savedOpenChatId = openChatId
                             savedOpenChatName = openChatName
                             savedFilterTag = filterTag
+                            currentPageKey?.let { savePageScroll(it) }
                             swipeToTab = tabOrder[next]
                             applyTabState(swipeToTab)
                             render()
@@ -1267,22 +1288,60 @@ contactPrivates = tg.currentPrivates()
         if (displayedPageKey != key) return
         val y = pageScroll.scrollY
         pageScrollPos[key] = y
+        if (::content.isInitialized) {
+            for (i in 0 until content.childCount) {
+                val child = content.getChildAt(i)
+                val id = child.tag as? Long ?: continue
+                if (child.bottom > y) {
+                    pageAnchors[key] = PageAnchor(id, child.top - y); break
+                }
+            }
+        }
         if (key.startsWith("chat:")) {
             key.removePrefix("chat:").toLongOrNull()?.let { chatScrollPos[it] = y }
         }
     }
 
+    // 等 content 完成一次布局再执行（高度/行位置才是新页的真值）
+    private fun doAfterLayout(block: () -> Unit) {
+        if (!::content.isInitialized) { block(); return }
+        val obs = content.viewTreeObserver
+        if (!obs.isAlive) { pageScroll.post { block() }; return }
+        obs.addOnGlobalLayoutListener(object :
+            android.view.ViewTreeObserver.OnGlobalLayoutListener {
+            override fun onGlobalLayout() {
+                val o = content.viewTreeObserver
+                if (o.isAlive) o.removeOnGlobalLayoutListener(this)
+                block()
+            }
+        })
+        content.requestLayout()
+    }
+
+    // 重建前释放旧视图树的图片引用：旧树与新树并存期间 Bitmap 不被两边同时钉住
+    private fun releaseViewTree(v: View) {
+        if (v is ImageView) v.setImageDrawable(null)
+        if (v is android.view.ViewGroup) {
+            for (i in 0 until v.childCount) releaseViewTree(v.getChildAt(i))
+        }
+    }
+
     private fun renderInternal() {
+        lastRenderMs = System.currentTimeMillis()
         // 切页先存旧页位置（此刻 ScrollView 里还是旧页内容，scrollY 就是旧页的），
         // 建完新页再恢复新页自己记的位置。单聊天页的位置由消息页逻辑管
         // （停原处/拉最新/下箭头），这里不插手，只负责离开时存好。
         val newPageKey = pageKey()
         val pageChanged = currentPageKey != null && currentPageKey != newPageKey
         if (pageChanged) {
-            // 先存旧页位置（此刻显示的还是旧页），再作废旧页所有延迟滚动
-            // 和滚动动画：聊天页排队的滚到底/平滑滚动若在返回列表后才执行，
-            // 会把上一级列表带跑，之后还会被存成列表的位置。
-            savePageScroll(currentPageKey!!)
+            // 推挤/滑动进行中不存位置：此刻 scrollY 可能是恢复到一半的中间值，
+            // 存下去就把上一级记住的位置覆盖坏（滑动取消回来位置乱跳的根源）。
+            // 真正离开前已在 switchTab/滑动判定处显式存过。
+            if (!swipeConsuming && !pushAnimating) {
+                savePageScroll(currentPageKey!!)
+            }
+            // 再作废旧页所有延迟滚动和滚动动画：聊天页排队的滚到底/平滑滚动
+            // 若在返回列表后才执行，会把上一级列表带跑。
             scrollGen++
             if (::pageScroll.isInitialized) {
                 // scrollTo 会终止正在进行的平滑滚动/惯性滚动（旧页的动画
@@ -1344,7 +1403,10 @@ contactPrivates = tg.currentPrivates()
         if (preRenderValid) {
             preRenderScrollY = pageScroll.scrollY
             preRenderContentHeight = content.height
-        }
+            // 同页重建也锚住当前消息：头像/发送者名加载会改变上方气泡高度，
+            // 裸 scrollY 恢复就会上下跳，锚点恢复不动。
+            preRenderAnchor = openChatId?.let { currentChatAnchor(it) }
+        } else preRenderAnchor = null
         // 单聊天页不显示下面的导航胶囊，只留输入框；离开会话胶囊回来
         val inChatPage = openChatId != null && (tab == 0 || tab == 1) &&
             authState == "READY"
@@ -1361,6 +1423,7 @@ contactPrivates = tg.currentPrivates()
             }
         }
         updateJumpLatestBtn()
+        releaseViewTree(content)
         content.removeAllViews()
         displayedPageKey = newPageKey
         if (authState != "READY" && tab != 3) {
@@ -1379,15 +1442,26 @@ contactPrivates = tg.currentPrivates()
         }
         // 恢复本页自己的位置：切页回来停在离开时的地方；
         // 同页重建（头像/未读/同步回调）保持当前处不跳。单聊天页除外（见上）。
+        // 必须等新内容布局完再算：旧版用 post，执行时 content.height 还是旧页的，
+        // maxY 算错把位置钳到别处，进出会话位置就乱跳。
         if (!newPageKey.startsWith("chat:") && ::pageScroll.isInitialized) {
             val targetY = if (pageChanged) pageScrollPos[newPageKey] ?: 0
                 else keepScrollY ?: pageScroll.scrollY
+            val anchor = if (pageChanged) pageAnchors[newPageKey] else null
             val gen = scrollGen
-            pageScroll.post {
-                // post 执行时若已切到别的页，别把位置写到新页上
-                if (gen != scrollGen || displayedPageKey != newPageKey) return@post
+            doAfterLayout {
+                if (gen != scrollGen || displayedPageKey != newPageKey) return@doAfterLayout
                 val maxY = maxOf(0, content.height - pageScroll.height)
-                pageScroll.scrollTo(0, targetY.coerceIn(0, maxY))
+                var y = targetY
+                if (anchor != null) {
+                    for (i in 0 until content.childCount) {
+                        val child = content.getChildAt(i)
+                        if ((child.tag as? Long) == anchor.id) {
+                            y = child.top - anchor.offset; break
+                        }
+                    }
+                }
+                pageScroll.scrollTo(0, y.coerceIn(0, maxY))
             }
         }
     }
@@ -1460,6 +1534,13 @@ contactPrivates = tg.currentPrivates()
     override fun onPause() {
         super.onPause()
         saveChatScroll()
+    }
+
+    override fun onDestroy() {
+        clearSnapshot()
+        coverCache.evictAll()
+        ui.removeCallbacksAndMessages(null)
+        super.onDestroy()
     }
 
     private fun sendChatText() {
@@ -1577,7 +1658,7 @@ contactPrivates = tg.currentPrivates()
             tg.loadFiles(f)
             render()
         }
-        val cardView = rowCard(open)
+        val cardView = rowCard(open).apply { tag = f.msgId }
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
             // 微信列表边距：左 16、上下 10、右 16
@@ -1656,7 +1737,7 @@ contactPrivates = tg.currentPrivates()
     }
 
     private fun fileCard(idx: Int, file: TgFile): View {
-        val cardView = rowCard { onFileTap(file) }
+        val cardView = rowCard { onFileTap(file) }.apply { tag = file.msgId }
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(10), dp(12), dp(10))
@@ -1834,9 +1915,10 @@ contactPrivates = tg.currentPrivates()
         muted: Boolean = false,
         timeText: String = "",
         onLongClick: (() -> Unit)? = null,
+        rowTag: Long? = null,
         onClick: () -> Unit
     ): View {
-        val cardView = rowCard(onClick)
+        val cardView = rowCard(onClick).apply { if (rowTag != null) tag = rowTag }
         if (onLongClick != null) {
             cardView.isLongClickable = true
             cardView.setOnLongClickListener { onLongClick(); true }
@@ -1952,6 +2034,7 @@ contactPrivates = tg.currentPrivates()
         }
         var avatarRequests = 0
         for (e in shown.take(contactLimit)) {
+            if (requestedPhotos.size > 800) requestedPhotos.clear()
             if (e.photoPath.isEmpty() && e.photoFileId != 0 &&
                 requestedPhotos.add(e.photoFileId) && avatarRequests < 20) {
                 avatarRequests++
@@ -1985,7 +2068,7 @@ contactPrivates = tg.currentPrivates()
                 },
                 e.photoPath, icon,
                 unread = e.unreadCount, muted = e.muted,
-                timeText = fmtChatTime(e.lastMsgDate),
+                timeText = fmtChatTime(e.lastMsgDate), rowTag = e.chatId,
                 onLongClick = {
                     androidx.appcompat.app.AlertDialog.Builder(this)
                         .setTitle(e.name.ifBlank { "未命名" })
@@ -2089,9 +2172,11 @@ contactPrivates = tg.currentPrivates()
         val gen = scrollGen
         val key = "chat:$chatId"
         fun postScroll(block: () -> Unit) {
-            pageScroll.post {
+            // 等布局完再滚：post 时 content.height/行 top 还是旧的，
+            // 锚点位置算错、被 maxY 钳偏，看着就是进会话乱滚一截。
+            doAfterLayout {
                 if (gen != scrollGen || displayedPageKey != key ||
-                    openChatId != chatId) return@post
+                    openChatId != chatId) return@doAfterLayout
                 block()
             }
         }
@@ -2181,11 +2266,21 @@ contactPrivates = tg.currentPrivates()
                 }
             }
             preRenderValid -> {
-                // 界面重建（头像/媒体下载回调）保持当前阅读位置，不跳
+                // 界面重建（头像/媒体下载回调）锚住当前消息保持阅读位置，不跳
                 val y = preRenderScrollY
+                val anchor = preRenderAnchor
                 postScroll {
                     val maxY = maxOf(0, content.height - pageScroll.height)
-                    if (y in 1..maxY) pageScroll.scrollTo(0, y)
+                    var target = y
+                    if (anchor != null) {
+                        for (i in 0 until content.childCount) {
+                            val child = content.getChildAt(i)
+                            if ((child.tag as? Long) == anchor.msgId) {
+                                target = child.top - anchor.offset; break
+                            }
+                        }
+                    }
+                    pageScroll.scrollTo(0, target.coerceIn(0, maxY))
                     updateJumpLatestBtn()
                 }
             }
@@ -2250,7 +2345,7 @@ contactPrivates = tg.currentPrivates()
                 }
             }
             val path = m.localPath.ifEmpty { m.thumbPath }
-            val bmp = if (path.isNotEmpty()) decodeCover(path, 480, 480) else null
+            val bmp = if (path.isNotEmpty()) decodeCover(path, 384, 384) else null
             if (bmp != null) {
                 img.setImageBitmap(bmp)
                 img.clipToOutline = true
@@ -2364,7 +2459,7 @@ contactPrivates = tg.currentPrivates()
             }
             "sticker" -> {
                 val path = m.localPath.ifEmpty { m.thumbPath }
-                val bmp = if (path.isNotEmpty()) decodeCover(path, 320, 320) else null
+                val bmp = if (path.isNotEmpty()) decodeCover(path, 256, 256) else null
                 if (bmp != null) {
                     val (w, h) = mediaSize(dp(150), dp(150))
                     bubble.addView(ImageView(this).apply {
@@ -2518,6 +2613,7 @@ contactPrivates = tg.currentPrivates()
         var avatarRequests = 0
         for (e in shown.take(contactLimit)) {
             // 头像懒下载：只下当前页、去重、单轮最多 20 个，不再整表一起下
+            if (requestedPhotos.size > 800) requestedPhotos.clear()
             if (e.photoPath.isEmpty() && e.photoFileId != 0 &&
                 requestedPhotos.add(e.photoFileId) && avatarRequests < 20) {
                 avatarRequests++
@@ -2549,7 +2645,8 @@ contactPrivates = tg.currentPrivates()
             content.addView(contactRow(
                 e.name.ifBlank { "未命名" }, sub, e.photoPath, icon,
                 unread = e.unreadCount, muted = e.muted,
-                timeText = fmtChatTime(e.lastMsgDate), onClick = openChat
+                timeText = fmtChatTime(e.lastMsgDate), rowTag = e.chatId,
+                onClick = openChat
             ))
         }
         if (shown.size > contactLimit) content.addView(

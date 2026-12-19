@@ -24,7 +24,8 @@ var muted: Boolean = false,
 var muteUseDefault: Boolean = true, var muteFor: Int = 0,
 // private / group / channel，决定看哪类默认通知设置；bot 属 private
 var scopeKind: String = "private",
-var lastOutgoing: Boolean = false
+var lastOutgoing: Boolean = false,
+var lastMsgId: Long = 0
 )
 
 data class ChatMsg(
@@ -113,6 +114,9 @@ private val foldersById = linkedMapOf<Long, Folder>()
 @Volatile private var cachedChannels: List<ContactEntry> = emptyList()
 @Volatile private var cachedBots: List<ContactEntry> = emptyList()
 @Volatile private var cachedPrivates: List<ContactEntry> = emptyList()
+// 本地已读水位：进会话立即标已读后，旧的未读数（重拉列表/迟到的
+// UpdateChatReadInbox）不许把角标顶回来——进出好几回 4 条未读还在就是它。
+private val locallyReadUpTo = mutableMapOf<Long, Long>()
 private val senderNames = mutableMapOf<Long, String>()
 private val senderPhotos = mutableMapOf<Long, Pair<Int, String>>()
 private val senderFetchPending = mutableSetOf<Long>()
@@ -382,6 +386,12 @@ if (e != null && obj.lastMessage != null) {
 e.lastMsgText = messagePreview(obj.lastMessage.content)
 e.lastMsgDate = obj.lastMessage.date
 e.lastOutgoing = obj.lastMessage.isOutgoing
+e.lastMsgId = obj.lastMessage.id
+if (obj.chatId == openHistoryChatId && !obj.lastMessage.isOutgoing) {
+markRead(obj.chatId, listOf(obj.lastMessage.id))
+} else if ((locallyReadUpTo[obj.chatId] ?: 0L) >= obj.lastMessage.id) {
+e.unreadCount = 0
+}
 cb.onChatUpdated(obj.chatId)
 }
 }
@@ -405,7 +415,15 @@ cb.onChatUpdated(0)
 }
 is TdApi.UpdateChatReadInbox -> {
 entryOf(obj.chatId)?.let {
+val local = locallyReadUpTo[obj.chatId] ?: 0L
+if (obj.lastReadInboxMessageId >= local) {
 it.unreadCount = obj.unreadCount
+if (obj.unreadCount == 0 && obj.lastReadInboxMessageId > local)
+locallyReadUpTo[obj.chatId] = obj.lastReadInboxMessageId
+} else if (local >= it.lastMsgId && it.lastMsgId > 0) {
+// 迟到的旧状态：本地已经读到最新，未读保持清零
+it.unreadCount = 0
+}
 cb.onChatUpdated(obj.chatId)
 }
 }
@@ -739,6 +757,10 @@ e.muteUseDefault = chat.notificationSettings?.useDefaultMuteFor ?: true
 e.muteFor = chat.notificationSettings?.muteFor ?: 0
 e.scopeKind = scopeKind
 e.lastOutgoing = chat.lastMessage?.isOutgoing ?: false
+e.lastMsgId = chat.lastMessage?.id ?: 0
+if (e.lastMsgId > 0 &&
+(locallyReadUpTo[chat.id] ?: 0L) >= e.lastMsgId) e.unreadCount = 0
+if (chat.id == openHistoryChatId) e.unreadCount = 0
 e.muted = computeMuted(e)
 return e
 }
@@ -981,11 +1003,13 @@ if (e == null) { reloadContactsThrottled(); return }
 e.lastMsgText = messagePreview(m.content)
 e.lastMsgDate = m.date
 e.lastOutgoing = m.isOutgoing
+e.lastMsgId = m.id
 if (!m.isOutgoing && m.chatId != openHistoryChatId) e.unreadCount++
 cb.onChatUpdated(m.chatId)
 if (m.chatId == openHistoryChatId) {
 synchronized(historyMsgs) {
 if (historyMsgs.none { it.id == m.id }) historyMsgs.add(toChatMsg(m))
+trimHistoryLocked()
 }
 autoDownloadHistoryMedia()
 if (historyLoadingChatId != m.chatId)
@@ -1000,6 +1024,10 @@ val gen = ++historyGen
 historyLoadingChatId = chatId
 synchronized(historyMsgs) { historyMsgs.clear() }
 send(TdApi.OpenChat(chatId), {}, {}, quietError = true)
+// 进会话立即标已读清未读，不等历史加载完成：旧版只在 finishHistoryLoad
+// 里 ViewMessages，进出太快（历史没拉完就退出）那次标已读直接丢了，
+// 再进再退都赶不上完成，未读角标一直挂着。
+entryOf(chatId)?.let { markRead(chatId, listOf(it.lastMsgId)) }
 // 根源：TDLib 本地库里没加载过的会话，第一次 GetChatHistory 只回本地已知的
 // 最后一条（聊天列表带的那条），其余历史在后台从服务器拉，要继续分页
 // （fromMessageId=已拉到的最旧一条）才会一批批出来。旧版只拉一次就当完成，
@@ -1079,22 +1107,43 @@ historyLoadingChatId = 0
 publishHistory(chatId, acc)
 log("消息历史加载完成 chat=$chatId 共 ${acc.size} 条")
 autoDownloadHistoryMedia()
-if (acc.isNotEmpty()) markRead(chatId, acc.keys.toList())
+val readIds = synchronized(historyMsgs) { historyMsgs.map { it.id } }
+markRead(chatId, readIds.ifEmpty { acc.keys.toList() })
 }
 
 fun closeChatHistory(chatId: Long) {
+// 离开前再标一次已读（历史没拉完就退出也不能漏），并清掉消息列表释放内存
+val readIds = synchronized(historyMsgs) { historyMsgs.map { it.id } }
+markRead(chatId, readIds)
 if (openHistoryChatId == chatId) {
 openHistoryChatId = 0
 historyGen++
 if (historyLoadingChatId == chatId) historyLoadingChatId = 0
+synchronized(historyMsgs) { historyMsgs.clear() }
 }
 send(TdApi.CloseChat(chatId), {}, {}, quietError = true)
 }
 
+// 打开着的会话新消息不断进来时封顶，免得 historyMsgs 无限累积
+private fun trimHistoryLocked() {
+while (historyMsgs.size > 90) historyMsgs.removeAt(0)
+}
+
 private fun markRead(chatId: Long, ids: List<Long>) {
-if (ids.isEmpty()) return
-send(TdApi.ViewMessages(chatId, ids.toLongArray(), null, true), {}, {}, quietError = true)
-entryOf(chatId)?.let { it.unreadCount = 0; cb.onChatUpdated(chatId) }
+val e = entryOf(chatId)
+val upTo = maxOf(ids.maxOrNull() ?: 0L, e?.lastMsgId ?: 0L)
+if (upTo > (locallyReadUpTo[chatId] ?: 0L)) locallyReadUpTo[chatId] = upTo
+// 本地先清角标并通知界面，不等服务器回 UpdateChatReadInbox
+if (e != null && e.unreadCount != 0) {
+e.unreadCount = 0
+cb.onChatUpdated(chatId)
+}
+val viewIds = (ids.filter { it > 0 } + listOfNotNull(upTo.takeIf { it > 0 }))
+.distinct()
+if (viewIds.isEmpty()) return
+send(TdApi.ViewMessages(chatId, viewIds.toLongArray(), null, true),
+{}, { err -> log("标已读失败 chat=$chatId ${err.code} ${err.message}") },
+quietError = true)
 }
 
 // 打开历史时自动下缩略图；图片/静态贴纸直接下显示图（单轮封顶防爆内存/流量）
@@ -1287,8 +1336,14 @@ else -> msg.kind = "other"
 // 发送者名字+头像：按 user/chat 去重拉一次，回来更新历史里该发送者的全部消息
 private fun applySenderInfo(id: Long, isChat: Boolean, name: String,
 fileId: Int, path: String, chatId: Long) {
-synchronized(senderNames) { if (name.isNotBlank()) senderNames[id] = name }
-synchronized(senderPhotos) { senderPhotos[id] = fileId to path }
+synchronized(senderNames) {
+if (senderNames.size > 400) senderNames.clear()
+if (name.isNotBlank()) senderNames[id] = name
+}
+synchronized(senderPhotos) {
+if (senderPhotos.size > 400) senderPhotos.clear()
+senderPhotos[id] = fileId to path
+}
 synchronized(historyMsgs) {
 for (h in historyMsgs) {
 if (h.senderId == id && h.senderIsChat == isChat && !h.outgoing) {

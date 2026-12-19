@@ -125,7 +125,6 @@ cp apk-extract/resources.arsc apk/ 2>/dev/null || true
 cp -r apk-extract/res apk/ 2>/dev/null || true
 cp dex/*.dex apk/
 cp "$ROOT/app/src/main/jniLibs/arm64-v8a/libtdjni.so" apk/lib/arm64-v8a/
-cp "$ROOT/app/src/main/assets/index.json" apk/assets/ 2>/dev/null || true
 for d in "$OUT"/deps/*/assets; do
   [ -d "$d" ] && cp -r "$d"/. apk/assets/ 2>/dev/null || true
 done

@@ -2,3 +2,5 @@ tools/deps/
 build-manual/
 app/build/
 .gradle/
+data/
+app/src/main/assets/index.json

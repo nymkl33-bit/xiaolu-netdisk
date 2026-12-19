@@ -110,6 +110,8 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
     private var savedOpenChatId: Long? = null
     private var savedOpenChatName: String = ""
     private var savedFilterTag: String? = null
+    private var savedSearchQuery: String = ""
+    private var savedSearchOpen = false
     private var statusText: String = "正在连接 Telegram…"
     private lateinit var nav: LinearLayout
     private val navItems = mutableListOf<LinearLayout>()
@@ -147,6 +149,13 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
     // 直接用缓存渲染到锚点位置，不等历史分批回来、先露最新一条再跳锚点。
     private val chatMsgCache = LinkedHashMap<Long, List<ChatMsg>>()
     private lateinit var chatInputBar: LinearLayout
+    // 未加入频道/群组预览：先进页看消息，底部「加入」按钮，不弹窗先加入
+    private lateinit var joinBar: LinearLayout
+    private lateinit var joinBtn: TextView
+    private var previewJoinChatId: Long? = null
+    private var previewJoinKind: String = "频道"
+    private var previewInviteLink: String = ""
+    private var joiningPreview = false
     private lateinit var chatInputEdit: EditText
     private var chatInputChatId: Long? = null
     private var chatLoading = false
@@ -650,6 +659,29 @@ chatFolders = tg.currentChatFolders()
             setBackgroundColor(color(android.R.attr.colorBackground, Color.WHITE))
             addView(inputFrame)
         }
+        // 未加入预览的底部加入按钮（替代输入框，加入成功后换回输入框/
+        // 非管理员频道无输入框）
+        joinBtn = TextView(this).apply {
+            text = "加入频道"
+            textSize = 16f
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            setPadding(dp(14), dp(13), dp(14), dp(13))
+            background = android.graphics.drawable.GradientDrawable().apply {
+                cornerRadius = dp(14).toFloat()
+                setColor(cPrimary)
+            }
+            layoutParams = LinearLayout.LayoutParams(-1, -2)
+            isClickable = true; isFocusable = true
+            setOnClickListener { onJoinPreview() }
+        }
+        joinBar = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            setPadding(dp(14), dp(8), dp(14), dp(14))
+            setBackgroundColor(color(android.R.attr.colorBackground, Color.WHITE))
+            addView(joinBtn)
+        }
         // 底部导航：Muse 悬浮胶囊白底，图标+文字，选中项灰色胶囊底
         // 单聊天页不显示导航胶囊，只留输入框（renderInternal 里切 visibility）
         navWrap = LinearLayout(this).apply {
@@ -766,6 +798,7 @@ chatFolders = tg.currentChatFolders()
             layoutParams = FrameLayout.LayoutParams(-1, -1)
             addView(chatHeader)
             addView(chatPager)
+            addView(joinBar)
             addView(chatInputBar)
         }
         // 组装评论单独页并盖在聊天页之上（默认隐藏，点「评论」整页推入）
@@ -1574,8 +1607,54 @@ chatFolders = tg.currentChatFolders()
     private fun updateInputBarVisibility() {
         if (!::chatInputBar.isInitialized) return
         val cid = openChatId
+        // 未加入预览：底部是加入按钮，不给输入框
+        val preview = cid != null && cid == previewJoinChatId
+        if (::joinBar.isInitialized) {
+            joinBar.visibility = if (preview) View.VISIBLE else View.GONE
+            if (preview && !joiningPreview)
+                joinBtn.text = "加入$previewJoinKind"
+        }
         chatInputBar.visibility =
-            if (cid == null || !::tg.isInitialized || tg.canPostIn(cid)) View.VISIBLE else View.GONE
+            if (!preview && (cid == null || !::tg.isInitialized ||
+                    tg.canPostIn(cid))) View.VISIBLE else View.GONE
+    }
+
+    // 点底部加入按钮才真正加入；成功后按钮消失（群组换输入框，
+    // 非管理员频道按原规则无输入框），失败留在预览页可重试
+    private fun onJoinPreview() {
+        val cid = previewJoinChatId ?: return
+        if (joiningPreview) return
+        joiningPreview = true
+        joinBtn.text = "加入中…"
+        val done = { ok: Boolean, msg: String? ->
+            ui.post {
+                joiningPreview = false
+                if (isFinishing || isDestroyed) return@post
+                if (ok) {
+                    if (previewJoinChatId == cid) {
+                        previewJoinChatId = null
+                        previewInviteLink = ""
+                    }
+                    toast("已加入「$openChatName」")
+                } else if (msg != null) toast(msg)
+                updateInputBarVisibility()
+            }
+        }
+        if (previewInviteLink.isNotEmpty()) {
+            tg.joinByInviteLink(previewInviteLink) { _, status ->
+                done(status == "success", when (status) {
+                    "success" -> null
+                    "request" -> "申请已发送，等管理员批准"
+                    "declined" -> "加入被拒绝"
+                    "guard" -> "需要先通过验证机器人，暂不支持"
+                    else -> "加入失败，链接可能已过期"
+                })
+            }
+        } else {
+            tg.joinChat(cid) { ok ->
+                done(ok, if (ok) null else "加入失败，可能需要邀请链接或管理员批准")
+            }
+        }
     }
 
     // 顶栏按钮按页：聊天页不要加号、搜索靠右贴边；联系人页不要搜索、
@@ -1698,12 +1777,63 @@ chatFolders = tg.currentChatFolders()
 
     // 子层级（联系人子列表/消息历史/文件夹详情）：顶栏左返回箭头+中间标题，
     // 右滑屏幕也可返回；页面内不再放黑色返回按钮和大标题
+    // 搜索页（搜索栏展开）也算子层级：右滑/返回先退出搜索回原列表，
+    // 再右滑才是切标签/退上一层。搜索栏在推挤区外，拖动中先不藏
+    // （藏了 pager 高度立刻变、页面跳一下），推挤完成才藏栏清词收键盘，
+    // 取消则把搜索词恢复回去。
+    private fun searchOpen(): Boolean =
+        ::searchBar.isInitialized && searchBar.visibility == View.VISIBLE &&
+            openChatId == null && openThreadMsgId == null
+
+    private fun finishSearchClose() {
+        if (!savedSearchOpen) return
+        savedSearchOpen = false
+        savedSearchQuery = ""
+        if (::searchBar.isInitialized) {
+            searchBar.visibility = View.GONE
+            searchBar.editText?.let { et ->
+                if (et.text?.isNotEmpty() == true) et.setText("")
+                et.clearFocus()
+            }
+        }
+        searchDebounce?.let { ui.removeCallbacks(it) }
+        try {
+            val imm = getSystemService(
+                android.content.Context.INPUT_METHOD_SERVICE)
+                as android.view.inputmethod.InputMethodManager
+            imm.hideSoftInputFromWindow(window.decorView.windowToken, 0)
+        } catch (_: Throwable) {}
+    }
+
+    private fun restoreSavedSearch() {
+        if (!savedSearchOpen) return
+        savedSearchOpen = false
+        searchQuery = savedSearchQuery
+        savedSearchQuery = ""
+        if (::searchBar.isInitialized) {
+            searchBar.visibility = View.VISIBLE
+            searchBar.editText?.let { et ->
+                if (et.text?.toString() != searchQuery) {
+                    et.setText(searchQuery)
+                    et.setSelection(searchQuery.length)
+                }
+            }
+        }
+    }
+
     private fun inSublevel(): Boolean =
-        openChatId != null || contactsSection != null || openFolderId != null || showFolders
+        openChatId != null || contactsSection != null || openFolderId != null ||
+            showFolders || searchOpen()
 
     private fun goBackStateOnly(): Boolean {
         return when {
             openChatId != null -> { openChatId = null; true }
+            searchOpen() -> {
+                savedSearchOpen = true
+                savedSearchQuery = searchQuery
+                searchQuery = ""
+                true
+            }
             openFolderId != null -> { openFolderId = null; true }
             contactsSection != null -> { contactsSection = null; true }
             showFolders -> { showFolders = false; filterTag = null; true }
@@ -1772,6 +1902,10 @@ chatFolders = tg.currentChatFolders()
         if (openThreadMsgId != null) finishExitThread()
         val wasChat = openChatId
         openChatId = null
+        if (previewJoinChatId == wasChat) {
+            previewJoinChatId = null
+            previewInviteLink = ""
+        }
         if (wasChat != null) {
             tg.closeChatHistory(wasChat)
             chatMsgs = emptyList()
@@ -1810,7 +1944,8 @@ chatFolders = tg.currentChatFolders()
         }
         // 主页面子层级返回走截图推挤（旧页向右推出、上层页从左推入）
         // 推挤期间顶栏保持子层级标题+返回箭头，结束再换上一级
-        chromeHoldTitle = mainTitleText(); chromeHoldBack = true
+        chromeHoldTitle = mainTitleText()
+        chromeHoldBack = contactsSection != null || openFolderId != null || showFolders
         val snap = takeSnapshot()
         if (!goBackStateOnly()) {
             clearSnapshot(); clearChromeHold()
@@ -1820,10 +1955,10 @@ chatFolders = tg.currentChatFolders()
         if (snap) {
             mainPageScroll.translationX = -mainPager.width.toFloat()
             animatePush(-1, true) {
-                clearChromeHold(); clearSnapshot(); applyChromeOnly()
+                clearChromeHold(); clearSnapshot(); finishSearchClose(); applyChromeOnly()
             }
         } else {
-            clearChromeHold(); applyChromeOnly()
+            clearChromeHold(); finishSearchClose(); applyChromeOnly()
         }
         return true
     }
@@ -2041,7 +2176,8 @@ chatFolders = tg.currentChatFolders()
                             // 联系人子列表一开始拖标题就先变「联系人」、
                             // 返回箭头先消失，和还在推出的子列表对不上。
                             chromeHoldTitle = mainTitleText()
-                            chromeHoldBack = true
+                            chromeHoldBack = contactsSection != null ||
+                                openFolderId != null || showFolders
                             goBackStateOnly()
                             renderForTransition()
                         } else if (!swipeBack && openChatId == null &&
@@ -2112,10 +2248,12 @@ chatFolders = tg.currentChatFolders()
                                 openChatId = savedOpenChatId
                                 openChatName = savedOpenChatName
                                 filterTag = savedFilterTag
+                                restoreSavedSearch()
                                 chatHoldAnchor = savedOpenChatId?.let { chatAnchorOf(it) }
                                 chatHoldBottom = savedOpenChatId != null && chatHoldAnchor == null
                                 render()
                             } else if (wasBack) {
+                                finishSearchClose()
                                 applyChromeOnly()
                             }
                             swipeBack = false
@@ -2150,6 +2288,7 @@ chatFolders = tg.currentChatFolders()
                         openChatId = savedOpenChatId
                         openChatName = savedOpenChatName
                         filterTag = savedFilterTag
+                        restoreSavedSearch()
                         chatHoldAnchor = savedOpenChatId?.let { chatAnchorOf(it) }
                         chatHoldBottom = savedOpenChatId != null && chatHoldAnchor == null
                         render()
@@ -3430,6 +3569,11 @@ chatFolders = tg.currentChatFolders()
         // 主页面不重建、不因输入框/导航高度差重新布局。
         currentPageKey?.let { savePageScroll(it) }
         openChatId = chatId
+        if (previewJoinChatId != chatId) {
+            previewJoinChatId = null
+            previewInviteLink = ""
+        }
+        updateInputBarVisibility()
         openChatName = name.ifBlank { "未命名" }
         val cached = chatMsgCache[chatId] ?: emptyList()
         chatMsgs = cached
@@ -3864,7 +4008,9 @@ chatFolders = tg.currentChatFolders()
                 maxWidth = maxBubbleW - dp(28)
                 layoutParams = LinearLayout.LayoutParams(-2, -2)
                 if (spans.any { it.kind in LINK_KINDS }) {
-                    attachSpanTap(this, spans) { span -> onSpanTap(span, m, inThread) }
+                    attachSpanTap(this, spans,
+                        { span -> onSpanTap(span, m, inThread) },
+                        { showMessageMenu(m) })
                 }
             }
         fun captionView() {
@@ -6826,37 +6972,70 @@ private fun serveDramaStream(sock: java.net.Socket) {
     }
 
     // 点链接判定：不用 LinkMovementMethod（会吃掉长按菜单和滚动），
-    // 自己看抬手位置落在哪个片段上，短按小位移才算点链接，
-    // 长按/滚动照常走原来的路
+    // 自己看按下/抬手位置落在哪个片段上，短按小位移才算点链接。
+    // 旧版按下不消费、抬手消费：View 的 onTouchEvent 在按下时排了
+    // 长按检查，抬手被监听器吃掉后 onTouchEvent 收不到 UP、长按
+    // 检查没人取消，手指都抬了复制菜单还弹出来。改成按下落在链接
+    // 上就消费并 cancelLongPress，长按菜单改自己计时（抬手/取消/
+    // 移动超限都撤掉），点链接绝不弹菜单，按住不放才弹。
     private fun attachSpanTap(tv: TextView, spans: List<MsgSpan>,
-                              onTap: (MsgSpan) -> Unit) {
+                              onTap: (MsgSpan) -> Unit,
+                              onLongPress: () -> Unit) {
+        fun spanAt(x: Float, y: Float): MsgSpan? {
+            val layout = tv.layout ?: return null
+            if (layout.height <= 0) return null
+            val line = layout.getLineForVertical(
+                (y - tv.totalPaddingTop).toInt().coerceIn(0, layout.height - 1))
+            val offset = layout.getOffsetForHorizontal(line, x - tv.totalPaddingLeft)
+            return spans.firstOrNull {
+                it.kind in LINK_KINDS && offset >= it.start && offset < it.end
+            }
+        }
         var downX = 0f; var downY = 0f; var downMs = 0L
+        var downSpan: MsgSpan? = null
+        var longFired = false
+        val longRunnable = Runnable { longFired = true; onLongPress() }
         tv.setOnTouchListener { v, ev ->
             when (ev.actionMasked) {
                 android.view.MotionEvent.ACTION_DOWN -> {
-                    downX = ev.x; downY = ev.y; downMs = ev.eventTime; false
-                }
-                android.view.MotionEvent.ACTION_UP -> {
-                    val moved = kotlin.math.hypot(ev.x - downX, ev.y - downY)
-                    if (ev.eventTime - downMs > 450 || moved > dp(14)) {
-                        false
-                    } else {
-                        val layout = tv.layout
-                        if (layout == null) false else {
-                            val line = layout.getLineForVertical(
-                                (ev.y - tv.totalPaddingTop).toInt()
-                                    .coerceIn(0, layout.height - 1))
-                            val offset = layout.getOffsetForHorizontal(line,
-                                ev.x - tv.totalPaddingLeft)
-                            val span = spans.firstOrNull {
-                                it.kind in LINK_KINDS &&
-                                    offset >= it.start && offset < it.end
-                            }
-                            if (span != null) { onTap(span); true } else false
-                        }
+                    downSpan = spanAt(ev.x, ev.y)
+                    if (downSpan == null) false else {
+                        downX = ev.x; downY = ev.y; downMs = ev.eventTime
+                        longFired = false
+                        v.cancelLongPress()
+                        v.removeCallbacks(longRunnable)
+                        v.postDelayed(longRunnable, 550)
+                        true
                     }
                 }
-                else -> false
+                android.view.MotionEvent.ACTION_MOVE -> {
+                    if (downSpan == null) false else {
+                        if (kotlin.math.hypot(ev.x - downX, ev.y - downY) > dp(14))
+                            v.removeCallbacks(longRunnable)
+                        true
+                    }
+                }
+                android.view.MotionEvent.ACTION_UP -> {
+                    if (downSpan == null) false else {
+                        v.removeCallbacks(longRunnable)
+                        v.cancelLongPress()
+                        val moved = kotlin.math.hypot(ev.x - downX, ev.y - downY)
+                        val span = downSpan
+                        downSpan = null
+                        if (!longFired && ev.eventTime - downMs <= 450 &&
+                            moved <= dp(14) && spanAt(ev.x, ev.y) == span) {
+                            onTap(span!!)
+                        }
+                        true
+                    }
+                }
+                android.view.MotionEvent.ACTION_CANCEL -> {
+                    v.removeCallbacks(longRunnable)
+                    v.cancelLongPress()
+                    downSpan = null
+                    false
+                }
+                else -> downSpan != null
             }
         }
     }
@@ -7069,8 +7248,8 @@ private fun serveDramaStream(sock: java.net.Socket) {
         enterChatById(chatId, name, if (post > 0) post shl 20 else 0)
     }
 
-    // 链接/搜索跳会话：没加入的群组/频道先弹确认加入，
-    // 已加入/私聊直接进；小鹿网盘频道进文件夹页
+    // 链接/搜索跳会话：没加入的群组/频道先进页看消息、底部加入按钮，
+    // 不弹窗先加入；已加入/私聊直接进；小鹿网盘频道进文件夹页
     private fun enterChatFromLink(e: ContactEntry, post: Long = 0,
                                   startParam: String = "") {
         if (isFinishing || isDestroyed) return
@@ -7081,30 +7260,12 @@ private fun serveDramaStream(sock: java.net.Socket) {
         }
         val focusMsgId = if (post > 0) post shl 20 else 0
         if (!e.joined && e.scopeKind != "private") {
-            val kindLabel = if (e.scopeKind == "channel") "频道" else "群组"
-            val sub = listOf(
-                if (e.username.isNotEmpty()) "@${e.username}" else "",
-                kindLabel
-            ).filter { it.isNotBlank() }.joinToString(" · ")
-            androidx.appcompat.app.AlertDialog.Builder(this)
-                .setTitle(e.name.ifBlank { "未命名" })
-                .setMessage(listOf(sub, "还没加入这个$kindLabel，加入后打开？")
-                    .filter { it.isNotBlank() }.joinToString("\n"))
-                .setPositiveButton("加入并打开") { _, _ ->
-                    toast("正在加入「${e.name}」…")
-                    tg.joinChat(e.chatId) { ok ->
-                        ui.post {
-                            if (isFinishing || isDestroyed) return@post
-                            if (ok) {
-                                toast("已加入「${e.name}」")
-                                enterChatById(e.chatId, e.name, focusMsgId)
-                            } else toast("加入失败，可能需要邀请链接或管理员批准")
-                        }
-                    }
-                }
-                .setNegativeButton("取消", null)
-                .show()
-            return
+            previewJoinChatId = e.chatId
+            previewJoinKind = if (e.scopeKind == "channel") "频道" else "群组"
+            previewInviteLink = ""
+        } else if (previewJoinChatId == e.chatId) {
+            previewJoinChatId = null
+            previewInviteLink = ""
         }
         enterChatById(e.chatId, e.name, focusMsgId)
         if (startParam.isNotEmpty() && e.isBot) {
@@ -7159,6 +7320,15 @@ private fun serveDramaStream(sock: java.net.Socket) {
                     return@post
                 }
                 if (info.alreadyMember && info.chatId != 0L) {
+                    enterChatById(info.chatId, info.title)
+                    return@post
+                }
+                // 能拿到会话 id 的先进入看消息、底部加入按钮，不弹窗；
+                // 私密邀请拿不到 id、没法预览，才走下面的确认弹窗
+                if (info.chatId != 0L) {
+                    previewJoinChatId = info.chatId
+                    previewJoinKind = info.typeLabel
+                    previewInviteLink = link
                     enterChatById(info.chatId, info.title)
                     return@post
                 }

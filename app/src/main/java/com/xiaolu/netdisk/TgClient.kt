@@ -1392,29 +1392,45 @@ cb.onSync(syncState)
 }
 
 private fun fetchHistory(
-gen: Int, attempt: Int, fromId: Long, acc: MutableList<TdApi.Message>
+gen: Int, attempt: Int, fromId: Long, acc: MutableList<TdApi.Message>,
+emptyRetries: Int = 0
 ) {
 if (gen != syncGen) return
 send(TdApi.GetChatHistory(CHANNEL_ID, fromId, 0, 100, false), { obj ->
 if (gen != syncGen) return@send
 val msgs = (obj as? TdApi.Messages)?.messages?.toList() ?: emptyList()
-if (msgs.isEmpty()) {
-// 频道明明有消息却拉到空，多半是聊天还没加载完，重试而不是当成空频道
-if (acc.isEmpty() && attempt < 3) retryOrFail(gen, attempt, "频道历史为空，聊天可能还没加载")
-else {
+val seen = acc.mapTo(mutableSetOf()) { it.id }
+val fresh = msgs.filter { seen.add(it.id) }
+if (fresh.isEmpty()) {
+// TDLib 本地没加载全时首批可能只回最新一条、下一页暂时回空，
+// 旧版一批<100 就当拉完并覆盖 foldersById，剧就只剩一部。
+// 空页先延迟重试几次等它把历史加载进来，确认真到头才收尾。
+if (acc.isEmpty() && attempt < 3 && emptyRetries >= 2) {
+retryOrFail(gen, attempt, "频道历史为空，聊天可能还没加载")
+} else if (emptyRetries < 3) {
+Thread {
+Thread.sleep(800)
+if (gen == syncGen) fetchHistory(gen, attempt, fromId, acc, emptyRetries + 1)
+}.start()
+} else {
 syncDoneGen = gen
 syncInProgress = false
+log("频道历史拉到 ${acc.size} 条（空页重试 $emptyRetries 次确认到头）")
 finishFolders(acc)
 }
 return@send
 }
-acc.addAll(msgs)
-if (msgs.size < 100 || acc.size >= 500 || msgs.last().id == fromId) {
+acc.addAll(fresh)
+if (acc.size >= 500) {
 syncDoneGen = gen
 syncInProgress = false
-log("频道历史拉到 ${acc.size} 条")
+log("频道历史拉到 ${acc.size} 条（封顶）")
 finishFolders(acc)
-} else fetchHistory(gen, attempt, msgs.last().id, acc)
+} else {
+// 不管这批多少条都继续往前翻，直到空页确认到头；
+// 一批只有一条也可能是本地缓存没加载全，不能就此收尾丢剧
+fetchHistory(gen, attempt, msgs.last().id, acc, 0)
+}
 }, { e ->
 val hint = if (e.code == 404)
 "（频道找不到：登录的账号可能不在私密频道「小鹿网盘」里，要用建频道的那个账号登录）" else ""
@@ -1442,6 +1458,16 @@ out.add(folder)
 // 单条解析失败只跳过这一条并记日志，绝不拖死整个同步
 // （v2.0.4 就是 parseTitle 正则残缺抛异常被吞，文件夹永远出不来）
 log("文件夹解析失败 msg=${m.id} ${e.javaClass.simpleName}: ${e.message}")
+}
+}
+// 防丢剧兜底：这轮拉到的明显比已知少（历史没加载全），
+// 把没拉到的已知文件夹并回来，不覆盖丢掉；下轮同步拉全了自然以新为准
+if (foldersById.isNotEmpty() && out.size < foldersById.size) {
+val got = out.mapTo(mutableSetOf()) { it.msgId }
+val missing = foldersById.values.filter { it.msgId !in got }
+if (missing.isNotEmpty()) {
+log("同步只拉到 ${out.size} 个、已知 ${foldersById.size} 个，保留未拉到的 ${missing.size} 个防丢")
+out.addAll(missing)
 }
 }
 out.sortByDescending { it.msgId }

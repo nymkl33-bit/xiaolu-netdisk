@@ -240,6 +240,41 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
     private var viewerCaptionExpanded = false
     private var viewerTopBar: View? = null
     private var viewerBmp: android.graphics.Bitmap? = null
+    // 查看器解码缓存：当前图+前后邻图预取，滑过去直接显示不等解码；
+    // 解码走后台线程，主线程只换图，翻图/缩放不再卡帧
+    private val viewerCache = LinkedHashMap<String, android.graphics.Bitmap>()
+    private var viewerGen = 0
+    private var viewerShownPath = ""
+    private val viewerDecodeExec =
+        java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+            Thread(r, "viewer-decode").apply { isDaemon = true }
+        }
+    // 内置视频播放器：聊天/评论/文件夹视频全屏边下边播，不跳外部播放器
+    private var videoOverlay: FrameLayout? = null
+    private var videoView: VideoView? = null
+    private var videoMp: android.media.MediaPlayer? = null
+    private var videoTopBar: View? = null
+    private var videoBottomBar: View? = null
+    private var videoCenterBtn: ImageButton? = null
+    private var videoPlayBtn: ImageButton? = null
+    private var videoSeek: SeekBar? = null
+    private var videoTimeTv: TextView? = null
+    private var videoStatusTv: TextView? = null
+    private var videoSpeedBtn: TextView? = null
+    private var videoCoverImg: ImageView? = null
+    private var videoTick: Runnable? = null
+    private var videoFileId = 0
+    private var videoSize = 0L
+    private var videoTitle = ""
+    private var videoGetPath: (() -> String)? = null
+    private var videoLoop = false
+    private var videoSpeed = 1f
+    private var videoScrubbing = false
+    private var videoPrepared = false
+    private var videoCompleted = false
+    private var videoError = false
+    private var videoResumeOnShow = false
+    private var videoSeekOnPreparedMs = 0
 
     // 合并渲染 + 最小间隔：头像/缩略图/未读回调再密也至多约 0.7 秒全量重建一次。
     // 旧版每个文件下载完成都重建整页（50 个气泡重新解图、旧视图树与新树并存），
@@ -1217,7 +1252,7 @@ chatFolders = tg.currentChatFolders()
             // 查看器正看的这张原图下完了：把缩略图换成原图
             if (viewerOverlay != null && completed && path.isNotEmpty() &&
                 viewerItems.getOrNull(viewerIndex)?.fileId == fileId) {
-                showViewerImage()
+                showViewerImage(preserveTransform = true)
             }
             if (visibleChanged) {
                 val now = System.currentTimeMillis()
@@ -1729,9 +1764,10 @@ chatFolders = tg.currentChatFolders()
     }
 
     private fun goBack(): Boolean {
+        if (videoOverlay != null) { closeVideoPlayer(); return true }
         if (viewerOverlay != null) { closePhotoViewer(); return true }
         if (dramaEpSheet != null) { closeDramaEpSheet(); return true }
-        if (dramaCatalog != null) { closeDramaCatalog(); return true }
+        if (dramaCatalog != null) { closeDramaCatalog(animated = true); return true }
         if (dramaOverlay != null) { closeDramaPlayer(); return true }
         if (pushAnimating) return true
         if (openThreadMsgId != null) {
@@ -1852,6 +1888,58 @@ chatFolders = tg.currentChatFolders()
     // 左右滑切换标签页：横向位移明显大于纵向才判定，判定后旧页截图+新页一起跟手推挤；
     // 松手过阈值完成推挤，否则两页一起滑回、恢复原标签。纵向滚动不受影响
     override fun dispatchTouchEvent(ev: android.view.MotionEvent): Boolean {
+        // 剧集发现页右滑跟手退出回播放页（子层级侧滑返回同款手感）
+        if (dramaCatalog != null) {
+            val page = dramaCatalog!!
+            when (ev.actionMasked) {
+                android.view.MotionEvent.ACTION_DOWN -> {
+                    catalogSwipeDownX = ev.x; catalogSwipeDownY = ev.y
+                    catalogSwipeDownMs = ev.eventTime
+                    catalogSwiping = false
+                    page.animate().cancel()
+                }
+                android.view.MotionEvent.ACTION_MOVE -> {
+                    val dx = ev.x - catalogSwipeDownX
+                    val dy = ev.y - catalogSwipeDownY
+                    if (!catalogSwiping && dx > dp(14) && dx > kotlin.math.abs(dy)) {
+                        catalogSwiping = true
+                        page.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+                        val cancel = android.view.MotionEvent.obtain(ev).apply {
+                            action = android.view.MotionEvent.ACTION_CANCEL
+                        }
+                        super.dispatchTouchEvent(cancel)
+                        cancel.recycle()
+                    }
+                    if (catalogSwiping) {
+                        page.translationX = dx.coerceAtLeast(0f)
+                        return true
+                    }
+                }
+                android.view.MotionEvent.ACTION_UP,
+                android.view.MotionEvent.ACTION_CANCEL -> {
+                    if (catalogSwiping) {
+                        catalogSwiping = false
+                        val dx = ev.x - catalogSwipeDownX
+                        val fling = ev.eventTime - catalogSwipeDownMs < 300 &&
+                            dx > dp(24)
+                        if (ev.actionMasked ==
+                            android.view.MotionEvent.ACTION_UP &&
+                            (dx > dp(36) || fling)) {
+                            closeDramaCatalog(animated = true)
+                        } else {
+                            page.animate().translationX(0f).setDuration(200)
+                                .setInterpolator(
+                                    android.view.animation.DecelerateInterpolator())
+                                .withEndAction {
+                                    page.setLayerType(View.LAYER_TYPE_NONE, null)
+                                }.start()
+                        }
+                        return true
+                    }
+                }
+            }
+            return super.dispatchTouchEvent(ev)
+        }
         // 图片查看器打开时手势全归它（缩放/拖动/左右滑翻图），不触发翻页
         if (viewerOverlay != null || dramaOverlay != null) return super.dispatchTouchEvent(ev)
         if (pushAnimating) return true
@@ -2439,9 +2527,20 @@ chatFolders = tg.currentChatFolders()
     override fun onResume() {
         super.onResume()
         activityResumed = true
+        if (videoOverlay != null && videoResumeOnShow && videoPrepared && !videoCompleted) {
+            videoView?.start()
+            videoPlayBtn?.setImageResource(R.drawable.ic_pause)
+            videoCenterBtn?.visibility = View.GONE
+        }
+        videoResumeOnShow = false
     }
 
     override fun onPause() {
+        if (videoOverlay != null && videoView?.isPlaying == true) {
+            videoResumeOnShow = true
+            videoView?.pause()
+            videoPlayBtn?.setImageResource(R.drawable.ic_play)
+        }
         saveDramaHistory()
         activityResumed = false
         super.onPause()
@@ -2752,6 +2851,11 @@ chatFolders = tg.currentChatFolders()
                     { if (!p.downloading && p.localPath.isEmpty()) {
                         p.downloading = true; tg.download(p.fileId) } })
             }, photos.indexOf(file).coerceAtLeast(0))
+            return
+        }
+        if (file.kind == "video" && file.fileId != 0) {
+            openVideoPlayer(file.fileId, file.size, file.name, "",
+                file.localPath) { file.localPath }
             return
         }
         when {
@@ -3782,6 +3886,8 @@ chatFolders = tg.currentChatFolders()
             return frame
         }
         fun stateLabel(): String = when {
+            (m.kind == "video" || m.kind == "animation" || m.kind == "videonote") &&
+                m.localPath.isEmpty() -> "点开播放 · 边下边播"
             m.localPath.isNotEmpty() -> "已下载 · 点开"
             m.downloading && m.size > 0 ->
                 "下载中 ${m.downloaded * 100 / m.size}% · 点暂停"
@@ -4195,6 +4301,20 @@ chatFolders = tg.currentChatFolders()
             }, photos.indexOf(m).coerceAtLeast(0))
             return
         }
+        if (m.kind == "video" || m.kind == "animation" || m.kind == "videonote" ||
+            (m.kind == "document" && m.mimeType.startsWith("video/"))) {
+            openVideoPlayer(
+                m.fileId, m.size,
+                m.fileName.ifBlank {
+                    when (m.kind) {
+                        "animation" -> "动图"
+                        "videonote" -> "视频消息"
+                        else -> "视频"
+                    }
+                },
+                m.caption, m.thumbPath, m.kind == "animation") { m.localPath }
+            return
+        }
         when {
             m.localPath.isNotEmpty() && File(m.localPath).exists() -> {
                 try {
@@ -4242,8 +4362,9 @@ chatFolders = tg.currentChatFolders()
             val next = viewerIndex + dir
             if (next in viewerItems.indices) {
                 viewerIndex = next
-                showViewerImage()
-            }
+                showViewerImage(enterDir = dir)
+                true
+            } else false
         }
         img.onTap = {
             val show = viewerTopBar?.visibility != View.VISIBLE
@@ -4340,6 +4461,7 @@ chatFolders = tg.currentChatFolders()
 
     private fun closePhotoViewer() {
         val overlay = viewerOverlay ?: return
+        viewerGen++
         (overlay.parent as? android.view.ViewGroup)?.removeView(overlay)
         viewerOverlay = null
         viewerImg = null; viewerCounter = null
@@ -4347,32 +4469,113 @@ chatFolders = tg.currentChatFolders()
         viewerCaptionScroll = null; viewerCaptionToggle = null
         viewerCaptionExpanded = false; viewerTopBar = null
         viewerItems = emptyList()
-        viewerBmp?.recycle(); viewerBmp = null
+        viewerShownPath = ""
+        for (bmp in viewerCache.values) if (!bmp.isRecycled) bmp.recycle()
+        viewerCache.clear()
+        viewerBmp = null
     }
 
-    private fun showViewerImage() {
+    private fun showViewerImage(
+        preserveTransform: Boolean = false, enterDir: Int = 0
+    ) {
         val item = viewerItems.getOrNull(viewerIndex) ?: return
         val img = viewerImg ?: return
-        // 原图没下完先看缩略图，后台下原图，下完 onFile 回调换图
+        val gen = ++viewerGen
+        // 原图没下完先看缩略图，后台下原图，下完 onFile 回调换图（保缩放位置）
         if (item.getPath().isEmpty()) item.startDownload()
         val path = item.getPath().ifEmpty { item.getThumb() }
-        val bmp = if (path.isNotEmpty() && File(path).exists())
-            decodeViewerBitmap(path) else null
-        val old = viewerBmp
-        viewerBmp = bmp
-        img.setViewerBitmap(bmp)
-        if (old != null && old !== bmp) old.recycle()
         viewerCounter?.text = "${viewerIndex + 1} / ${viewerItems.size}"
         val state = if (item.getPath().isEmpty()) "原图下载中…" else ""
         val cap = listOf(item.caption, state).filter { it.isNotBlank() }
             .joinToString("\n")
-        viewerCaptionText?.text = cap
-        viewerCaptionExpanded = false
-        viewerCaptionScroll?.scrollTo(0, 0)
-        applyViewerCaptionHeight()
-        viewerCaption?.visibility =
-            if (cap.isNotBlank() && viewerTopBar?.visibility == View.VISIBLE)
-                View.VISIBLE else View.GONE
+        if (!preserveTransform) {
+            viewerCaptionText?.text = cap
+            viewerCaptionExpanded = false
+            viewerCaptionScroll?.scrollTo(0, 0)
+            applyViewerCaptionHeight()
+            viewerCaption?.visibility =
+                if (cap.isNotBlank() && viewerTopBar?.visibility == View.VISIBLE)
+                    View.VISIBLE else View.GONE
+        } else if (viewerCaptionText?.text?.toString() != cap) {
+            viewerCaptionText?.text = cap
+            applyViewerCaptionHeight()
+        }
+        if (path.isEmpty() || !File(path).exists()) {
+            viewerShownPath = ""
+            viewerBmp = null
+            img.setViewerBitmap(null)
+            return
+        }
+        val cached = viewerCache[path]
+        if (cached != null && !cached.isRecycled) {
+            // 命中缓存（邻图预取过）直接显示，翻图零等待
+            viewerCache.remove(path); viewerCache[path] = cached
+            viewerShownPath = path
+            viewerBmp = cached
+            img.setViewerBitmap(cached, preserveTransform, enterDir)
+            trimViewerCache()
+            prefetchViewerNeighbors()
+            return
+        }
+        // 先拿缩略图顶上（小图主线程解码不卡），原图后台解完再换
+        val thumb = item.getThumb()
+        if (!preserveTransform && thumb.isNotEmpty() && thumb != path &&
+            File(thumb).exists()) {
+            decodeCover(thumb, 540, 720)?.let {
+                viewerShownPath = thumb
+                img.setViewerBitmap(it, false, enterDir)
+            }
+        }
+        viewerDecodeExec.execute {
+            val bmp = decodeViewerBitmap(path)
+            ui.post {
+                if (bmp == null) return@post
+                if (viewerOverlay == null) { bmp.recycle(); return@post }
+                viewerCache[path] = bmp
+                if (gen == viewerGen &&
+                    viewerItems.getOrNull(viewerIndex)?.fileId == item.fileId) {
+                    viewerShownPath = path
+                    viewerBmp = bmp
+                    // 缩略图换原图保住当前缩放/位置，不把用户正看的局部打回全图
+                    img.setViewerBitmap(bmp, preserveTransform ||
+                        viewerShownPath == thumb, 0)
+                }
+                trimViewerCache()
+                if (gen == viewerGen) prefetchViewerNeighbors()
+            }
+        }
+    }
+
+    // 预取前后邻图（只解已下载的，不额外下原图耗流量），滑过去即显
+    private fun prefetchViewerNeighbors() {
+        for (idx in listOf(viewerIndex - 1, viewerIndex + 1)) {
+            val n = viewerItems.getOrNull(idx) ?: continue
+            val path = n.getPath()
+            if (path.isEmpty() || !File(path).exists()) continue
+            if (viewerCache.containsKey(path)) continue
+            viewerDecodeExec.execute {
+                val bmp = decodeViewerBitmap(path) ?: return@execute
+                ui.post {
+                    if (viewerOverlay == null) { bmp.recycle(); return@post }
+                    if (!viewerCache.containsKey(path)) viewerCache[path] = bmp
+                    else bmp.recycle()
+                    trimViewerCache()
+                }
+            }
+        }
+    }
+
+    // 缓存封顶 3 张 / 56MB，淘汰最旧的（当前显示的不淘汰）
+    private fun trimViewerCache() {
+        var bytes = viewerCache.values.sumOf { it.byteCount.toLong() }
+        val it = viewerCache.entries.iterator()
+        while ((viewerCache.size > 3 || bytes > 56L * 1024 * 1024) && it.hasNext()) {
+            val e = it.next()
+            if (e.key == viewerShownPath) continue
+            bytes -= e.value.byteCount
+            it.remove()
+            if (!e.value.isRecycled) e.value.recycle()
+        }
     }
 
     // 说明条限高：短文按内容高；长文默认折叠约 3 行，展开后条内滚动，
@@ -4404,6 +4607,7 @@ chatFolders = tg.currentChatFolders()
             sample *= 2
         BitmapFactory.decodeFile(path, BitmapFactory.Options().apply {
             inSampleSize = sample
+            inPreferredConfig = android.graphics.Bitmap.Config.ARGB_8888
         })
     } catch (_: OutOfMemoryError) {
         coverCache.evictAll(); logMem("viewerOOM"); null
@@ -4470,12 +4674,352 @@ chatFolders = tg.currentChatFolders()
     }
 
 
+    // ---------- 内置视频播放器 ----------
+    // 聊天/评论/文件夹里的视频点开全屏播放：已下载播本地，没下完走本地
+    // Range 流服务边下边播（和黄果短剧同一套，播放器要哪段 TDLib 下哪段），
+    // 进度可拖、倍速可切、点画面显隐控制条，不再跳外部播放器。
+    private fun openVideoPlayer(
+        fileId: Int, size: Long, title: String, caption: String,
+        thumbPath: String, loop: Boolean = false, getPath: () -> String
+    ) {
+        if (fileId == 0) return
+        closeVideoPlayer()
+        videoFileId = fileId; videoSize = size; videoTitle = title
+        videoGetPath = getPath; videoLoop = loop
+        videoSpeed = 1f; videoPrepared = false; videoCompleted = false
+        videoError = false; videoScrubbing = false; videoSeekOnPreparedMs = 0
+        val overlay = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+            layoutParams = FrameLayout.LayoutParams(-1, -1)
+            isClickable = true
+            keepScreenOn = true
+        }
+        val cover = ImageView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(-1, -1)
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            alpha = 0.5f
+        }
+        if (thumbPath.isNotEmpty()) {
+            decodeCover(thumbPath, 540, 720)?.let { cover.setImageBitmap(it) }
+        }
+        overlay.addView(cover)
+        videoCoverImg = cover
+        val video = VideoView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(-1, -1, Gravity.CENTER)
+        }
+        overlay.addView(video)
+        videoView = video
+        var downMs = 0L; var downX = 0f; var downY = 0f
+        video.setOnTouchListener { _, ev ->
+            when (ev.actionMasked) {
+                android.view.MotionEvent.ACTION_DOWN -> {
+                    downMs = ev.eventTime; downX = ev.x; downY = ev.y
+                }
+                android.view.MotionEvent.ACTION_UP -> {
+                    if (ev.eventTime - downMs < 350 &&
+                        kotlin.math.abs(ev.x - downX) < dp(24) &&
+                        kotlin.math.abs(ev.y - downY) < dp(24)) {
+                        val show = videoTopBar?.visibility != View.VISIBLE
+                        videoTopBar?.visibility = if (show) View.VISIBLE else View.GONE
+                        videoBottomBar?.visibility = if (show) View.VISIBLE else View.GONE
+                        if (!show) videoCenterBtn?.visibility = View.GONE
+                        else if (!video.isPlaying) videoCenterBtn?.visibility = View.VISIBLE
+                    }
+                }
+            }
+            true
+        }
+        val statusBarH = resources.getIdentifier(
+            "status_bar_height", "dimen", "android").let {
+            if (it > 0) resources.getDimensionPixelSize(it) else dp(24)
+        }
+        // 顶栏：返回 + 标题（单行省略）
+        val topBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(6), dp(8) + statusBarH, dp(16), dp(8))
+            setBackgroundColor(Color.argb(120, 0, 0, 0))
+            layoutParams = FrameLayout.LayoutParams(-1, -2).apply {
+                gravity = Gravity.TOP
+            }
+        }
+        topBar.addView(ImageButton(this).apply {
+            setImageResource(R.drawable.ic_back)
+            contentDescription = "返回"
+            setColorFilter(Color.WHITE)
+            setBackgroundResource(android.R.drawable.list_selector_background)
+            layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
+            setOnClickListener { closeVideoPlayer() }
+        })
+        topBar.addView(TextView(this).apply {
+            text = listOf(title, caption).filter { it.isNotBlank() }
+                .joinToString(" · ").ifBlank { "视频" }
+            setTextColor(Color.WHITE); textSize = 16f
+            maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+        })
+        overlay.addView(topBar)
+        videoTopBar = topBar
+        // 中间大播放钮：暂停/播完/出错时显示
+        videoCenterBtn = ImageButton(this).apply {
+            setImageResource(R.drawable.ic_play)
+            contentDescription = "播放"
+            setColorFilter(Color.WHITE)
+            setPadding(dp(18), dp(18), dp(18), dp(18))
+            background = android.graphics.drawable.GradientDrawable().apply {
+                shape = android.graphics.drawable.GradientDrawable.OVAL
+                setColor(Color.argb(150, 0, 0, 0))
+            }
+            layoutParams = FrameLayout.LayoutParams(dp(76), dp(76)).apply {
+                gravity = Gravity.CENTER
+            }
+            visibility = View.GONE
+            setOnClickListener { toggleVideoPlay() }
+        }
+        overlay.addView(videoCenterBtn)
+        // 状态行：缓冲/出错提示，底部控制条上方居中
+        videoStatusTv = TextView(this).apply {
+            setTextColor(Color.WHITE); textSize = 14f
+            gravity = Gravity.CENTER
+            setShadowLayer(dp(3).toFloat(), 0f, dp(1).toFloat(),
+                Color.argb(180, 0, 0, 0))
+            layoutParams = FrameLayout.LayoutParams(-1, -2).apply {
+                gravity = Gravity.BOTTOM
+                bottomMargin = dp(92); leftMargin = dp(24); rightMargin = dp(24)
+            }
+        }
+        overlay.addView(videoStatusTv)
+        // 底部控制条：播放/暂停 + 当前时间 + 进度拖动 + 总时长 + 倍速
+        val bottom = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(10), dp(10), dp(14), dp(18))
+            setBackgroundColor(Color.argb(120, 0, 0, 0))
+            layoutParams = FrameLayout.LayoutParams(-1, -2).apply {
+                gravity = Gravity.BOTTOM
+            }
+        }
+        videoPlayBtn = ImageButton(this).apply {
+            setImageResource(R.drawable.ic_pause)
+            contentDescription = "播放/暂停"
+            setColorFilter(Color.WHITE)
+            setBackgroundResource(android.R.drawable.list_selector_background)
+            layoutParams = LinearLayout.LayoutParams(dp(46), dp(46))
+            setOnClickListener { toggleVideoPlay() }
+        }
+        bottom.addView(videoPlayBtn)
+        videoTimeTv = TextView(this).apply {
+            setTextColor(Color.WHITE); textSize = 13f
+            text = "0:00 / 0:00"
+            setPadding(dp(4), 0, dp(4), 0)
+        }
+        bottom.addView(videoTimeTv)
+        videoSeek = SeekBar(this).apply {
+            max = 1000
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                    if (fromUser) {
+                        val dur = videoView?.duration ?: 0
+                        if (dur > 0) videoTimeTv?.text =
+                            "${fmtDur((dur.toLong() * p / 1000 / 1000).toInt())} / " +
+                            fmtDur(dur / 1000)
+                    }
+                }
+                override fun onStartTrackingTouch(sb: SeekBar?) {
+                    videoScrubbing = true
+                }
+                override fun onStopTrackingTouch(sb: SeekBar?) {
+                    videoScrubbing = false
+                    val v = videoView ?: return
+                    val dur = v.duration
+                    if (dur > 0) {
+                        videoCompleted = false
+                        v.seekTo((dur.toLong() * (sb?.progress ?: 0) / 1000).toInt())
+                    }
+                }
+            })
+        }
+        bottom.addView(videoSeek)
+        videoSpeedBtn = TextView(this).apply {
+            text = "1.0x"
+            setTextColor(Color.WHITE); textSize = 15f
+            gravity = Gravity.CENTER
+            minWidth = dp(54)
+            setPadding(dp(8), dp(10), dp(4), dp(10))
+            setOnClickListener { cycleVideoSpeed() }
+        }
+        bottom.addView(videoSpeedBtn)
+        overlay.addView(bottom)
+        videoBottomBar = bottom
+        videoOverlay = overlay
+        (window.decorView as android.view.ViewGroup).addView(overlay)
+        video.setOnPreparedListener { mp ->
+            videoMp = mp
+            videoPrepared = true; videoError = false
+            mp.isLooping = videoLoop
+            applyVideoSpeed()
+            if (videoSeekOnPreparedMs > 0) {
+                mp.seekTo(videoSeekOnPreparedMs)
+                videoSeekOnPreparedMs = 0
+            }
+            videoCoverImg?.visibility = View.GONE
+            videoStatusTv?.text = ""
+            videoCenterBtn?.visibility = View.GONE
+            video.start()
+            videoPlayBtn?.setImageResource(R.drawable.ic_pause)
+        }
+        video.setOnInfoListener { _, what, _ ->
+            when (what) {
+                android.media.MediaPlayer.MEDIA_INFO_BUFFERING_START ->
+                    videoStatusTv?.text = "缓冲中…"
+                android.media.MediaPlayer.MEDIA_INFO_BUFFERING_END ->
+                    if (!videoError) videoStatusTv?.text = ""
+            }
+            false
+        }
+        video.setOnCompletionListener {
+            if (!videoLoop) {
+                videoCompleted = true
+                videoPlayBtn?.setImageResource(R.drawable.ic_play)
+                videoCenterBtn?.visibility = View.VISIBLE
+                videoSeek?.progress = 1000
+            }
+        }
+        video.setOnErrorListener { _, _, _ ->
+            videoError = true; videoPrepared = false
+            videoStatusTv?.text = "播放出错，点播放重试"
+            videoPlayBtn?.setImageResource(R.drawable.ic_play)
+            videoCenterBtn?.visibility = View.VISIBLE
+            true
+        }
+        startVideoTick()
+        loadVideoSource(0)
+    }
+
+    private fun loadVideoSource(seekMs: Int) {
+        val video = videoView ?: return
+        videoSeekOnPreparedMs = seekMs
+        videoPrepared = false; videoCompleted = false; videoError = false
+        videoCoverImg?.visibility = View.VISIBLE
+        videoSeek?.progress = 0
+        videoTimeTv?.text = "0:00 / 0:00"
+        try { video.stopPlayback() } catch (_: Throwable) {}
+        val local = videoGetPath?.invoke().orEmpty()
+        if (local.isNotEmpty() && File(local).exists()) {
+            videoStatusTv?.text = "加载中…"
+            video.setVideoPath(local)
+        } else if (videoSize > 0) {
+            // 边下边播：本地流服务按 Range 让 TDLib 同步下载
+            videoStatusTv?.text = "边下边播，缓冲中…"
+            dramaStreamSizes[videoFileId] = videoSize
+            ensureDramaServer()
+            if (dramaServerPort == 0) {
+                videoStatusTv?.text = "本地播放服务启动失败"
+                videoError = true
+                videoCenterBtn?.visibility = View.VISIBLE
+                return
+            }
+            video.setVideoURI(Uri.parse(
+                "http://127.0.0.1:$dramaServerPort/$videoFileId.mp4"))
+        } else {
+            // 大小未知没法按段流：先整文件下载，下完再点开
+            videoStatusTv?.text = "正在下载，下载完点开播放"
+            videoError = true
+            tg.download(videoFileId)
+            videoCenterBtn?.visibility = View.VISIBLE
+            return
+        }
+        video.requestFocus()
+    }
+
+    private fun toggleVideoPlay() {
+        val v = videoView ?: return
+        if (videoOverlay == null) return
+        when {
+            videoError || !videoPrepared -> {
+                val pos = try { v.currentPosition } catch (_: Throwable) { 0 }
+                loadVideoSource(if (videoCompleted) 0 else pos)
+            }
+            v.isPlaying -> {
+                v.pause()
+                videoPlayBtn?.setImageResource(R.drawable.ic_play)
+                videoCenterBtn?.visibility = View.VISIBLE
+            }
+            else -> {
+                if (videoCompleted) {
+                    v.seekTo(0); videoCompleted = false
+                }
+                v.start()
+                videoPlayBtn?.setImageResource(R.drawable.ic_pause)
+                videoCenterBtn?.visibility = View.GONE
+            }
+        }
+    }
+
+    private fun cycleVideoSpeed() {
+        val speeds = listOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f)
+        val idx = speeds.indexOfFirst { kotlin.math.abs(it - videoSpeed) < 0.01f }
+        videoSpeed = speeds[(idx + 1).mod(speeds.size)]
+        videoSpeedBtn?.text = "${videoSpeed}x"
+        applyVideoSpeed()
+    }
+
+    private fun applyVideoSpeed() {
+        val mp = videoMp ?: return
+        try {
+            mp.playbackParams = mp.playbackParams.setSpeed(videoSpeed)
+        } catch (_: Throwable) {}
+    }
+
+    private fun startVideoTick() {
+        stopVideoTick()
+        val r = object : Runnable {
+            override fun run() {
+                if (videoOverlay == null) return
+                val v = videoView
+                if (v != null && videoPrepared && v.duration > 0 && !videoScrubbing) {
+                    videoSeek?.progress =
+                        (v.currentPosition.toLong() * 1000 / v.duration).toInt()
+                    videoTimeTv?.text =
+                        "${fmtDur(v.currentPosition / 1000)} / ${fmtDur(v.duration / 1000)}"
+                }
+                ui.postDelayed(this, 500)
+            }
+        }
+        videoTick = r
+        ui.postDelayed(r, 500)
+    }
+
+    private fun stopVideoTick() {
+        videoTick?.let { ui.removeCallbacks(it) }
+        videoTick = null
+    }
+
+    private fun closeVideoPlayer() {
+        val overlay = videoOverlay ?: return
+        stopVideoTick()
+        try { videoView?.stopPlayback() } catch (_: Throwable) {}
+        (overlay.parent as? android.view.ViewGroup)?.removeView(overlay)
+        videoOverlay = null; videoView = null; videoMp = null
+        videoTopBar = null; videoBottomBar = null; videoCenterBtn = null
+        videoPlayBtn = null; videoSeek = null; videoTimeTv = null
+        videoStatusTv = null; videoSpeedBtn = null; videoCoverImg = null
+        videoGetPath = null; videoFileId = 0; videoSize = 0
+        videoPrepared = false; videoCompleted = false; videoError = false
+        videoResumeOnShow = false
+    }
+
 // ---------- 黄果短剧 ----------
 // 发现页卡片点进竖屏播放页：默认第一集，看过按历史（哪集+进度）续播；
 // 上下滑切不同剧；右上三杠打开剧集发现页，按第三个标签（题材）分类。
 // 频道帖标签格式：#黄果短剧 #第1季 #题材，留言区视频按顺序就是集数。
 private var dramaOverlay: FrameLayout? = null
 private var dramaCatalog: FrameLayout? = null
+private var catalogSwipeDownX = 0f
+private var catalogSwipeDownY = 0f
+private var catalogSwipeDownMs = 0L
+private var catalogSwiping = false
 private var dramaEpSheet: FrameLayout? = null
 private var dramaVideo: VideoView? = null
 private var dramaFolderId = 0L
@@ -4497,6 +5041,9 @@ private var dramaEpStripScroll: HorizontalScrollView? = null
 private var dramaClearBtn: TextView? = null
 private var dramaInfoVisible = true
 private var dramaTick: Runnable? = null
+private var dramaMp: android.media.MediaPlayer? = null
+private var dramaSpeed = 1f
+private var dramaSpeedBtn: TextView? = null
 private var dramaSaveCounter = 0
 private var dramaServer: java.net.ServerSocket? = null
 private var dramaServerPort = 0
@@ -4645,6 +5192,23 @@ private fun openDramaPlayer(folder: Folder? = null) {
         setPadding(dp(8), 0, 0, 0)
     }
     progRow.addView(dramaTimeTv)
+    dramaSpeedBtn = TextView(this).apply {
+        text = "${dramaSpeed}x"
+        setTextColor(Color.WHITE); textSize = 14f
+        gravity = Gravity.CENTER
+        minWidth = dp(50)
+        setPadding(dp(6), dp(8), 0, dp(8))
+        setOnClickListener {
+            val speeds = listOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f)
+            val idx = speeds.indexOfFirst { kotlin.math.abs(it - dramaSpeed) < 0.01f }
+            dramaSpeed = speeds[(idx + 1).mod(speeds.size)]
+            text = "${dramaSpeed}x"
+            try {
+                dramaMp?.let { it.playbackParams = it.playbackParams.setSpeed(dramaSpeed) }
+            } catch (_: Throwable) {}
+        }
+    }
+    progRow.addView(dramaSpeedBtn)
     bottom.addView(progRow)
     // 选集条：点「选集」开抽屉，集数横滑点播，当前集橙色
     val stripRow = LinearLayout(this).apply {
@@ -4696,6 +5260,8 @@ private fun openDramaPlayer(folder: Folder? = null) {
     dramaOverlay = overlay
     (window.decorView as android.view.ViewGroup).addView(overlay)
     video.setOnPreparedListener { mp ->
+        dramaMp = mp
+        try { mp.playbackParams = mp.playbackParams.setSpeed(dramaSpeed) } catch (_: Throwable) {}
         if (dramaSeekToMs > 0) {
             mp.seekTo(dramaSeekToMs)
             dramaSeekToMs = 0
@@ -4914,6 +5480,7 @@ private fun closeDramaPlayer() {
     dramaTimeTv = null; dramaPlayBtn = null; dramaCoverImg = null
     dramaTopBar = null; dramaBottom = null; dramaEpStrip = null
     dramaEpStripScroll = null; dramaClearBtn = null; dramaInfoVisible = true
+    dramaMp = null; dramaSpeedBtn = null
     dramaPlaying = false
 }
 
@@ -4941,7 +5508,7 @@ private fun openDramaCatalog() {
         imageTintList = ColorStateList.valueOf(cOnSurface)
         setBackgroundResource(android.R.drawable.list_selector_background)
         layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
-        setOnClickListener { closeDramaCatalog() }
+        setOnClickListener { closeDramaCatalog(animated = true) }
     })
     header.addView(text("黄果短剧 · 剧集发现",
         com.google.android.material.R.style.TextAppearance_Material3_TitleLarge).apply {
@@ -4985,11 +5552,31 @@ private fun openDramaCatalog() {
     page.addView(col)
     dramaCatalog = page
     overlay.addView(page)
+    // 整页从右推入，和右滑退出成对
+    page.post {
+        page.translationX = page.width.toFloat()
+        page.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+        page.animate().translationX(0f).setDuration(240)
+            .setInterpolator(android.view.animation.DecelerateInterpolator())
+            .withEndAction { page.setLayerType(View.LAYER_TYPE_NONE, null) }
+            .start()
+    }
 }
 
-private fun closeDramaCatalog() {
-    dramaCatalog?.let { (it.parent as? android.view.ViewGroup)?.removeView(it) }
+private fun closeDramaCatalog(animated: Boolean = false) {
+    val page = dramaCatalog ?: return
     dramaCatalog = null
+    catalogSwiping = false
+    if (animated && page.width > 0) {
+        page.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+        page.animate().translationX(page.width.toFloat()).setDuration(220)
+            .setInterpolator(android.view.animation.DecelerateInterpolator())
+            .withEndAction {
+                (page.parent as? android.view.ViewGroup)?.removeView(page)
+            }.start()
+    } else {
+        (page.parent as? android.view.ViewGroup)?.removeView(page)
+    }
 }
 
 // 选集抽屉：底部白抽屉，封面+标题+全集数，简介/选集两页，
@@ -6060,7 +6647,7 @@ private fun serveDramaStream(sock: java.net.Socket) {
 // 查看器图片控件：矩阵缩放拖动。双指捏合缩放（1~5 倍）、放大后单指拖动、
 // 双击放大 2.5 倍/还原、未放大时左右滑翻图、单击显隐顶栏。
 private class ZoomImageView(context: Context) : ImageView(context) {
-    var onSwipe: ((Int) -> Unit)? = null
+    var onSwipe: ((Int) -> Boolean)? = null
     var onTap: (() -> Unit)? = null
     private val matrix = android.graphics.Matrix()
     private var bmpW = 0
@@ -6073,37 +6660,82 @@ private class ZoomImageView(context: Context) : ImageView(context) {
     private var lastY = 0f
     private var downX = 0f
     private var downY = 0f
+    private var downMs = 0L
     private var dragging = false
+    private var anim: android.animation.ValueAnimator? = null
+    private var swipeAnimating = false
+    private val scroller = android.widget.OverScroller(context)
+    private var velocityTracker: android.view.VelocityTracker? = null
+    private val touchSlop =
+        android.view.ViewConfiguration.get(context).scaledTouchSlop.toFloat()
+    private val minFling =
+        android.view.ViewConfiguration.get(context).scaledMinimumFlingVelocity.toFloat()
 
-    init { scaleType = ScaleType.MATRIX }
+    init {
+        scaleType = ScaleType.MATRIX
+        // 硬件层：缩放/拖动只平移纹理，大图每帧重绘不再卡
+        setLayerType(LAYER_TYPE_HARDWARE, null)
+    }
 
-    fun setViewerBitmap(bmp: android.graphics.Bitmap?) {
+    fun setViewerBitmap(
+        bmp: android.graphics.Bitmap?,
+        preserveTransform: Boolean = false,
+        enterDir: Int = 0
+    ) {
+        cancelAnim()
+        scroller.forceFinished(true)
+        swipeAnimating = false
         setImageBitmap(bmp)
+        (drawable as? android.graphics.drawable.BitmapDrawable)?.paint?.apply {
+            isFilterBitmap = true; isDither = true
+        }
+        val oldW = bmpW; val oldH = bmpH
         bmpW = bmp?.width ?: 0
         bmpH = bmp?.height ?: 0
+        if (bmpW == 0 || width == 0) { scale = 1f; return }
+        fitScale = minOf(width.toFloat() / bmpW, height.toFloat() / bmpH)
+        if (preserveTransform && oldW > 0 && oldH > 0) {
+            // 缩略图换原图：显示尺寸不变，缩放/位置原样保留
+            clampHard(); applyMatrix(); return
+        }
         scale = 1f
-        fit()
+        tx = centerTx(); ty = centerTy()
+        if (enterDir != 0) {
+            // 新图从滑动方向那侧推入，跟手滑出的旧图成对
+            tx += enterDir * width
+            applyMatrix()
+            animateTo(scale, centerTx(), centerTy(), 200)
+        } else applyMatrix()
     }
 
     override fun onSizeChanged(w: Int, h: Int, ow: Int, oh: Int) {
         super.onSizeChanged(w, h, ow, oh)
-        fit()
-    }
-
-    private fun fit() {
-        if (bmpW == 0 || width == 0) return
-        fitScale = minOf(width.toFloat() / bmpW, height.toFloat() / bmpH)
-        clamp()
+        if (bmpW == 0 || w == 0) return
+        fitScale = minOf(w.toFloat() / bmpW, h.toFloat() / bmpH)
+        if (scale <= 1.05f) { scale = 1f; tx = centerTx(); ty = centerTy() }
+        else clampHard()
         applyMatrix()
     }
 
-    private fun clamp() {
-        val dispW = bmpW * fitScale * scale
-        val dispH = bmpH * fitScale * scale
-        tx = if (dispW <= width) (width - dispW) / 2f
-             else tx.coerceIn(width - dispW, 0f)
-        ty = if (dispH <= height) (height - dispH) / 2f
-             else ty.coerceIn(height - dispH, 0f)
+    private fun dispW() = bmpW * fitScale * scale
+    private fun dispH() = bmpH * fitScale * scale
+    private fun centerTx() = (width - dispW()) / 2f
+    private fun centerTy() = (height - dispH()) / 2f
+    private fun minTx() = minOf(centerTx(), width - dispW())
+    private fun maxTx() = maxOf(centerTx(), 0f)
+    private fun minTy() = minOf(centerTy(), height - dispH())
+    private fun maxTy() = maxOf(centerTy(), 0f)
+
+    private fun clampHard() {
+        tx = tx.coerceIn(minTx(), maxTx())
+        ty = ty.coerceIn(minTy(), maxTy())
+    }
+
+    // 拖出边界橡皮筋阻力，松手弹回，不硬撞墙
+    private fun rubber(v: Float, lo: Float, hi: Float): Float = when {
+        v < lo -> lo + (v - lo) * 0.35f
+        v > hi -> hi + (v - hi) * 0.35f
+        else -> v
     }
 
     private fun applyMatrix() {
@@ -6113,44 +6745,110 @@ private class ZoomImageView(context: Context) : ImageView(context) {
         imageMatrix = matrix
     }
 
-    private fun zoomTo(newScale: Float, focusX: Float, focusY: Float) {
-        val target = newScale.coerceIn(1f, 5f)
-        if (target == scale) return
-        // 以手指焦点为中心缩放：焦点下的图片点不动
+    private fun cancelAnim() { anim?.cancel(); anim = null }
+
+    private fun animateTo(
+        targetScale: Float, targetTx: Float, targetTy: Float,
+        durMs: Long, end: (() -> Unit)? = null
+    ) {
+        cancelAnim()
+        val s0 = scale; val x0 = tx; val y0 = ty
+        anim = android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = durMs
+            interpolator = android.view.animation.DecelerateInterpolator()
+            addUpdateListener { a ->
+                val f = a.animatedValue as Float
+                scale = s0 + (targetScale - s0) * f
+                tx = x0 + (targetTx - x0) * f
+                ty = y0 + (targetTy - y0) * f
+                applyMatrix()
+            }
+            addListener(object : android.animation.AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: android.animation.Animator) {
+                    if (anim === this@apply) anim = null
+                    end?.invoke()
+                }
+                override fun onAnimationCancel(animation: android.animation.Animator) {
+                    if (anim === this@apply) anim = null
+                }
+            })
+            start()
+        }
+    }
+
+    // 以焦点为中心算目标位移后动画过去（双击缩放/捏合回弹共用）
+    private fun zoomAnimated(targetScale: Float, focusX: Float, focusY: Float) {
+        val target = targetScale.coerceIn(1f, 5f)
         val ratio = target / scale
-        tx = focusX - (focusX - tx) * ratio
-        ty = focusY - (focusY - ty) * ratio
+        var ntx = focusX - (focusX - tx) * ratio
+        var nty = focusY - (focusY - ty) * ratio
+        val keepScale = scale
         scale = target
-        clamp(); applyMatrix()
+        ntx = ntx.coerceIn(minTx(), maxTx())
+        nty = nty.coerceIn(minTy(), maxTy())
+        scale = keepScale
+        animateTo(target, ntx, nty, 240)
     }
 
     private val scaleDetector = android.view.ScaleGestureDetector(context,
         object : android.view.ScaleGestureDetector.SimpleOnScaleGestureListener() {
             override fun onScale(d: android.view.ScaleGestureDetector): Boolean {
-                zoomTo(scale * d.scaleFactor, d.focusX, d.focusY)
+                // 捏合可过冲到 0.85~5.5，松手回弹，手感不僵
+                val target = (scale * d.scaleFactor).coerceIn(0.85f, 5.5f)
+                val ratio = target / scale
+                tx = d.focusX - (d.focusX - tx) * ratio
+                ty = d.focusY - (d.focusY - ty) * ratio
+                scale = target
+                tx = rubber(tx, minTx(), maxTx())
+                ty = rubber(ty, minTy(), maxTy())
+                applyMatrix()
                 return true
+            }
+            override fun onScaleEnd(d: android.view.ScaleGestureDetector) {
+                if (scale < 1f) zoomAnimated(1f, d.focusX, d.focusY)
+                else if (scale > 5f) zoomAnimated(5f, d.focusX, d.focusY)
+                else {
+                    val cx = tx.coerceIn(minTx(), maxTx())
+                    val cy = ty.coerceIn(minTy(), maxTy())
+                    if (cx != tx || cy != ty) animateTo(scale, cx, cy, 200)
+                }
             }
         })
 
     private val gestureDetector = android.view.GestureDetector(context,
         object : android.view.GestureDetector.SimpleOnGestureListener() {
             override fun onDoubleTap(e: android.view.MotionEvent): Boolean {
-                if (scale > 1.05f) zoomTo(1f, e.x, e.y)
-                else zoomTo(2.5f, e.x, e.y)
+                if (scale > 1.05f) zoomAnimated(1f, e.x, e.y)
+                else zoomAnimated(2.5f, e.x, e.y)
                 return true
             }
             override fun onSingleTapConfirmed(e: android.view.MotionEvent): Boolean {
                 onTap?.invoke(); return true
             }
-        })
+        }).apply { setIsLongpressEnabled(false) }
+
+    override fun computeScroll() {
+        if (scroller.computeScrollOffset()) {
+            tx = scroller.currX.toFloat()
+            ty = scroller.currY.toFloat()
+            applyMatrix()
+            postInvalidateOnAnimation()
+        }
+    }
 
     override fun onTouchEvent(ev: android.view.MotionEvent): Boolean {
+        if (swipeAnimating) return true
         scaleDetector.onTouchEvent(ev)
         gestureDetector.onTouchEvent(ev)
+        if (velocityTracker == null)
+            velocityTracker = android.view.VelocityTracker.obtain()
+        velocityTracker?.addMovement(ev)
         when (ev.actionMasked) {
             android.view.MotionEvent.ACTION_DOWN -> {
+                cancelAnim()
+                scroller.forceFinished(true)
                 lastX = ev.x; lastY = ev.y
-                downX = ev.x; downY = ev.y
+                downX = ev.x; downY = ev.y; downMs = ev.eventTime
                 dragging = false
                 parent?.requestDisallowInterceptTouchEvent(true)
             }
@@ -6158,32 +6856,78 @@ private class ZoomImageView(context: Context) : ImageView(context) {
                 if (ev.pointerCount == 1 && !scaleDetector.isInProgress) {
                     val dx = ev.x - lastX
                     val dy = ev.y - lastY
-                    if (scale > 1.05f) {
-                        // 放大状态单指拖动看图
-                        tx += dx; ty += dy
-                        clamp(); applyMatrix()
+                    if (!dragging &&
+                        kotlin.math.hypot(ev.x - downX, ev.y - downY) > touchSlop)
                         dragging = true
-                    } else if (kotlin.math.abs(ev.x - downX) > width * 0.04f) {
-                        dragging = true
+                    if (dragging) {
+                        if (scale > 1.05f) {
+                            tx = rubber(tx + dx, minTx(), maxTx())
+                            ty = rubber(ty + dy, minTy(), maxTy())
+                        } else {
+                            // 未放大跟手横滑翻图，图跟着手指走
+                            tx = centerTx() + (ev.x - downX)
+                            ty = centerTy()
+                        }
+                        applyMatrix()
                     }
                 }
                 lastX = ev.x; lastY = ev.y
             }
             android.view.MotionEvent.ACTION_UP,
             android.view.MotionEvent.ACTION_CANCEL -> {
-                if (scale <= 1.05f && ev.actionMasked ==
-                    android.view.MotionEvent.ACTION_UP) {
+                val cancelled =
+                    ev.actionMasked == android.view.MotionEvent.ACTION_CANCEL
+                velocityTracker?.computeCurrentVelocity(1000)
+                val vx = velocityTracker?.xVelocity ?: 0f
+                val vy = velocityTracker?.yVelocity ?: 0f
+                velocityTracker?.recycle(); velocityTracker = null
+                if (!cancelled && dragging && scale <= 1.05f) {
+                    // 距离过 1/6 屏或甩动速度够就翻图，否则弹回原位
                     val dx = ev.x - downX
                     val dy = ev.y - downY
-                    // 未放大左右滑翻图：横向明显大于纵向且过阈值
-                    if (kotlin.math.abs(dx) > width * 0.18f &&
-                        kotlin.math.abs(dx) > kotlin.math.abs(dy) * 1.5f) {
-                        onSwipe?.invoke(if (dx < 0) 1 else -1)
+                    val dir = when {
+                        dx < -width / 6f || vx < -900f -> 1
+                        dx > width / 6f || vx > 900f -> -1
+                        else -> 0
                     }
+                    if (dir != 0 && kotlin.math.abs(dx) > kotlin.math.abs(dy)) {
+                        swipeAnimating = true
+                        animateTo(1f, centerTx() - dir * width, centerTy(), 180) {
+                            swipeAnimating = false
+                            val accepted = onSwipe?.invoke(dir) == true
+                            if (!accepted) {
+                                // 到头了：从推出去的位置弹回来
+                                animateTo(1f, centerTx(), centerTy(), 220)
+                            }
+                        }
+                    } else animateTo(1f, centerTx(), centerTy(), 220)
+                } else if (!cancelled && dragging && scale > 1.05f) {
+                    val cx = tx.coerceIn(minTx(), maxTx())
+                    val cy = ty.coerceIn(minTy(), maxTy())
+                    if (cx != tx || cy != ty) {
+                        animateTo(scale, cx, cy, 200)
+                    } else if (kotlin.math.hypot(vx, vy) > minFling) {
+                        // 放大拖动松手惯性滑动，撞边停
+                        scroller.fling(
+                            tx.toInt(), ty.toInt(), vx.toInt(), vy.toInt(),
+                            minTx().toInt(), maxTx().toInt(),
+                            minTy().toInt(), maxTy().toInt())
+                        postInvalidateOnAnimation()
+                    }
+                } else if (scale < 1.05f && scale != 1f &&
+                    !scaleDetector.isInProgress) {
+                    zoomAnimated(1f, width / 2f, height / 2f)
                 }
-                if (scale < 1.05f && scale != 1f) zoomTo(1f, width / 2f, height / 2f)
+                dragging = false
             }
         }
         return true
+    }
+
+    override fun onDetachedFromWindow() {
+        cancelAnim()
+        scroller.forceFinished(true)
+        velocityTracker?.recycle(); velocityTracker = null
+        super.onDetachedFromWindow()
     }
 }

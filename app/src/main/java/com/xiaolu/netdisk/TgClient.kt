@@ -121,6 +121,10 @@ private val senderFetchPending = mutableSetOf<Long>()
 @Volatile private var mePhotoPath: String = ""
 @Volatile private var openHistoryChatId: Long = 0
 private val historyMsgs = mutableListOf<ChatMsg>()
+// 历史分页加载中：期间新消息/发送者回调只更新 historyMsgs 不单独回调界面，
+// 免得界面先收到 1 条就当加载完了；分页每刷出一批由 publishHistory 统一回调
+@Volatile private var historyGen = 0
+@Volatile private var historyLoadingChatId: Long = 0
 @Volatile private var lastUnknownChatReloadMs = 0L
 fun currentPrivates(): List<ContactEntry> = cachedPrivates
 
@@ -420,6 +424,7 @@ fresh.senderName = historyMsgs[idx].senderName
 historyMsgs[idx] = fresh
 } else if (historyMsgs.none { it.id == m.id }) historyMsgs.add(fresh)
 }
+if (historyLoadingChatId != m.chatId)
 cb.onChatHistory(m.chatId, synchronized(historyMsgs) { historyMsgs.toList() })
 }
 cb.onChatUpdated(m.chatId)
@@ -433,6 +438,7 @@ for (h in historyMsgs) if (h.id == obj.oldMessageId || h.id == m.id) {
 h.sending = false; h.sendFailed = true
 }
 }
+if (historyLoadingChatId != m.chatId)
 cb.onChatHistory(m.chatId, synchronized(historyMsgs) { historyMsgs.toList() })
 }
 cb.onError("消息发送失败，检查连接后重试")
@@ -450,6 +456,7 @@ fillContent(fresh, obj.newContent)
 historyMsgs[idx] = fresh
 }
 }
+if (historyLoadingChatId != obj.chatId)
 cb.onChatHistory(obj.chatId, synchronized(historyMsgs) { historyMsgs.toList() })
 }
 }
@@ -981,6 +988,7 @@ synchronized(historyMsgs) {
 if (historyMsgs.none { it.id == m.id }) historyMsgs.add(toChatMsg(m))
 }
 autoDownloadHistoryMedia()
+if (historyLoadingChatId != m.chatId)
 cb.onChatHistory(m.chatId, synchronized(historyMsgs) { historyMsgs.toList() })
 markRead(m.chatId, listOf(m.id))
 }
@@ -988,25 +996,98 @@ markRead(m.chatId, listOf(m.id))
 
 fun openChatHistory(chatId: Long) {
 openHistoryChatId = chatId
+val gen = ++historyGen
+historyLoadingChatId = chatId
+synchronized(historyMsgs) { historyMsgs.clear() }
 send(TdApi.OpenChat(chatId), {}, {}, quietError = true)
-send(TdApi.GetChatHistory(chatId, 0, 0, 50, false), { obj ->
-val msgs = (obj as? TdApi.Messages)?.messages?.toList() ?: emptyList()
-synchronized(historyMsgs) {
-historyMsgs.clear()
-historyMsgs.addAll(msgs.map { toChatMsg(it) }.sortedBy { it.id })
+// 根源：TDLib 本地库里没加载过的会话，第一次 GetChatHistory 只回本地已知的
+// 最后一条（聊天列表带的那条），其余历史在后台从服务器拉，要继续分页
+// （fromMessageId=已拉到的最旧一条）才会一批批出来。旧版只拉一次就当完成，
+// 所以点进去只显示一条，退出再进时本地已有缓存才刷出历史。
+// 现在分页续拉到 50 条为止，每批先刷给界面；没拉出新条时延迟重试几轮
+// 等服务器那批落地，不用退出重进。
+fetchHistoryPage(chatId, gen, 0, linkedMapOf(), 0)
 }
-cb.onChatHistory(chatId, synchronized(historyMsgs) { historyMsgs.toList() })
-autoDownloadHistoryMedia()
-if (msgs.isNotEmpty()) markRead(chatId, msgs.map { it.id })
+
+private fun fetchHistoryPage(
+chatId: Long, gen: Int, fromId: Long,
+acc: LinkedHashMap<Long, ChatMsg>, noNewRetries: Int
+) {
+if (gen != historyGen || openHistoryChatId != chatId) return
+send(TdApi.GetChatHistory(chatId, fromId, 0, 50, false), { obj ->
+if (gen != historyGen || openHistoryChatId != chatId) return@send
+val page = (obj as? TdApi.Messages)?.messages?.toList() ?: emptyList()
+var added = 0
+for (m in page) if (!acc.containsKey(m.id)) { acc[m.id] = toChatMsg(m); added++ }
+if (added > 0) publishHistory(chatId, acc)
+val oldest = acc.keys.minOrNull() ?: 0L
+when {
+acc.size >= 50 -> finishHistoryLoad(chatId, gen, acc)
+added > 0 -> fetchHistoryPage(chatId, gen, oldest, acc, 0)
+noNewRetries < 6 -> {
+if (acc.isEmpty() && noNewRetries == 0) publishHistory(chatId, acc)
+// 这批没新条：可能真到头了，也可能服务器历史还没拉到本地，
+// 延迟再问几轮（后台进行，界面已有内容不卡）；真到头多问几次无害
+Thread {
+Thread.sleep(800)
+if (gen == historyGen && openHistoryChatId == chatId)
+fetchHistoryPage(chatId, gen, oldest, acc, noNewRetries + 1)
+}.start()
+}
+else -> finishHistoryLoad(chatId, gen, acc)
+}
 }, { e ->
+if (gen != historyGen || openHistoryChatId != chatId) return@send
 log("拉消息历史失败 chat=$chatId ${e.code} ${e.message}")
-cb.onChatHistory(chatId, emptyList())
-cb.onError("消息历史读取失败，连接状态 $connState")
+if (acc.isEmpty() && noNewRetries < 3) {
+Thread {
+Thread.sleep(1000)
+if (gen == historyGen && openHistoryChatId == chatId)
+fetchHistoryPage(chatId, gen, fromId, acc, noNewRetries + 1)
+}.start()
+} else {
+finishHistoryLoad(chatId, gen, acc)
+if (acc.isEmpty()) cb.onError("消息历史读取失败，连接状态 $connState")
+}
 }, quietError = true)
 }
 
+// 把已拉到的批次合并加载期间进来的新消息，刷给界面（旧消息前插、新消息在尾）
+private fun publishHistory(chatId: Long, acc: LinkedHashMap<Long, ChatMsg>) {
+// 加载期间发送者名字/头像可能已查到缓存，补到这批消息上
+for (h in acc.values) {
+if (h.outgoing) continue
+if (h.senderName.isBlank())
+synchronized(senderNames) { senderNames[h.senderId] }?.let { h.senderName = it }
+if (h.senderPhotoPath.isEmpty())
+synchronized(senderPhotos) { senderPhotos[h.senderId] }?.let {
+h.senderPhotoFileId = it.first; h.senderPhotoPath = it.second
+}
+}
+val merged = synchronized(historyMsgs) {
+val extras = historyMsgs.filter { !acc.containsKey(it.id) }
+historyMsgs.clear()
+historyMsgs.addAll((acc.values + extras).sortedBy { it.id })
+historyMsgs.toList()
+}
+cb.onChatHistory(chatId, merged)
+}
+
+private fun finishHistoryLoad(chatId: Long, gen: Int, acc: LinkedHashMap<Long, ChatMsg>) {
+if (gen != historyGen) return
+historyLoadingChatId = 0
+publishHistory(chatId, acc)
+log("消息历史加载完成 chat=$chatId 共 ${acc.size} 条")
+autoDownloadHistoryMedia()
+if (acc.isNotEmpty()) markRead(chatId, acc.keys.toList())
+}
+
 fun closeChatHistory(chatId: Long) {
-if (openHistoryChatId == chatId) openHistoryChatId = 0
+if (openHistoryChatId == chatId) {
+openHistoryChatId = 0
+historyGen++
+if (historyLoadingChatId == chatId) historyLoadingChatId = 0
+}
 send(TdApi.CloseChat(chatId), {}, {}, quietError = true)
 }
 
@@ -1055,6 +1136,7 @@ if (m.chatId == openHistoryChatId) {
 synchronized(historyMsgs) {
 if (historyMsgs.none { it.id == m.id }) historyMsgs.add(toChatMsg(m))
 }
+if (historyLoadingChatId != m.chatId)
 cb.onChatHistory(m.chatId, synchronized(historyMsgs) { historyMsgs.toList() })
 }
 cb.onChatUpdated(m.chatId)
@@ -1217,7 +1299,7 @@ if (path.isNotEmpty()) h.senderPhotoPath = path
 }
 }
 if (fileId != 0 && path.isEmpty()) download(fileId, 8)
-if (openHistoryChatId == chatId) {
+if (openHistoryChatId == chatId && historyLoadingChatId != chatId) {
 cb.onChatHistory(chatId, synchronized(historyMsgs) { historyMsgs.toList() })
 }
 }

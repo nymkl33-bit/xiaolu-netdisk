@@ -84,6 +84,10 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
     private var chatAtBottom = true
     private var pendingNewMsgs = 0
     private var prevChatMsgCount = 0
+    // 历史分页前插旧消息时区分前插/尾部新消息，并补偿滚动位置不跳
+    private var prevFirstMsgId = 0L
+    private var pendingPrependAdjust = false
+    private var preRenderContentHeight = 0
     private var historyLoadedForChatId: Long? = null
     private var restoreScrollY: Int? = null
     private var preRenderScrollY = 0
@@ -633,7 +637,15 @@ contactPrivates = tg.currentPrivates()
                     pendingNewMsgs = 0
                 }
             } else {
-                val delta = msgs.size - prevChatMsgCount
+                // 历史分页是往前面插旧消息，不是尾部新消息：别误算未读角标，
+                // 不在底部时靠高度差补偿滚动位置，正在看的那条不跳走
+                val prepended = if (prevFirstMsgId != 0L)
+                    msgs.indexOfFirst { it.id == prevFirstMsgId }.coerceAtLeast(0) else 0
+                if (prepended > 0) {
+                    if (chatAtBottom) scrollChatBottom = true
+                    else pendingPrependAdjust = true
+                }
+                val delta = msgs.size - prevChatMsgCount - prepended
                 if (delta > 0) {
                     val newOnes = msgs.takeLast(delta)
                     if (chatAtBottom || newOnes.any { it.outgoing }) {
@@ -647,6 +659,7 @@ contactPrivates = tg.currentPrivates()
                 }
             }
             prevChatMsgCount = msgs.size
+            prevFirstMsgId = msgs.firstOrNull()?.id ?: 0L
             chatMsgs = msgs
             chatLoading = false
             scheduleRender(100)
@@ -1254,6 +1267,7 @@ contactPrivates = tg.currentPrivates()
         suppressNav = false
         if (openChatId != null && ::pageScroll.isInitialized) {
             preRenderScrollY = pageScroll.scrollY
+            preRenderContentHeight = content.height
         }
         // 单聊天页不显示下面的导航胶囊，只留输入框；离开会话胶囊回来
         val inChatPage = openChatId != null && (tab == 0 || tab == 1) &&
@@ -1831,7 +1845,8 @@ contactPrivates = tg.currentPrivates()
                     openChatId = e.chatId
                     openChatName = e.name.ifBlank { "未命名" }
                     chatMsgs = emptyList(); chatLoading = true
-                    pendingNewMsgs = 0; prevChatMsgCount = 0
+                    pendingNewMsgs = 0; prevChatMsgCount = 0; prevFirstMsgId = 0L
+                    pendingPrependAdjust = false; historyLoadedForChatId = null
                     render()
                     tg.openChatHistory(e.chatId)
                 }
@@ -1951,6 +1966,20 @@ contactPrivates = tg.currentPrivates()
                 pageScroll.post {
                     val maxY = maxOf(0, content.height - pageScroll.height)
                     pageScroll.scrollTo(0, y.coerceIn(0, maxY))
+                    chatAtBottom = pageScroll.scrollY >= maxY - dp(48)
+                    if (chatAtBottom) pendingNewMsgs = 0
+                    updateJumpLatestBtn()
+                }
+            }
+            pendingPrependAdjust -> {
+                // 前面插了旧消息：按内容变高的差值下移，保持正在看的那条不动
+                pendingPrependAdjust = false
+                val y = preRenderScrollY
+                val prevH = preRenderContentHeight
+                pageScroll.post {
+                    val maxY = maxOf(0, content.height - pageScroll.height)
+                    val target = y + maxOf(0, content.height - prevH)
+                    pageScroll.scrollTo(0, target.coerceIn(0, maxY))
                     chatAtBottom = pageScroll.scrollY >= maxY - dp(48)
                     if (chatAtBottom) pendingNewMsgs = 0
                     updateJumpLatestBtn()
@@ -2312,7 +2341,8 @@ contactPrivates = tg.currentPrivates()
                     openChatId = e.chatId
                     openChatName = e.name.ifBlank { "未命名" }
                     chatMsgs = emptyList(); chatLoading = true
-                    pendingNewMsgs = 0; prevChatMsgCount = 0
+                    pendingNewMsgs = 0; prevChatMsgCount = 0; prevFirstMsgId = 0L
+                    pendingPrependAdjust = false; historyLoadedForChatId = null
                     render()
                     tg.openChatHistory(e.chatId)
                 }

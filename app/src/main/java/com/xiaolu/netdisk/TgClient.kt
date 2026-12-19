@@ -69,7 +69,28 @@ var senderPhotoFileId: Int = 0, var senderPhotoPath: String = "",
 // 评论区：replyCount<0 表示没有留言串信息；频道帖气泡下显示「评论 N」入口
 var replyCount: Int = -1, var isChannelPost: Boolean = false,
 // 消息所在聊天（编辑/删除/查权限用；评论是讨论群 id，原帖是频道 id）
-var chatId: Long = 0
+var chatId: Long = 0,
+// 正文/说明里的链接等片段（点开跳转用），机器人内联键盘（分页菜单）
+var spans: List<MsgSpan> = emptyList(),
+var captionSpans: List<MsgSpan> = emptyList(),
+var buttons: List<List<MsgButton>> = emptyList()
+)
+
+// 消息正文/说明里的可点片段：链接、@人、#话题、机器人命令等，
+// offset 已按 trim 后的显示文本校正。kind:
+// url/mention/mentionName/hashtag/botcmd/email/phone/bold/italic/mono/underline/strike
+data class MsgSpan(val start: Int, val end: Int, val kind: String, val value: String = "")
+
+// 机器人内联键盘按钮（搜索机器人分页菜单就是这种）：
+// kind: callback/url/copy/user/switchInline/webapp/login/buy/game/password/other
+data class MsgButton(val text: String, val kind: String,
+val data: ByteArray? = null, val value: String = "")
+
+// 邀请链接信息（加入频道/群组前给用户看一眼再确认）
+data class InviteInfo(
+val chatId: Long, val title: String, val typeLabel: String,
+val description: String, val memberCount: Int,
+val createsJoinRequest: Boolean, val alreadyMember: Boolean
 )
 
 data class Folder(
@@ -655,6 +676,7 @@ fresh.senderPhotoPath = oldMsg.senderPhotoPath
 fresh.replyCount = oldMsg.replyCount
 fresh.isChannelPost = oldMsg.isChannelPost
 fresh.chatId = oldMsg.chatId
+fresh.buttons = oldMsg.buttons
 fillContent(fresh, obj.newContent)
 historyMsgs[idx] = fresh
 }
@@ -673,6 +695,7 @@ fresh.senderId = oldMsg.senderId; fresh.senderIsChat = oldMsg.senderIsChat
 fresh.senderPhotoFileId = oldMsg.senderPhotoFileId
 fresh.senderPhotoPath = oldMsg.senderPhotoPath
 fresh.chatId = oldMsg.chatId
+fresh.buttons = oldMsg.buttons
 fillContent(fresh, obj.newContent)
 threadMsgs[idx] = fresh
 hit = true
@@ -697,6 +720,26 @@ cb.onChatHistory(obj.chatId, synchronized(historyMsgs) { historyMsgs.toList() },
 is TdApi.UpdateMessageEdited -> {
 if (authState == "READY" &&
 (obj.chatId == CHANNEL_ID || obj.chatId == DISCUSSION_ID)) scheduleReload()
+// 机器人分页翻页是编辑原消息：按钮（上一页/下一页）跟着换，
+// 不刷的话点的一直是旧页码的回调数据
+val newButtons = buttonsOf(obj.replyMarkup)
+var btnChanged = false
+synchronized(historyMsgs) {
+for (h in historyMsgs) if (h.id == obj.messageId &&
+obj.chatId == openHistoryChatId && h.buttons != newButtons) {
+h.buttons = newButtons; btnChanged = true
+}
+}
+if (btnChanged && historyLoadingChatId != obj.chatId)
+cb.onChatHistory(obj.chatId, synchronized(historyMsgs) { historyMsgs.toList() }, true)
+var threadBtnChanged = false
+synchronized(threadMsgs) {
+for (h in threadMsgs) if (h.id == obj.messageId &&
+obj.chatId == threadChatId && h.buttons != newButtons) {
+h.buttons = newButtons; threadBtnChanged = true
+}
+}
+if (threadBtnChanged) publishComments(true)
 }
 is TdApi.UpdateDeleteMessages -> {
 if (authState == "READY" &&
@@ -1258,6 +1301,102 @@ onDone(false)
 }, quietError = true)
 }
 
+fun chatNameOf(chatId: Long): String? = entryOf(chatId)?.name
+
+// @用户名 / t.me/用户名 跳转：查公开账号，没加入的群组/频道
+// joined=false，界面弹确认加入，不直接把人拉进去
+fun resolveUsername(username: String, onDone: (ContactEntry?) -> Unit) {
+val name = username.trim().removePrefix("@")
+if (name.isEmpty()) { onDone(null); return }
+send(TdApi.SearchPublicChat(name), { obj ->
+val chat = obj as? TdApi.Chat
+if (chat == null) { onDone(null); return@send }
+buildSearchEntry(chat, entryOf(chat.id) != null) { onDone(it) }
+}, { e ->
+log("查公开账号 @$name 失败 ${e.code} ${e.message}")
+onDone(null)
+}, quietError = true)
+}
+
+// @某人（mentionName 实体带 userId）点开私聊
+fun openPrivateChat(userId: Long, onDone: (ContactEntry?) -> Unit) {
+send(TdApi.CreatePrivateChat(userId, false), { obj ->
+val chat = obj as? TdApi.Chat
+if (chat == null) { onDone(null); return@send }
+markInChatList(chat.id)
+buildSearchEntry(chat, true) { onDone(it) }
+}, { e ->
+log("打开私聊失败 user=$userId ${e.code} ${e.message}")
+onDone(null)
+}, quietError = true)
+}
+
+// t.me/+xxx 邀请链接：先看是哪个频道/群组，再确认加入
+fun checkInviteLink(link: String, onDone: (InviteInfo?) -> Unit) {
+send(TdApi.CheckChatInviteLink(link), { obj ->
+val info = obj as? TdApi.ChatInviteLinkInfo
+if (info == null) { onDone(null); return@send }
+val typeLabel = when (info.type) {
+is TdApi.InviteLinkChatTypeChannel -> "频道"
+is TdApi.InviteLinkChatTypeSupergroup -> "群组"
+is TdApi.InviteLinkChatTypeBasicGroup -> "群组"
+else -> "群组/频道"
+}
+onDone(InviteInfo(
+info.chatId, info.title ?: "", typeLabel,
+info.description ?: "", info.memberCount,
+info.createsJoinRequest,
+info.chatId != 0L && entryOf(info.chatId) != null))
+}, { e ->
+log("查邀请链接失败 ${e.code} ${e.message}")
+onDone(null)
+}, quietError = true)
+}
+
+// 加入邀请链接的频道/群组。status: success/request/declined/guard/error
+fun joinByInviteLink(link: String, onDone: (Long, String) -> Unit) {
+send(TdApi.JoinChatByInviteLink(link), { obj ->
+when (obj) {
+is TdApi.ChatJoinResultSuccess -> {
+markInChatList(obj.chatId)
+loadContacts(force = true)
+onDone(obj.chatId, "success")
+}
+is TdApi.ChatJoinResultRequestSent -> onDone(0, "request")
+is TdApi.ChatJoinResultDeclined -> onDone(0, "declined")
+is TdApi.ChatJoinResultGuardBotApprovalRequired -> onDone(0, "guard")
+else -> onDone(0, "error")
+}
+}, { e ->
+log("邀请链接加入失败 ${e.code} ${e.message}")
+onDone(0, "error")
+}, quietError = true)
+}
+
+// 机器人内联键盘回调（分页菜单上一页/下一页）：答案可能带提示文字或跳转链接
+fun pressCallbackButton(chatId: Long, msgId: Long, data: ByteArray,
+onDone: (String?, Boolean, String?) -> Unit) {
+send(TdApi.GetCallbackQueryAnswer(chatId, msgId,
+TdApi.CallbackQueryPayloadData(data)), { obj ->
+val ans = obj as? TdApi.CallbackQueryAnswer
+onDone(ans?.text?.takeIf { it.isNotBlank() },
+ans?.showAlert == true,
+ans?.url?.takeIf { it.isNotBlank() })
+}, { e ->
+log("机器人按钮回调失败 chat=$chatId msg=$msgId ${e.code} ${e.message}")
+onDone(null, false, null)
+}, quietError = true)
+}
+
+// t.me/机器人?start=参数：打开后把 /start 参数发过去
+fun sendBotStart(botChatId: Long, parameter: String) {
+send(TdApi.SendBotStartMessage(botChatId, botChatId, parameter), {
+markInChatList(botChatId)
+}, { e ->
+log("机器人 start 失败 chat=$botChatId ${e.code} ${e.message}")
+}, quietError = true)
+}
+
 // ---- 新建群组 / 频道 / 聊天文件夹（联系人页加号）----
 fun createGroup(title: String) {
 val t = title.trim(); if (t.isEmpty()) return
@@ -1586,7 +1725,7 @@ markRead(m.chatId, listOf(m.id))
 }
 }
 
-fun openChatHistory(chatId: Long) {
+fun openChatHistory(chatId: Long, aroundMsgId: Long = 0) {
 openHistoryChatId = chatId
 val gen = ++historyGen
 historyLoadingChatId = chatId
@@ -1602,7 +1741,42 @@ entryOf(chatId)?.let { markRead(chatId, listOf(it.lastMsgId)) }
 // 所以点进去只显示一条，退出再进时本地已有缓存才刷出历史。
 // 现在分页续拉到 50 条为止，每批先刷给界面；没拉出新条时延迟重试几轮
 // 等服务器那批落地，不用退出重进。
-fetchHistoryPage(chatId, gen, 0, linkedMapOf(), 0)
+if (aroundMsgId > 0) fetchAroundHistory(chatId, gen, aroundMsgId, 0)
+else fetchHistoryPage(chatId, gen, 0, linkedMapOf(), 0)
+}
+
+// 链接跳到某条消息（t.me/频道/123）：以那条为中心拉前后共 50 条，
+// 不然只拉最新 50 条，老帖子不在列表里，跳过去也看不到
+private fun fetchAroundHistory(chatId: Long, gen: Int, aroundMsgId: Long, retries: Int) {
+if (gen != historyGen || openHistoryChatId != chatId) return
+send(TdApi.GetChatHistory(chatId, aroundMsgId, -25, 50, false), { obj ->
+if (gen != historyGen || openHistoryChatId != chatId) return@send
+val page = (obj as? TdApi.Messages)?.messages?.toList() ?: emptyList()
+if (page.isEmpty() && retries < 4) {
+Thread {
+Thread.sleep(800)
+if (gen == historyGen && openHistoryChatId == chatId)
+fetchAroundHistory(chatId, gen, aroundMsgId, retries + 1)
+}.start()
+return@send
+}
+val acc = linkedMapOf<Long, ChatMsg>()
+for (m in page) if (!acc.containsKey(m.id)) acc[m.id] = toChatMsg(m)
+finishHistoryLoad(chatId, gen, acc)
+}, { e ->
+if (gen != historyGen || openHistoryChatId != chatId) return@send
+log("按链接拉消息失败 chat=$chatId msg=$aroundMsgId ${e.code} ${e.message}")
+if (retries < 3) {
+Thread {
+Thread.sleep(1000)
+if (gen == historyGen && openHistoryChatId == chatId)
+fetchAroundHistory(chatId, gen, aroundMsgId, retries + 1)
+}.start()
+} else {
+finishHistoryLoad(chatId, gen, linkedMapOf())
+cb.onError("链接消息读取失败，可能没有权限看这个会话")
+}
+}, quietError = true)
 }
 
 private fun fetchHistoryPage(
@@ -2112,10 +2286,12 @@ when (content) {
 is TdApi.MessageText -> {
 msg.kind = "text"
 msg.text = content.text?.text?.trim() ?: ""
+msg.spans = spansOf(content.text)
 }
 is TdApi.MessagePhoto -> {
 msg.kind = "photo"
 msg.caption = content.caption?.text?.trim() ?: ""
+msg.captionSpans = spansOf(content.caption)
 val display = pickPhotoSize(content.photo?.sizes, 720)
 val small = content.photo?.sizes?.minByOrNull { it.width }
 if (display != null) {
@@ -2131,6 +2307,7 @@ msg.thumbPath = localPathOf(small.photo)
 is TdApi.MessageVideo -> {
 msg.kind = "video"
 msg.caption = content.caption?.text?.trim() ?: ""
+msg.captionSpans = spansOf(content.caption)
 val v = content.video
 msg.duration = v?.duration ?: 0
 msg.width = v?.width ?: 0; msg.height = v?.height ?: 0
@@ -2142,6 +2319,7 @@ fillThumb(msg, v?.thumbnail)
 is TdApi.MessageAnimation -> {
 msg.kind = "animation"
 msg.caption = content.caption?.text?.trim() ?: ""
+msg.captionSpans = spansOf(content.caption)
 val a = content.animation
 msg.duration = a?.duration ?: 0
 msg.width = a?.width ?: 0; msg.height = a?.height ?: 0
@@ -2153,6 +2331,7 @@ fillThumb(msg, a?.thumbnail)
 is TdApi.MessageDocument -> {
 msg.kind = "document"
 msg.caption = content.caption?.text?.trim() ?: ""
+msg.captionSpans = spansOf(content.caption)
 val d = content.document
 msg.fileName = d?.fileName ?: ""
 msg.mimeType = d?.mimeType ?: ""
@@ -2162,6 +2341,7 @@ fillThumb(msg, d?.thumbnail)
 is TdApi.MessageAudio -> {
 msg.kind = "audio"
 msg.caption = content.caption?.text?.trim() ?: ""
+msg.captionSpans = spansOf(content.caption)
 val a = content.audio
 msg.duration = a?.duration ?: 0
 msg.fileName = listOf(a?.performer, a?.title)
@@ -2174,6 +2354,7 @@ fillThumb(msg, a?.albumCoverThumbnail)
 is TdApi.MessageVoiceNote -> {
 msg.kind = "voice"
 msg.caption = content.caption?.text?.trim() ?: ""
+msg.captionSpans = spansOf(content.caption)
 val v = content.voiceNote
 msg.duration = v?.duration ?: 0
 msg.mimeType = v?.mimeType?.takeIf { it.isNotBlank() } ?: "audio/ogg"
@@ -2285,6 +2466,91 @@ synchronized(senderFetchPending) { senderFetchPending.remove(senderChatId) }
 }, quietError = true)
 }
 
+// 正文实体 -> 可点片段。显示文本是 trim 过的，offset 要减掉
+// 开头空白；实体没覆盖到的裸链接/@用户名用正则补（转发消息常见）
+private fun spansOf(ft: TdApi.FormattedText?): List<MsgSpan> {
+val raw = ft?.text ?: return emptyList()
+val shift = raw.length - raw.trimStart().length
+val len = raw.trim().length
+if (len == 0) return emptyList()
+val out = mutableListOf<MsgSpan>()
+for (e in ft.entities ?: emptyArray()) {
+val start = e.offset - shift
+val end = start + e.length
+if (end <= 0 || start >= len) continue
+val cs = start.coerceIn(0, len); val ce = end.coerceIn(0, len)
+if (ce <= cs) continue
+val shown = raw.trim().substring(cs, ce)
+val span = when (val t = e.type) {
+is TdApi.TextEntityTypeTextUrl -> MsgSpan(cs, ce, "url", t.url ?: shown)
+is TdApi.TextEntityTypeUrl -> MsgSpan(cs, ce, "url", shown)
+is TdApi.TextEntityTypeMention -> MsgSpan(cs, ce, "mention", shown.removePrefix("@"))
+is TdApi.TextEntityTypeMentionName -> MsgSpan(cs, ce, "mentionName", t.userId.toString())
+is TdApi.TextEntityTypeHashtag -> MsgSpan(cs, ce, "hashtag", shown)
+is TdApi.TextEntityTypeBotCommand -> MsgSpan(cs, ce, "botcmd", shown)
+is TdApi.TextEntityTypeEmailAddress -> MsgSpan(cs, ce, "email", shown)
+is TdApi.TextEntityTypePhoneNumber -> MsgSpan(cs, ce, "phone", shown)
+is TdApi.TextEntityTypeBold -> MsgSpan(cs, ce, "bold")
+is TdApi.TextEntityTypeItalic -> MsgSpan(cs, ce, "italic")
+is TdApi.TextEntityTypeCode, is TdApi.TextEntityTypePre,
+is TdApi.TextEntityTypePreCode -> MsgSpan(cs, ce, "mono")
+is TdApi.TextEntityTypeUnderline -> MsgSpan(cs, ce, "underline")
+is TdApi.TextEntityTypeStrikethrough -> MsgSpan(cs, ce, "strike")
+else -> null
+}
+if (span != null) out.add(span)
+}
+val text = raw.trim()
+fun overlaps(a: Int, b: Int) = out.any {
+it.kind in listOf("url", "mention", "mentionName", "hashtag", "botcmd") &&
+a < it.end && b > it.start
+}
+val urlRe = Regex("(?i)(https?://|www\\.|t\\.me/|telegram\\.me/)[^\\s<>\"'，。；：、）】]+")
+for (m in urlRe.findAll(text)) {
+var end = m.range.last + 1
+while (end > m.range.first && text[end - 1] in ".,;:!?)") end--
+if (end <= m.range.first || overlaps(m.range.first, end)) continue
+out.add(MsgSpan(m.range.first, end, "url", text.substring(m.range.first, end)))
+}
+val mentionRe = Regex("(?<![A-Za-z0-9_])@([A-Za-z][A-Za-z0-9_]{3,31})")
+for (m in mentionRe.findAll(text)) {
+if (overlaps(m.range.first, m.range.last + 1)) continue
+out.add(MsgSpan(m.range.first, m.range.last + 1, "mention", m.groupValues[1]))
+}
+return out.sortedBy { it.start }
+}
+
+// 机器人内联键盘 -> 按钮行。分页菜单（上一页/下一页/页码）就是 callback 按钮
+private fun buttonsOf(markup: TdApi.ReplyMarkup?): List<List<MsgButton>> {
+val kb = markup as? TdApi.ReplyMarkupInlineKeyboard ?: return emptyList()
+return (kb.rows ?: emptyArray()).map { row ->
+(row ?: emptyArray()).mapNotNull { btn ->
+val label = btn.text?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+when (val t = btn.type) {
+is TdApi.InlineKeyboardButtonTypeCallback ->
+MsgButton(label, "callback", t.data)
+is TdApi.InlineKeyboardButtonTypeUrl ->
+MsgButton(label, "url", value = t.url ?: "")
+is TdApi.InlineKeyboardButtonTypeCopyText ->
+MsgButton(label, "copy", value = t.text ?: "")
+is TdApi.InlineKeyboardButtonTypeUser ->
+MsgButton(label, "user", value = t.userId.toString())
+is TdApi.InlineKeyboardButtonTypeSwitchInline ->
+MsgButton(label, "switchInline", value = t.query ?: "")
+is TdApi.InlineKeyboardButtonTypeWebApp ->
+MsgButton(label, "webapp", value = t.url ?: "")
+is TdApi.InlineKeyboardButtonTypeLoginUrl ->
+MsgButton(label, "login", value = t.url ?: "")
+is TdApi.InlineKeyboardButtonTypeBuy -> MsgButton(label, "buy")
+is TdApi.InlineKeyboardButtonTypeCallbackGame -> MsgButton(label, "game")
+is TdApi.InlineKeyboardButtonTypeCallbackWithPassword ->
+MsgButton(label, "password")
+else -> MsgButton(label, "other")
+}
+}
+}.filter { it.isNotEmpty() }
+}
+
 private fun toChatMsg(m: TdApi.Message): ChatMsg {
 val msg = ChatMsg(m.id, "", m.date, m.isOutgoing, m.authorSignature ?: "")
 msg.chatId = m.chatId
@@ -2293,6 +2559,7 @@ msg.isChannelPost = m.isChannelPost
 msg.sending = m.sendingState is TdApi.MessageSendingStatePending
 msg.sendFailed = m.sendingState is TdApi.MessageSendingStateFailed
 fillContent(msg, m.content)
+msg.buttons = buttonsOf(m.replyMarkup)
 val sender = m.senderId
 when {
 m.isOutgoing -> {

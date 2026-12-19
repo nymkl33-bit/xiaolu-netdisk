@@ -3187,22 +3187,7 @@ chatFolders = tg.currentChatFolders()
         }
     }
 
-    private fun openSearchEntry(e: ContactEntry) {
-        if (e.chatId == TgClient.CHANNEL_ID) {
-            showFolders = true; render(); return
-        }
-        if (!e.joined && e.scopeKind != "private") {
-            toast("正在加入「${e.name}」…")
-            tg.joinChat(e.chatId) { ok ->
-                ui.post {
-                    if (ok) enterChat(e.chatId, e.name)
-                    else toast("加入失败，可能需要邀请链接")
-                }
-            }
-        } else {
-            enterChat(e.chatId, e.name)
-        }
-    }
+    private fun openSearchEntry(e: ContactEntry) = enterChatFromLink(e)
 
     // 联系人页加号：新建群组 / 频道 / 聊天文件夹
     private fun showCreateMenu() {
@@ -3384,7 +3369,7 @@ chatFolders = tg.currentChatFolders()
     // 进单聊天页：有缓存直接渲染缓存并锚住上次位置；没缓存锚住底部。
     // 锚点在点开这一刻就定好，首帧就停在该停的地方，不先露列表的
     // scrollY 或最新一条、等历史批次到了再滚一下跳到锚点。
-    private fun enterChat(chatId: Long, name: String) {
+    private fun enterChat(chatId: Long, name: String, focusMsgId: Long = 0) {
         if (pushAnimating) return
         // 先存主页面列表位置（键盘弹出等会让底下主页面高度变化，
         // 返回刷新时按锚点恢复）；聊天单独页整页推入，
@@ -3400,7 +3385,8 @@ chatFolders = tg.currentChatFolders()
         prevFirstMsgId = cached.firstOrNull()?.id ?: 0L
         pendingPrependAdjust = false; historyLoadedForChatId = null
         chatHistoryLoading = true
-        chatHoldAnchor = chatAnchorOf(chatId)
+        chatHoldAnchor = if (focusMsgId > 0) ChatAnchor(focusMsgId, 0)
+            else chatAnchorOf(chatId)
         chatHoldBottom = chatHoldAnchor == null
         chatAtBottom = chatHoldBottom
         scrollChatBottom = false
@@ -3419,7 +3405,7 @@ chatFolders = tg.currentChatFolders()
         animateChatIn {
             // 推挤落稳再拉历史：动画期间历史批次回来全量重建气泡，
             // 主线程被占满，推挤就卡一下。缓存已先渲染，不等它。
-            if (openChatId == chatId) tg.openChatHistory(chatId)
+            if (openChatId == chatId) tg.openChatHistory(chatId, focusMsgId)
         }
     }
 
@@ -3814,15 +3800,22 @@ chatFolders = tg.currentChatFolders()
                 }
             }
         }
-        fun bubbleText(s: String, size: Float = 16f): TextView = TextView(this).apply {
-            text = s
-            textSize = size
-            setTextColor(if (m.outgoing && !noBubble) cOnPrimary else cOnSurface)
-            maxWidth = maxBubbleW - dp(28)
-            layoutParams = LinearLayout.LayoutParams(-2, -2)
-        }
+        fun bubbleText(s: String, size: Float = 16f,
+                       spans: List<MsgSpan> = emptyList()): TextView =
+            TextView(this).apply {
+                text = linkifyText(s, spans, m.outgoing && !noBubble)
+                textSize = size
+                setTextColor(if (m.outgoing && !noBubble) cOnPrimary else cOnSurface)
+                highlightColor = Color.TRANSPARENT
+                maxWidth = maxBubbleW - dp(28)
+                layoutParams = LinearLayout.LayoutParams(-2, -2)
+                if (spans.any { it.kind in LINK_KINDS }) {
+                    attachSpanTap(this, spans) { span -> onSpanTap(span, m, inThread) }
+                }
+            }
         fun captionView() {
-            if (m.caption.isNotBlank()) bubble.addView(bubbleText(m.caption).apply {
+            if (m.caption.isNotBlank()) bubble.addView(
+                bubbleText(m.caption, spans = m.captionSpans).apply {
                 setPadding(dp(6), dp(6), dp(6), dp(3))
             })
         }
@@ -3946,7 +3939,8 @@ chatFolders = tg.currentChatFolders()
             bubble.addView(row)
         }
         when (m.kind) {
-            "text" -> bubble.addView(bubbleText(m.text.ifBlank { "[消息]" }))
+            "text" -> bubble.addView(bubbleText(m.text.ifBlank { "[消息]" },
+                spans = if (m.text.isBlank()) emptyList() else m.spans))
             "photo" -> {
                 bubble.addView(mediaImage(dp(240), dp(320), false))
                 // 状态行常驻：下载完去掉这一行气泡变矮，视口跟着跳
@@ -4020,6 +4014,46 @@ chatFolders = tg.currentChatFolders()
             }
             "emoji", "dice" -> bubble.addView(bubbleText(m.text, 44f))
             else -> bubble.addView(bubbleText(m.text.ifBlank { "[消息]" }))
+        }
+        // 机器人内联键盘（搜索机器人分页菜单：上一页/下一页/页码都在这）
+        if (m.buttons.isNotEmpty()) {
+            val btnBox = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(0, dp(7), 0, dp(1))
+                layoutParams = LinearLayout.LayoutParams(-1, -2)
+            }
+            for (rowBtns in m.buttons) {
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    layoutParams = LinearLayout.LayoutParams(-1, -2)
+                }
+                for (btn in rowBtns) {
+                    row.addView(TextView(this).apply {
+                        text = btn.text
+                        textSize = 14f
+                        gravity = Gravity.CENTER
+                        maxLines = 1
+                        ellipsize = android.text.TextUtils.TruncateAt.END
+                        minWidth = dp(56)
+                        setPadding(dp(10), dp(9), dp(10), dp(9))
+                        setTextColor(if (m.outgoing && !noBubble) cOnPrimary
+                            else cOnPrimaryContainer)
+                        background = android.graphics.drawable.GradientDrawable().apply {
+                            cornerRadius = dp(12).toFloat()
+                            setColor(if (m.outgoing && !noBubble)
+                                Color.argb(46, 255, 255, 255) else cPrimaryContainer)
+                        }
+                        layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply {
+                            leftMargin = dp(2); rightMargin = dp(2)
+                            topMargin = dp(2); bottomMargin = dp(2)
+                        }
+                        isClickable = true; isFocusable = true
+                        setOnClickListener { v -> onBotButton(btn, m, inThread, v) }
+                    })
+                }
+                btnBox.addView(row)
+            }
+            bubble.addView(btnBox)
         }
         // 评论入口：replyCount>=0 表示 TDLib 给了留言串信息
         // （频道开了评论，哪怕 0 条；或群消息已有回复）。
@@ -6627,6 +6661,392 @@ private fun serveDramaStream(sock: java.net.Socket) {
     private fun fmtDur(sec: Int): String {
         if (sec <= 0) return ""
         return "%d:%02d".format(sec / 60, sec % 60)
+    }
+
+
+    // ---- 链接跳转 / 机器人分页菜单 / 加入频道群组 ----
+    private val LINK_KINDS = setOf("url", "mention", "mentionName",
+        "hashtag", "botcmd", "email", "phone")
+
+    // 正文片段上色：链接蓝字下划线，粗体/斜体/等宽等照常显示
+    private fun linkifyText(s: String, spans: List<MsgSpan>,
+                            onPrimary: Boolean): CharSequence {
+        if (spans.isEmpty() || s.isEmpty()) return s
+        val out = android.text.SpannableString(s)
+        val linkColor = if (onPrimary) Color.WHITE else Color.rgb(21, 101, 192)
+        for (span in spans) {
+            val a = span.start.coerceIn(0, s.length)
+            val b = span.end.coerceIn(0, s.length)
+            if (b <= a) continue
+            val flag = android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+            when (span.kind) {
+                in LINK_KINDS -> {
+                    out.setSpan(android.text.style.ForegroundColorSpan(linkColor), a, b, flag)
+                    out.setSpan(android.text.style.UnderlineSpan(), a, b, flag)
+                }
+                "bold" -> out.setSpan(android.text.style.StyleSpan(
+                    android.graphics.Typeface.BOLD), a, b, flag)
+                "italic" -> out.setSpan(android.text.style.StyleSpan(
+                    android.graphics.Typeface.ITALIC), a, b, flag)
+                "mono" -> out.setSpan(android.text.style.TypefaceSpan("monospace"), a, b, flag)
+                "underline" -> out.setSpan(android.text.style.UnderlineSpan(), a, b, flag)
+                "strike" -> out.setSpan(android.text.style.StrikethroughSpan(), a, b, flag)
+            }
+        }
+        return out
+    }
+
+    // 点链接判定：不用 LinkMovementMethod（会吃掉长按菜单和滚动），
+    // 自己看抬手位置落在哪个片段上，短按小位移才算点链接，
+    // 长按/滚动照常走原来的路
+    private fun attachSpanTap(tv: TextView, spans: List<MsgSpan>,
+                              onTap: (MsgSpan) -> Unit) {
+        var downX = 0f; var downY = 0f; var downMs = 0L
+        tv.setOnTouchListener { v, ev ->
+            when (ev.actionMasked) {
+                android.view.MotionEvent.ACTION_DOWN -> {
+                    downX = ev.x; downY = ev.y; downMs = ev.eventTime; false
+                }
+                android.view.MotionEvent.ACTION_UP -> {
+                    val moved = kotlin.math.hypot(ev.x - downX, ev.y - downY)
+                    if (ev.eventTime - downMs > 450 || moved > dp(14)) {
+                        false
+                    } else {
+                        val layout = tv.layout
+                        if (layout == null) false else {
+                            val line = layout.getLineForVertical(
+                                (ev.y - tv.totalPaddingTop).toInt()
+                                    .coerceIn(0, layout.height - 1))
+                            val offset = layout.getOffsetForHorizontal(line,
+                                ev.x - tv.totalPaddingLeft)
+                            val span = spans.firstOrNull {
+                                it.kind in LINK_KINDS &&
+                                    offset >= it.start && offset < it.end
+                            }
+                            if (span != null) { onTap(span); true } else false
+                        }
+                    }
+                }
+                else -> false
+            }
+        }
+    }
+
+    private fun onSpanTap(span: MsgSpan, m: ChatMsg, inThread: Boolean) {
+        when (span.kind) {
+            "url" -> handleLink(span.value)
+            "mention" -> {
+                toast("正在打开 @${span.value}…")
+                tg.resolveUsername(span.value) { e ->
+                    ui.post {
+                        if (e == null) toast("找不到 @${span.value}")
+                        else enterChatFromLink(e)
+                    }
+                }
+            }
+            "mentionName" -> {
+                val userId = span.value.toLongOrNull() ?: return
+                tg.openPrivateChat(userId) { e ->
+                    ui.post {
+                        if (e == null) toast("打不开这个人的私聊")
+                        else enterChatFromLink(e)
+                    }
+                }
+            }
+            "hashtag" -> {
+                // 话题点开走全局搜索（聊天记录里搜这个话题）
+                if (openThreadMsgId != null) finishExitThread()
+                if (openChatId != null) finishExitChat()
+                tab = 0; showFolders = false; contactsSection = null
+                searchQuery = span.value
+                if (::searchBar.isInitialized) {
+                    searchBar.visibility = View.VISIBLE
+                    searchBar.editText?.setText(span.value)
+                    searchBar.editText?.setSelection(span.value.length)
+                }
+                tg.searchGlobal(span.value)
+                render()
+            }
+            "botcmd" -> {
+                val cmd = span.value.trim()
+                if (inThread) { tg.sendComment(cmd); toast("已发送 $cmd") }
+                else {
+                    val cid = openChatId ?: return
+                    tg.sendText(cid, cmd)
+                    toast("已发送 $cmd")
+                }
+            }
+            "email" -> openLink("mailto:${span.value}")
+            "phone" -> openLink("tel:${span.value}")
+        }
+    }
+
+    // 机器人按钮：callback 是分页翻页，url 走链接跳转，其余按类型处理
+    private fun onBotButton(btn: MsgButton, m: ChatMsg,
+                            inThread: Boolean, view: View) {
+        when (btn.kind) {
+            "callback" -> {
+                val data = btn.data ?: return
+                val chatId = if (m.chatId != 0L) m.chatId
+                    else openChatId ?: return
+                // 防连点：翻页请求回来前先禁用一小会儿
+                view.isEnabled = false; view.alpha = 0.5f
+                ui.postDelayed({ view.isEnabled = true; view.alpha = 1f }, 900)
+                tg.pressCallbackButton(chatId, m.id, data) { text, showAlert, url ->
+                    ui.post {
+                        if (!url.isNullOrBlank()) handleLink(url)
+                        else if (!text.isNullOrBlank()) {
+                            if (showAlert) {
+                                androidx.appcompat.app.AlertDialog.Builder(this)
+                                    .setMessage(text)
+                                    .setPositiveButton("知道了", null).show()
+                            } else toast(text)
+                        }
+                        // 翻页结果是机器人编辑原消息，UpdateMessageContent/
+                        // UpdateMessageEdited 回来会自动刷新正文和按钮
+                    }
+                }
+            }
+            "url", "webapp", "login" -> handleLink(btn.value)
+            "copy" -> {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE)
+                    as android.content.ClipboardManager
+                cm.setPrimaryClip(android.content.ClipData.newPlainText(
+                    "xiaolu", btn.value))
+                toast("已复制")
+            }
+            "user" -> {
+                val userId = btn.value.toLongOrNull() ?: return
+                tg.openPrivateChat(userId) { e ->
+                    ui.post {
+                        if (e == null) toast("打不开这个人的私聊")
+                        else enterChatFromLink(e)
+                    }
+                }
+            }
+            "switchInline" -> toast("内联查询暂不支持，在机器人里直接发关键词试试")
+            "buy" -> toast("付款按钮暂不支持")
+            "game" -> toast("游戏按钮暂不支持")
+            "password" -> toast("需要密码的按钮暂不支持")
+            else -> toast("这个按钮暂不支持")
+        }
+    }
+
+    // 链接总入口：t.me/tg:// 在 App 内跳会话/加入，普通链接开浏览器
+    private fun handleLink(raw: String) {
+        var link = raw.trim().trimEnd('.', ',', ';', ':', '!', '?', ')')
+        if (link.isEmpty()) return
+        if (link.startsWith("www.", true)) link = "https://$link"
+        val lower = link.lowercase()
+        val isTg = lower.startsWith("tg://") ||
+            Regex("(?i)^(https?://)?(t\\.me|telegram\\.me|telegram\\.dog)/")
+                .containsMatchIn(link)
+        if (!isTg) {
+            openLink(if (lower.startsWith("http")) link else "https://$link")
+            return
+        }
+        handleTelegramLink(link)
+    }
+
+    private fun handleTelegramLink(link: String) {
+        // tg://resolve?domain=xxx&post=123 / tg://join?invite=xxx /
+        // tg://privatepost?channel=123&post=45
+        if (link.startsWith("tg://", true)) {
+            val uri = try { Uri.parse(link) } catch (_: Exception) { null }
+            when (uri?.host?.lowercase()) {
+                "resolve" -> {
+                    val domain = uri.getQueryParameter("domain") ?: ""
+                    val post = uri.getQueryParameter("post")?.toLongOrNull() ?: 0
+                    val start = uri.getQueryParameter("start") ?: ""
+                    if (domain.isNotEmpty()) openUsername(domain, post, start)
+                    else toast("链接打不开")
+                }
+                "join" -> {
+                    val invite = uri.getQueryParameter("invite") ?: ""
+                    if (invite.isNotEmpty())
+                        showInviteDialog("https://t.me/+$invite")
+                    else toast("链接打不开")
+                }
+                "privatepost" -> {
+                    val channel = uri.getQueryParameter("channel")?.toLongOrNull()
+                    val post = uri.getQueryParameter("post")?.toLongOrNull() ?: 0
+                    if (channel != null) openInternalChat(channel, post)
+                    else toast("链接打不开")
+                }
+                else -> toast("这种 Telegram 链接暂不支持")
+            }
+            return
+        }
+        val uri = try {
+            Uri.parse(if (link.startsWith("http", true)) link else "https://$link")
+        } catch (_: Exception) { null } ?: run { toast("链接打不开"); return }
+        val parts = uri.pathSegments.filter { it.isNotEmpty() }
+        if (parts.isEmpty()) { toast("链接打不开"); return }
+        val first = parts[0]
+        when {
+            // t.me/+邀请码（纯数字的是手机号链接，不是邀请）
+            first.startsWith("+") && !first.drop(1).all { it.isDigit() } ->
+                showInviteDialog("https://t.me/$first")
+            first == "joinchat" && parts.size >= 2 ->
+                showInviteDialog("https://t.me/joinchat/${parts[1]}")
+            // t.me/c/内部id/帖子id：私密频道/群组消息
+            first == "c" && parts.size >= 2 -> {
+                val internal = parts[1].toLongOrNull()
+                val post = parts.getOrNull(2)?.toLongOrNull() ?: 0
+                if (internal != null) openInternalChat(internal, post)
+                else toast("链接打不开")
+            }
+            first in listOf("addstickers", "addemoji", "share", "iv",
+                "setlanguage", "proxy", "socks", "bg", "boost") ->
+                toast("这种 Telegram 链接暂不支持")
+            // t.me/用户名[/帖子id][?start=参数]
+            else -> {
+                val post = parts.getOrNull(1)?.toLongOrNull() ?: 0
+                val start = uri.getQueryParameter("start") ?: ""
+                openUsername(first, post, start)
+            }
+        }
+    }
+
+    private fun openUsername(username: String, post: Long, startParam: String) {
+        toast("正在打开 @$username…")
+        tg.resolveUsername(username) { e ->
+            ui.post {
+                if (e == null) toast("找不到 @$username，可能已改名或被封")
+                else enterChatFromLink(e, post, startParam)
+            }
+        }
+    }
+
+    // 私密链接的内部 id 转 TDLib chatId，帖子 id 转消息 id（左移 20 位）
+    private fun openInternalChat(internalId: Long, post: Long) {
+        val chatId = -1000000000000L - internalId
+        val name = tg.chatNameOf(chatId) ?: "频道/群组"
+        enterChatById(chatId, name, if (post > 0) post shl 20 else 0)
+    }
+
+    // 链接/搜索跳会话：没加入的群组/频道先弹确认加入，
+    // 已加入/私聊直接进；小鹿网盘频道进文件夹页
+    private fun enterChatFromLink(e: ContactEntry, post: Long = 0,
+                                  startParam: String = "") {
+        if (e.chatId == TgClient.CHANNEL_ID) {
+            if (openThreadMsgId != null) finishExitThread()
+            if (openChatId != null) finishExitChat()
+            tab = 0; showFolders = true; render(); return
+        }
+        val focusMsgId = if (post > 0) post shl 20 else 0
+        if (!e.joined && e.scopeKind != "private") {
+            val kindLabel = if (e.scopeKind == "channel") "频道" else "群组"
+            val sub = listOf(
+                if (e.username.isNotEmpty()) "@${e.username}" else "",
+                kindLabel
+            ).filter { it.isNotBlank() }.joinToString(" · ")
+            androidx.appcompat.app.AlertDialog.Builder(this)
+                .setTitle(e.name.ifBlank { "未命名" })
+                .setMessage(listOf(sub, "还没加入这个$kindLabel，加入后打开？")
+                    .filter { it.isNotBlank() }.joinToString("\n"))
+                .setPositiveButton("加入并打开") { _, _ ->
+                    toast("正在加入「${e.name}」…")
+                    tg.joinChat(e.chatId) { ok ->
+                        ui.post {
+                            if (ok) {
+                                toast("已加入「${e.name}」")
+                                enterChatById(e.chatId, e.name, focusMsgId)
+                            } else toast("加入失败，可能需要邀请链接或管理员批准")
+                        }
+                    }
+                }
+                .setNegativeButton("取消", null)
+                .show()
+            return
+        }
+        enterChatById(e.chatId, e.name, focusMsgId)
+        if (startParam.isNotEmpty() && e.isBot) {
+            tg.sendBotStart(e.chatId, startParam)
+        }
+    }
+
+    // 真正进会话：同会话定位滚动，异会话先退当前页再推入，不叠页
+    private fun enterChatById(chatId: Long, name: String, focusMsgId: Long = 0) {
+        if (openChatId == chatId) {
+            if (openThreadMsgId != null) finishExitThread()
+            if (focusMsgId > 0) {
+                if (chatMsgs.any { it.id == focusMsgId }) scrollChatToMsg(focusMsgId)
+                else {
+                    chatHoldAnchor = ChatAnchor(focusMsgId, 0)
+                    chatHoldBottom = false
+                    chatHistoryLoading = true
+                    tg.openChatHistory(chatId, focusMsgId)
+                    render()
+                }
+            }
+            return
+        }
+        if (openThreadMsgId != null) finishExitThread()
+        if (openChatId != null) finishExitChat()
+        tab = 0
+        enterChat(chatId, name, focusMsgId)
+    }
+
+    private fun scrollChatToMsg(msgId: Long) {
+        if (!::chatContent.isInitialized || !::chatPageScroll.isInitialized) return
+        chatContent.post {
+            for (i in 0 until chatContent.childCount) {
+                val child = chatContent.getChildAt(i)
+                if ((child.tag as? Long) == msgId) {
+                    val maxY = maxOf(0, chatContent.height - chatPageScroll.height)
+                    chatPageScroll.smoothScrollTo(0, child.top.coerceIn(0, maxY))
+                    return@post
+                }
+            }
+        }
+    }
+
+    // 邀请链接：先看清是哪个频道/群组、多少人，再确认加入
+    private fun showInviteDialog(link: String) {
+        toast("正在查看邀请…")
+        tg.checkInviteLink(link) { info ->
+            ui.post {
+                if (info == null) {
+                    toast("邀请链接无效或已过期")
+                    return@post
+                }
+                if (info.alreadyMember && info.chatId != 0L) {
+                    enterChatById(info.chatId, info.title)
+                    return@post
+                }
+                val lines = mutableListOf<String>()
+                lines.add(info.typeLabel +
+                    if (info.memberCount > 0) " · ${info.memberCount} 位成员" else "")
+                if (info.description.isNotBlank())
+                    lines.add(info.description.take(200))
+                lines.add(if (info.createsJoinRequest)
+                    "加入需要管理员批准，发送申请？" else "加入这个${info.typeLabel}？")
+                androidx.appcompat.app.AlertDialog.Builder(this)
+                    .setTitle(info.title.ifBlank { "邀请加入" })
+                    .setMessage(lines.joinToString("\n\n"))
+                    .setPositiveButton(
+                        if (info.createsJoinRequest) "发送申请" else "加入") { _, _ ->
+                        toast("正在加入…")
+                        tg.joinByInviteLink(link) { chatId, status ->
+                            ui.post {
+                                when (status) {
+                                    "success" -> {
+                                        toast("已加入「${info.title}」")
+                                        enterChatById(chatId, info.title)
+                                    }
+                                    "request" -> toast("申请已发送，等管理员批准")
+                                    "declined" -> toast("加入被拒绝")
+                                    "guard" -> toast("需要先通过验证机器人，暂不支持")
+                                    else -> toast("加入失败，链接可能已过期")
+                                }
+                            }
+                        }
+                    }
+                    .setNegativeButton("取消", null)
+                    .show()
+            }
+        }
     }
 
     private fun openLink(link: String) {

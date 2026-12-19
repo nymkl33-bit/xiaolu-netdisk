@@ -46,6 +46,15 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
     private var snapshotView: ImageView? = null
     private var snapshotBmp: android.graphics.Bitmap? = null
     private var pushAnimating = false
+    // 推挤/跟手拖动期间外部回调的 render 先延后：动画中途全量重建整页
+    // （50 个气泡重新建+同步布局）主线程一卡，推挤就掉帧卡一下。
+    // 过渡自己的 render（建新页）用 transitionRender 放行。
+    private var transitionRender = false
+    private var renderDeferred = false
+    private var updateDialog: androidx.appcompat.app.AlertDialog? = null
+    private var updatePromptChosen = false
+    private var updateCheckRunning = false
+    private var activityResumed = false
     // 推挤过渡期间顶栏/底栏先保持旧页的样子（截图只盖 pager 区，顶栏标题、
     // 导航胶囊、输入框在截图外）：状态一变就立刻换 chrome，旧页还没推出去
     // 底栏先变了，新旧重叠那一瞬就闪。动画结束再一次性换过来。
@@ -590,7 +599,9 @@ contactPrivates = tg.currentPrivates()
             logCrash(e)
         }
         lastCrash()?.let { status.text = "上次闪退：$it（详情在设置里）" }
-        checkUpdate(false)
+        // 启动检查更新稍延迟：等界面落稳、窗口拿到焦点再弹，
+        // 旧版 onCreate 里立刻查，弹窗刚出来就被重建/触摸带没了，闪一下就没。
+        ui.postDelayed({ checkUpdate(false) }, 900)
     }
 
     // ---------- 崩溃日志：写 filesDir/crash.log，下次打开在设置里可见 ----------
@@ -969,6 +980,14 @@ contactPrivates = tg.currentPrivates()
     // ---------- 页面 ----------
     private fun render() {
         if (!::content.isInitialized) return
+        if (!transitionRender && (pushAnimating ||
+                (swipeConsuming && swipeToTab != -1))) {
+            if (!renderDeferred) {
+                renderDeferred = true
+                ui.postDelayed({ renderDeferred = false; render() }, 320)
+            }
+            return
+        }
         try { renderInternal() } catch (_: OutOfMemoryError) {
             coverCache.evictAll()
             logMem("renderOOM")
@@ -1018,6 +1037,49 @@ contactPrivates = tg.currentPrivates()
     // ---------- 推挤翻页：一页推着一页走 ----------
     // 旧页截成图放上层，新页在下层；滑动时两页一起跟手，
     // 旧页被推出屏幕、新页被推入（不是淡入淡出）
+    private fun renderForTransition() {
+        transitionRender = true
+        try { render() } finally { transitionRender = false }
+    }
+
+    // 推挤结束只换顶栏/底栏，不全量重建整页：旧版动画落稳那一帧再
+    // render() 建一遍列表/气泡，落点就卡一下。
+    private fun applyChromeOnly() {
+        if (::headerBack.isInitialized) {
+            headerBack.visibility = if (inSublevel()) View.VISIBLE else View.INVISIBLE
+        }
+        if (::headerTitle.isInitialized) headerTitle.text = when {
+            openChatId != null -> openChatName.ifBlank { "消息" }
+            contactsSection != null -> when (contactsSection) {
+                "privates" -> "私聊"
+                "groups" -> "群组"
+                "channels" -> "频道"
+                else -> "Bot"
+            }
+            openFolderId != null ->
+                folders.firstOrNull { it.msgId == openFolderId }?.title ?: "文件夹"
+            showFolders -> "小鹿网盘"
+            tab == 1 -> "联系人"
+            tab == 2 -> "发现"
+            tab == 3 -> "设置"
+            else -> "聊天"
+        }
+        val inChatPage = openChatId != null && (tab == 0 || tab == 1) &&
+            authState == "READY"
+        if (::navWrap.isInitialized) {
+            navWrap.visibility = if (inChatPage) View.GONE else View.VISIBLE
+        }
+        if (::chatInputBar.isInitialized) {
+            chatInputBar.visibility = if (inChatPage) View.VISIBLE else View.GONE
+            chatInputBar.setPadding(dp(14), dp(8), dp(14), dp(14))
+            if (chatInputChatId != openChatId) {
+                chatInputChatId = openChatId
+                chatInputEdit.setText("")
+            }
+        }
+        updateJumpLatestBtn()
+    }
+
     private fun takeSnapshot(): Boolean {
         if (!::pager.isInitialized) return false
         val w = pager.width; val h = pager.height
@@ -1031,6 +1093,9 @@ contactPrivates = tg.currentPrivates()
                 maxOf(1, w / 2), maxOf(1, h / 2), android.graphics.Bitmap.Config.RGB_565)
             val canvas = android.graphics.Canvas(bmp)
             canvas.scale(0.5f, 0.5f)
+            // 只画可见视口：不裁剪的话 ScrollView 里整表/50 个气泡
+            // 全遍历绘制一遍，截图本身就把主线程卡住一帧。
+            canvas.clipRect(0, 0, w, h)
             canvas.drawColor(color(android.R.attr.colorBackground, Color.WHITE))
             pageScroll.draw(canvas)
             val img = ImageView(this).apply {
@@ -1038,6 +1103,8 @@ contactPrivates = tg.currentPrivates()
                 scaleType = ImageView.ScaleType.FIT_XY
                 setImageBitmap(bmp)
             }
+            // 硬件层：推挤时只平移纹理，不逐帧重绘整页内容
+            img.setLayerType(View.LAYER_TYPE_HARDWARE, null)
             pager.addView(img)
             snapshotView = img; snapshotBmp = bmp
             true
@@ -1051,6 +1118,7 @@ contactPrivates = tg.currentPrivates()
         snapshotBmp = null
         if (::pageScroll.isInitialized) {
             pageScroll.translationX = 0f; pageScroll.alpha = 1f
+            pageScroll.setLayerType(View.LAYER_TYPE_NONE, null)
         }
         pushAnimating = false
     }
@@ -1090,11 +1158,11 @@ contactPrivates = tg.currentPrivates()
             tg.closeChatHistory(wasChat)
             chatMsgs = emptyList()
         }
-        render()
+        renderForTransition()
         if (snap) {
             pageScroll.translationX = -pager.width.toFloat()
             animatePush(-1, true) {
-                clearChromeHold(); clearSnapshot(); render()
+                clearChromeHold(); clearSnapshot(); applyChromeOnly()
             }
         }
         return true
@@ -1122,6 +1190,10 @@ contactPrivates = tg.currentPrivates()
     private fun animatePush(dir: Int, complete: Boolean, onDone: () -> Unit) {
         val w = pager.width.toFloat()
         pushAnimating = true
+        // 新页也走硬件层：ScrollView 里是整表/50 个气泡，不开层的话
+        // 平移每一帧都重绘可见区全部气泡，就是推挤卡一下的主因。
+        pageScroll.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+        snapshotView?.setLayerType(View.LAYER_TYPE_HARDWARE, null)
         val snapTarget = if (complete) -dir * w else 0f
         val pageTarget = if (complete) 0f else dir * w
         snapshotView?.animate()?.cancel()
@@ -1130,7 +1202,11 @@ contactPrivates = tg.currentPrivates()
             ?.setInterpolator(android.view.animation.DecelerateInterpolator())?.start()
         pageScroll.animate().translationX(pageTarget).setDuration(260)
             .setInterpolator(android.view.animation.DecelerateInterpolator())
-            .withEndAction { onDone() }.start()
+            .withEndAction {
+                // 先解除动画期 render 延后，再跑结束回调（里面可能 render）
+                pushAnimating = false
+                onDone()
+            }.start()
     }
 
     // 切标签（胶囊点击）：推挤过渡
@@ -1143,7 +1219,7 @@ contactPrivates = tg.currentPrivates()
         }
         val dir = if (slideDir > 0) 1 else -1
         applyTabState(newTab)
-        render()
+        renderForTransition()
         pageScroll.translationX = dir * pager.width.toFloat()
         animatePush(dir, true) { clearSnapshot() }
     }
@@ -1205,7 +1281,7 @@ contactPrivates = tg.currentPrivates()
                                 chromeHoldInChat = true; chromeHoldBack = true
                             }
                             goBackStateOnly()
-                            render()
+                            renderForTransition()
                         } else if (!swipeBack && openChatId == null &&
                             next in tabOrder.indices && takeSnapshot()) {
                             // 单聊天页左滑不切标签，避免误滑离开会话；右滑返回上一级
@@ -1219,7 +1295,7 @@ contactPrivates = tg.currentPrivates()
                             currentPageKey?.let { savePageScroll(it) }
                             swipeToTab = tabOrder[next]
                             applyTabState(swipeToTab)
-                            render()
+                            renderForTransition()
                         }
                         updatePushDrag(dx)
                         return true
@@ -1258,8 +1334,9 @@ contactPrivates = tg.currentPrivates()
                             } else if (wasBack && savedOpenChatId != null) {
                                 tg.closeChatHistory(savedOpenChatId!!)
                                 chatMsgs = emptyList()
-                                // 动画结束才换顶栏/底栏（推挤中保持聊天页样子）
-                                render()
+                                // 动画结束才换顶栏/底栏（推挤中保持聊天页样子）；
+                                // 只换 chrome 不重建整页，落点不卡
+                                applyChromeOnly()
                             }
                             swipeBack = false
                             swipeToTab = -1
@@ -1305,6 +1382,9 @@ contactPrivates = tg.currentPrivates()
             return
         }
         val w = pager.width.toFloat()
+        if (pageScroll.layerType != View.LAYER_TYPE_HARDWARE) {
+            pageScroll.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+        }
         val clamped = if (swipeDir > 0) dx.coerceIn(-w, 0f) else dx.coerceIn(0f, w)
         snapshotView?.translationX = clamped
         pageScroll.translationX = clamped + swipeDir * w
@@ -1598,12 +1678,27 @@ contactPrivates = tg.currentPrivates()
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        activityResumed = true
+    }
+
     override fun onPause() {
+        activityResumed = false
         super.onPause()
         saveChatScroll()
     }
 
     override fun onDestroy() {
+        // 更新弹窗正显示时 Activity 被重建（旋转/字体/深色模式等）：
+        // 弹窗随旧窗口一起没了，用户还没选，解除「已弹过」标记，
+        // 新实例启动检查会重新弹。旧版标记是进程级变量不解除，
+        // 弹窗闪一下消失后就再也不弹了。
+        if (updateDialog?.isShowing == true && !updatePromptChosen) {
+            updatePromptShownFor = ""
+        }
+        try { updateDialog?.dismiss() } catch (_: Throwable) {}
+        updateDialog = null
         clearSnapshot()
         coverCache.evictAll()
         ui.removeCallbacksAndMessages(null)
@@ -2178,14 +2273,18 @@ contactPrivates = tg.currentPrivates()
         chatHoldBottom = chatHoldAnchor == null
         chatAtBottom = chatHoldBottom
         scrollChatBottom = false
-        render()
+        renderForTransition()
         if (snap) {
             pageScroll.translationX = pager.width.toFloat()
             animatePush(1, true) {
-                clearChromeHold(); clearSnapshot(); render()
+                clearChromeHold(); clearSnapshot(); applyChromeOnly()
+                // 推挤落稳再拉历史：动画期间历史批次回来全量重建气泡，
+                // 主线程被占满，推挤就卡一下。缓存已先渲染，不等它。
+                if (openChatId == chatId) tg.openChatHistory(chatId)
             }
+        } else {
+            tg.openChatHistory(chatId)
         }
-        tg.openChatHistory(chatId)
     }
 
     // 点联系人看消息历史：气泡宽度跟消息内容走（自适应），时间居中在每条消息下面，
@@ -2881,6 +2980,8 @@ contactPrivates = tg.currentPrivates()
     }
 
     private fun checkUpdate(manual: Boolean) {
+        if (updateCheckRunning) return
+        updateCheckRunning = true
         if (manual) toast("正在检查更新…")
         Thread {
             try {
@@ -2894,31 +2995,55 @@ contactPrivates = tg.currentPrivates()
                 if (arr != null) for (i in 0 until arr.length()) parts.add(arr.getString(i))
                 if (parts.isEmpty() && v.optString("apk").isNotEmpty()) parts.add(v.optString("apk"))
                 ui.post {
+                    updateCheckRunning = false
                     if (tag.isNotEmpty() && isNewer(tag, BuildConfig.VERSION_NAME) && parts.isNotEmpty()) {
                         status.text = "有新版本 v$tag，点设置里检查更新下载"
                         if (manual) {
                             downloadAndInstall(parts, tag)
-                        } else if (updatePromptShownFor != tag &&
-                            !isFinishing && !isDestroyed) {
-                            // 启动先检查更新：有新版弹窗提示，点立即更新才下载
-                            updatePromptShownFor = tag
-                            androidx.appcompat.app.AlertDialog.Builder(this)
-                                .setTitle("有新版本 v$tag")
-                                .setMessage(notes.ifBlank {
-                                    "当前 v${BuildConfig.VERSION_NAME}，可以更新到 v$tag。"
-                                })
-                                .setPositiveButton("立即更新") { _, _ ->
-                                    downloadAndInstall(parts, tag)
-                                }
-                                .setNegativeButton("以后再说", null)
-                                .show()
+                        } else if (updatePromptShownFor != tag) {
+                            showUpdatePrompt(parts, tag, notes, 0)
                         }
                     } else if (manual) toast("已是最新版 v${BuildConfig.VERSION_NAME}")
                 }
             } catch (e: Exception) {
-                if (manual) ui.post { toast("检查更新失败：${e.message}") }
+                ui.post {
+                    updateCheckRunning = false
+                    if (manual) toast("检查更新失败：${e.message}")
+                }
             }
         }.start()
+    }
+
+    // 启动更新弹窗：窗口没落稳（未 resumed/没焦点）先等一等再弹，
+    // 不抢在启动动画和重建中间弹；点外面/返回键不关，必须选一个，
+    // 免得刚弹出来被一次触摸带没、看着像闪一下就没了。
+    private fun showUpdatePrompt(parts: List<String>, tag: String,
+                                 notes: String, attempt: Int) {
+        if (isFinishing || isDestroyed) return
+        if (updateDialog?.isShowing == true) return
+        if ((!activityResumed || !hasWindowFocus()) && attempt < 10) {
+            ui.postDelayed({ showUpdatePrompt(parts, tag, notes, attempt + 1) }, 600)
+            return
+        }
+        updatePromptShownFor = tag
+        updatePromptChosen = false
+        updateDialog = androidx.appcompat.app.AlertDialog.Builder(this)
+            .setTitle("有新版本 v$tag")
+            .setMessage(notes.ifBlank {
+                "当前 v${BuildConfig.VERSION_NAME}，可以更新到 v$tag。"
+            })
+            .setCancelable(false)
+            .setPositiveButton("立即更新") { _, _ ->
+                updatePromptChosen = true
+                downloadAndInstall(parts, tag)
+            }
+            .setNegativeButton("以后再说") { _, _ ->
+                updatePromptChosen = true
+            }
+            .create()
+        updateDialog?.setCanceledOnTouchOutside(false)
+        updateDialog?.setOnDismissListener { updateDialog = null }
+        updateDialog?.show()
     }
 
     private fun isNewer(remote: String, local: String): Boolean {

@@ -78,7 +78,13 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
     private var chatLoading = false
     private var scrollChatBottom = false
     // 聊天窗口不强制拉最新：每个会话记住上次停的位置，下次进来还在哪；
-    // 不在底部时右下圆形下箭头按钮出现，带未读数角标，点它拉到最新
+    // 不在底部时右下圆形下箭头按钮出现，带未读数角标，点它拉到最新。
+    // 位置用消息锚点记（哪条消息 + 它距视口顶的偏移），不用裸 scrollY：
+    // 历史分批前插旧消息、媒体下载改高度时，锚点消息在视口里的位置不变，
+    // 不会因为首批只有一两条、恢复位置被钳到顶部误判「在底部」，
+    // 然后后续批次一路把界面滚到最下面。
+    private data class ChatAnchor(val msgId: Long, val offset: Int)
+    private val chatAnchors = mutableMapOf<Long, ChatAnchor>()
     private val chatScrollPos = mutableMapOf<Long, Int>()
     private val chatLastSeenMsgId = mutableMapOf<Long, Long>()
     private var chatAtBottom = true
@@ -89,13 +95,22 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
     private var pendingPrependAdjust = false
     private var preRenderContentHeight = 0
     private var historyLoadedForChatId: Long? = null
-    private var restoreScrollY: Int? = null
     private var preRenderScrollY = 0
+    private var preRenderValid = false
+    // 进会话后的初始历史加载期：锚住记住的那条消息（或首次进入锚住最新一条），
+    // 分批前插时视口不动；加载完成或用户手指碰屏幕后解除锚定，交还用户。
+    private var chatHistoryLoading = false
+    private var chatHoldAnchor: ChatAnchor? = null
+    private var chatHoldBottom = false
     // 每个页面单独记录滚动位置：聊天列表/联系人各分类/文件夹/发现/设置/单聊天
     // 各记各的。比如从联系人列表进群聊，在群聊里怎么翻消息，
     // 回到联系人列表还停在进去前的位置，不被消息页的滚动带偏。
+    // displayedPageKey 是 ScrollView 里此刻真正显示的那一页；
+    // 存位置、延迟滚动都必须与它对上，否则一律作废，绝不写到别的页上。
     private val pageScrollPos = mutableMapOf<String, Int>()
     private var currentPageKey: String? = null
+    private var displayedPageKey: String? = null
+    private var scrollGen = 0
     private lateinit var navWrap: LinearLayout
     private lateinit var jumpLatestBtn: FrameLayout
     private lateinit var jumpLatestBadge: TextView
@@ -367,9 +382,15 @@ contactPrivates = tg.currentPrivates()
                     gravity = Gravity.BOTTOM or Gravity.START
                 }
                 setOnClickListener {
+                    val cid = openChatId ?: return@setOnClickListener
                     pendingNewMsgs = 0
                     chatAtBottom = true
+                    chatHoldAnchor = null; chatHoldBottom = false
+                    val gen = scrollGen
                     pageScroll.post {
+                        // 已离开这个会话就作废，别把上一级列表平滑滚到底
+                        if (gen != scrollGen || displayedPageKey != "chat:$cid" ||
+                            openChatId != cid) return@post
                         pageScroll.smoothScrollTo(0, content.height)
                     }
                     updateJumpLatestBtn()
@@ -379,14 +400,25 @@ contactPrivates = tg.currentPrivates()
         }
         pager.addView(jumpLatestBtn)
         pageScroll.setOnScrollChangeListener { _, _, scrollY, _, _ ->
-            if (openChatId != null) {
+            val cid = openChatId
+            // 只认当前真正显示的聊天页：切走后残余滚动事件不许改聊天状态，
+            // 更不许把上一级列表的位置记成聊天位置。
+            if (cid != null && displayedPageKey == "chat:$cid") {
                 val maxY = maxOf(0, content.height - pageScroll.height)
-                chatAtBottom = scrollY >= maxY - dp(48)
-                if (chatAtBottom) {
+                // 初始加载期内容还没补齐，高度判断不可靠，底部状态由锚定模式决定
+                if (!chatHistoryLoading) {
+                    chatAtBottom = scrollY >= maxY - dp(48)
+                }
+                if (chatAtBottom && !chatHistoryLoading) {
                     if (pendingNewMsgs != 0) pendingNewMsgs = 0
                     chatMsgs.maxOfOrNull { it.id }?.let { lastId ->
-                        openChatId?.let { chatLastSeenMsgId[it] = lastId }
+                        chatLastSeenMsgId[cid] = lastId
                     }
+                }
+                // 用户自己滚动时实时更新记住的锚点（内存），离开时再持久化；
+                // 锚定期程序滚动不覆盖锚点。
+                if (chatHoldAnchor == null && !chatHoldBottom) {
+                    currentChatAnchor(cid)?.let { chatAnchors[cid] = it }
                 }
                 updateJumpLatestBtn()
             }
@@ -617,28 +649,40 @@ contactPrivates = tg.currentPrivates()
         ui.post { if ((tab == 0 || tab == 1) && openChatId == null) scheduleRender(300) }
     }
 
-    override fun onChatHistory(chatId: Long, msgs: List<ChatMsg>) {
+    override fun onChatHistory(chatId: Long, msgs: List<ChatMsg>, loadComplete: Boolean) {
         ui.post {
             if (openChatId != chatId) return@post
             val initial = historyLoadedForChatId != chatId
             if (initial) {
                 historyLoadedForChatId = chatId
-                val saved = chatScrollPos[chatId]
-                if (saved != null) {
-                    // 上次停哪这次还在哪，不强制拉最新；之后的新消息数进角标
-                    restoreScrollY = saved
+                val savedAnchor = chatAnchorOf(chatId)
+                if (savedAnchor != null) {
+                    // 上次停哪这次还在哪，不强制拉最新；之后的新消息数进角标。
+                    // 加载期锚住这条消息，分批前插旧消息时视口不动。
+                    chatHoldAnchor = savedAnchor
+                    chatHoldBottom = false
                     chatAtBottom = false
-                    val lastSeen = chatLastSeenMsgId[chatId] ?: 0L
-                    pendingNewMsgs = if (lastSeen > 0)
-                        msgs.count { it.id > lastSeen && !it.outgoing } else 0
                 } else {
-                    scrollChatBottom = true
+                    // 从没看过这个会话：锚住最新一条在底部，历史往上补齐，
+                    // 视口里的最新消息不动，不是一批批往下滚。
+                    chatHoldAnchor = null
+                    chatHoldBottom = true
                     chatAtBottom = true
                     pendingNewMsgs = 0
                 }
-            } else {
-                // 历史分页是往前面插旧消息，不是尾部新消息：别误算未读角标，
-                // 不在底部时靠高度差补偿滚动位置，正在看的那条不跳走
+            }
+            chatHistoryLoading = !loadComplete
+            if (chatHoldAnchor != null) {
+                val lastSeen = chatLastSeenMsgId[chatId] ?: 0L
+                pendingNewMsgs = if (lastSeen > 0)
+                    msgs.count { it.id > lastSeen && !it.outgoing } else 0
+            }
+            if (!initial && chatHoldAnchor == null && !chatHoldBottom) {
+                // 没锚定时（加载完成后，或用户碰屏幕接管了滚动）的新消息/编辑：
+                // 历史分页是往前面插旧消息，不是尾部
+                // 新消息，别误算未读角标；不在底部时靠高度差补偿滚动位置。
+                // 加载期的批次不走这里，锚定逻辑负责保持视口不动，
+                // 更不能拿首批一两条的高度判断「在不在底部」。
                 val prepended = if (prevFirstMsgId != 0L)
                     msgs.indexOfFirst { it.id == prevFirstMsgId }.coerceAtLeast(0) else 0
                 if (prepended > 0) {
@@ -662,6 +706,9 @@ contactPrivates = tg.currentPrivates()
             prevFirstMsgId = msgs.firstOrNull()?.id ?: 0L
             chatMsgs = msgs
             chatLoading = false
+            if (loadComplete && msgs.isEmpty()) {
+                chatHoldAnchor = null; chatHoldBottom = false
+            }
             scheduleRender(100)
         }
     }
@@ -992,6 +1039,7 @@ contactPrivates = tg.currentPrivates()
 
     private fun goBack(): Boolean {
         saveChatScroll()
+        chatHoldAnchor = null; chatHoldBottom = false; chatHistoryLoading = false
         val wasChat = openChatId
         if (!goBackStateOnly()) return false
         if (wasChat != null) {
@@ -1004,6 +1052,7 @@ contactPrivates = tg.currentPrivates()
 
     private fun applyTabState(newTab: Int) {
         saveChatScroll()
+        chatHoldAnchor = null; chatHoldBottom = false; chatHistoryLoading = false
         tab = newTab
         openFolderId = null
         showFolders = false
@@ -1053,6 +1102,13 @@ contactPrivates = tg.currentPrivates()
                 touchDownMs = ev.eventTime
                 swipeConsuming = false
                 swipeToTab = -1
+                // 手指碰到聊天页：解除初始锚定、作废排队的延迟滚动，
+                // 滚动交还用户，后续历史批次靠前插补偿保持视口不动。
+                val cid = openChatId
+                if (cid != null && displayedPageKey == "chat:$cid") {
+                    chatHoldAnchor = null; chatHoldBottom = false
+                    scrollGen++
+                }
             }
             android.view.MotionEvent.ACTION_MOVE -> {
                 if (!swipeConsuming) {
@@ -1132,7 +1188,8 @@ contactPrivates = tg.currentPrivates()
                                 openChatId = savedOpenChatId
                                 openChatName = savedOpenChatName
                                 filterTag = savedFilterTag
-                                restoreScrollY = savedOpenChatId?.let { chatScrollPos[it] }
+                                chatHoldAnchor = savedOpenChatId?.let { chatAnchorOf(it) }
+                                chatHoldBottom = savedOpenChatId != null && chatHoldAnchor == null
                                 render()
                             } else if (wasBack && savedOpenChatId != null) {
                                 tg.closeChatHistory(savedOpenChatId!!)
@@ -1159,7 +1216,8 @@ contactPrivates = tg.currentPrivates()
                         openChatId = savedOpenChatId
                         openChatName = savedOpenChatName
                         filterTag = savedFilterTag
-                        restoreScrollY = savedOpenChatId?.let { chatScrollPos[it] }
+                        chatHoldAnchor = savedOpenChatId?.let { chatAnchorOf(it) }
+                        chatHoldBottom = savedOpenChatId != null && chatHoldAnchor == null
                         render()
                         swipeBack = false
                         swipeToTab = -1
@@ -1204,9 +1262,11 @@ contactPrivates = tg.currentPrivates()
 
     private fun savePageScroll(key: String) {
         if (!::pageScroll.isInitialized) return
+        // ScrollView 里显示的不是这一页时，scrollY 属于别的页面，
+        // 存进这一页就会把两页位置串在一起，直接跳过。
+        if (displayedPageKey != key) return
         val y = pageScroll.scrollY
         pageScrollPos[key] = y
-        // 单聊天位置与 chatScrollPos 同步（进会话时靠它决定停原处还是拉最新）
         if (key.startsWith("chat:")) {
             key.removePrefix("chat:").toLongOrNull()?.let { chatScrollPos[it] = y }
         }
@@ -1218,7 +1278,19 @@ contactPrivates = tg.currentPrivates()
         // （停原处/拉最新/下箭头），这里不插手，只负责离开时存好。
         val newPageKey = pageKey()
         val pageChanged = currentPageKey != null && currentPageKey != newPageKey
-        if (pageChanged) savePageScroll(currentPageKey!!)
+        if (pageChanged) {
+            // 先存旧页位置（此刻显示的还是旧页），再作废旧页所有延迟滚动
+            // 和滚动动画：聊天页排队的滚到底/平滑滚动若在返回列表后才执行，
+            // 会把上一级列表带跑，之后还会被存成列表的位置。
+            savePageScroll(currentPageKey!!)
+            scrollGen++
+            if (::pageScroll.isInitialized) {
+                // scrollTo 会终止正在进行的平滑滚动/惯性滚动（旧页的动画
+                // 不许继续滚新页）；进聊天页先回到顶部等锚点落位。
+                if (newPageKey.startsWith("chat:")) pageScroll.scrollTo(0, 0)
+                else pageScroll.scrollTo(pageScroll.scrollX, pageScroll.scrollY)
+            }
+        }
         val keepScrollY = if (!pageChanged && !newPageKey.startsWith("chat:") &&
             ::pageScroll.isInitialized) pageScroll.scrollY else null
         currentPageKey = newPageKey
@@ -1265,7 +1337,11 @@ contactPrivates = tg.currentPrivates()
             else -> "聊天"
         }
         suppressNav = false
-        if (openChatId != null && ::pageScroll.isInitialized) {
+        // 重建前位置只在同页重建时有效；刚切进聊天页时 scrollY 还是上一级
+        // 列表的，拿它当聊天位置就会串页。
+        preRenderValid = !pageChanged && openChatId != null &&
+            displayedPageKey == newPageKey && ::pageScroll.isInitialized
+        if (preRenderValid) {
             preRenderScrollY = pageScroll.scrollY
             preRenderContentHeight = content.height
         }
@@ -1286,6 +1362,7 @@ contactPrivates = tg.currentPrivates()
         }
         updateJumpLatestBtn()
         content.removeAllViews()
+        displayedPageKey = newPageKey
         if (authState != "READY" && tab != 3) {
             renderLogin()
         } else {
@@ -1305,9 +1382,10 @@ contactPrivates = tg.currentPrivates()
         if (!newPageKey.startsWith("chat:") && ::pageScroll.isInitialized) {
             val targetY = if (pageChanged) pageScrollPos[newPageKey] ?: 0
                 else keepScrollY ?: pageScroll.scrollY
+            val gen = scrollGen
             pageScroll.post {
                 // post 执行时若已切到别的页，别把位置写到新页上
-                if (currentPageKey != newPageKey) return@post
+                if (gen != scrollGen || displayedPageKey != newPageKey) return@post
                 val maxY = maxOf(0, content.height - pageScroll.height)
                 pageScroll.scrollTo(0, targetY.coerceIn(0, maxY))
             }
@@ -1327,15 +1405,61 @@ contactPrivates = tg.currentPrivates()
         }
     }
 
+    // 记住的锚点：内存优先，没有再读持久化（重启 App 也停在上次的位置）
+    private fun chatAnchorOf(chatId: Long): ChatAnchor? {
+        chatAnchors[chatId]?.let { return it }
+        val raw = getSharedPreferences("chat_anchor", MODE_PRIVATE)
+            .getString(chatId.toString(), null) ?: return null
+        val parts = raw.split(":")
+        val msgId = parts.getOrNull(0)?.toLongOrNull() ?: return null
+        val offset = parts.getOrNull(1)?.toIntOrNull() ?: 0
+        return ChatAnchor(msgId, offset).also { chatAnchors[chatId] = it }
+    }
+
+    private fun persistChatAnchor(chatId: Long, anchor: ChatAnchor) {
+        chatAnchors[chatId] = anchor
+        getSharedPreferences("chat_anchor", MODE_PRIVATE).edit()
+            .putString(chatId.toString(), "${anchor.msgId}:${anchor.offset}").apply()
+    }
+
+    // 当前视口顶部第一条可见消息的锚点；界面上不是这个会话时返回 null，
+    // 绝不拿别的页面的滚动位置冒充聊天位置。
+    private fun currentChatAnchor(chatId: Long): ChatAnchor? {
+        if (!::pageScroll.isInitialized || !::content.isInitialized) return null
+        if (displayedPageKey != "chat:$chatId") return null
+        val y = pageScroll.scrollY
+        for (i in 0 until content.childCount) {
+            val child = content.getChildAt(i)
+            val msgId = child.tag as? Long ?: continue
+            if (child.bottom > y) return ChatAnchor(msgId, child.top - y)
+        }
+        return null
+    }
+
     private fun saveChatScroll() {
         val id = openChatId ?: return
-        if (::pageScroll.isInitialized) {
-            chatScrollPos[id] = pageScroll.scrollY
-            pageScrollPos["chat:$id"] = pageScroll.scrollY
+        if (!::pageScroll.isInitialized) return
+        // ScrollView 里显示的不是这个会话（已切走/正在推挤），scrollY 是别的
+        // 页面的，存了就会污染这个会话记住的位置，直接跳过。
+        if (displayedPageKey != "chat:$id") return
+        chatScrollPos[id] = pageScroll.scrollY
+        pageScrollPos["chat:$id"] = pageScroll.scrollY
+        // 初始加载锚定期还没落到记住的位置时，别用中间状态覆盖锚点；
+        // 锚点消息还没加载出来（界面是读取中）时 currentChatAnchor 为 null，
+        // 同样保留旧锚点。
+        val holding = chatHistoryLoading &&
+            (chatHoldAnchor != null || chatHoldBottom)
+        if (!holding) {
+            currentChatAnchor(id)?.let { persistChatAnchor(id, it) }
         }
-        if (chatAtBottom) {
+        if (chatAtBottom && !chatHistoryLoading) {
             chatMsgs.maxOfOrNull { it.id }?.let { chatLastSeenMsgId[id] = it }
         }
+    }
+
+    override fun onPause() {
+        super.onPause()
+        saveChatScroll()
     }
 
     private fun sendChatText() {
@@ -1847,6 +1971,9 @@ contactPrivates = tg.currentPrivates()
                     chatMsgs = emptyList(); chatLoading = true
                     pendingNewMsgs = 0; prevChatMsgCount = 0; prevFirstMsgId = 0L
                     pendingPrependAdjust = false; historyLoadedForChatId = null
+                    chatHistoryLoading = true
+                    chatHoldAnchor = null; chatHoldBottom = false
+                    scrollChatBottom = false
                     render()
                     tg.openChatHistory(e.chatId)
                 }
@@ -1883,13 +2010,22 @@ contactPrivates = tg.currentPrivates()
     // 点联系人看消息历史：气泡宽度跟消息内容走（自适应），时间居中在每条消息下面，
     // 图片/视频/文件/语音/贴纸等媒体能显示、下载、播放；底部输入框能发消息
     private fun renderChatHistory() {
-        openChatId ?: return
+        val chatId = openChatId ?: return
         if (chatLoading) {
             content.addView(emptyState(R.drawable.ic_chat, "正在读取消息…"))
             return
         }
         if (chatMsgs.isEmpty()) {
             content.addView(emptyState(R.drawable.ic_chat, "暂无消息\n在下面输入框发第一条吧"))
+            return
+        }
+        // 记住的那条消息还没随历史批次加载出来时先不露面：
+        // 露了也只能停在最新处，等锚点到了再跳过去，看着就是乱滚。
+        // 加载完成还没找到（消息已删/超出 50 条）则正常显示，停在最上面。
+        val holdAnchor = chatHoldAnchor
+        if (chatHistoryLoading && holdAnchor != null &&
+            chatMsgs.none { it.id == holdAnchor.msgId }) {
+            content.addView(emptyState(R.drawable.ic_chat, "正在读取消息…"))
             return
         }
         val fmt = java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.CHINA)
@@ -1900,6 +2036,7 @@ contactPrivates = tg.currentPrivates()
                 gravity = if (m.outgoing) Gravity.END else Gravity.START
                 setPadding(dp(16), dp(3), dp(16), dp(1))
                 layoutParams = LinearLayout.LayoutParams(-1, -2)
+                tag = m.id
             }
             val bubbleCol = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
@@ -1947,36 +2084,94 @@ contactPrivates = tg.currentPrivates()
                 layoutParams = LinearLayout.LayoutParams(-1, -2)
             })
         }
+        // 所有延迟滚动都带页面代次校验：执行时若已离开这个会话，
+        // 直接作废，绝不滚到上一级列表上、污染它的位置。
+        val gen = scrollGen
+        val key = "chat:$chatId"
+        fun postScroll(block: () -> Unit) {
+            pageScroll.post {
+                if (gen != scrollGen || displayedPageKey != key ||
+                    openChatId != chatId) return@post
+                block()
+            }
+        }
         when {
             scrollChatBottom -> {
                 scrollChatBottom = false
-                pageScroll.post {
+                chatHoldAnchor = null; chatHoldBottom = false
+                postScroll {
                     pageScroll.fullScroll(View.FOCUS_DOWN)
                     chatAtBottom = true
                     pendingNewMsgs = 0
                     chatMsgs.maxOfOrNull { it.id }?.let { lastId ->
-                        openChatId?.let { chatLastSeenMsgId[it] = lastId }
+                        chatLastSeenMsgId[chatId] = lastId
                     }
                     updateJumpLatestBtn()
                 }
             }
-            restoreScrollY != null -> {
-                val y = restoreScrollY!!
-                restoreScrollY = null
-                pageScroll.post {
+            chatHoldAnchor != null -> {
+                // 锚住记住的那条消息：历史分批前插、媒体改高度，
+                // 这条消息在视口里的位置始终不变，不自动滚到下面。
+                val anchor = chatHoldAnchor!!
+                val loading = chatHistoryLoading
+                postScroll {
+                    var row: View? = null
+                    for (i in 0 until content.childCount) {
+                        val child = content.getChildAt(i)
+                        if ((child.tag as? Long) == anchor.msgId) { row = child; break }
+                    }
                     val maxY = maxOf(0, content.height - pageScroll.height)
-                    pageScroll.scrollTo(0, y.coerceIn(0, maxY))
-                    chatAtBottom = pageScroll.scrollY >= maxY - dp(48)
-                    if (chatAtBottom) pendingNewMsgs = 0
+                    if (row != null) {
+                        pageScroll.scrollTo(
+                            0, (row.top - anchor.offset).coerceIn(0, maxY))
+                    } else if (!loading) {
+                        // 锚点消息已删/超出加载范围：停在最上面，不滚到底
+                        pageScroll.scrollTo(0, 0)
+                    }
+                    if (!loading) {
+                        // 加载完成、已落到记住的位置，解除锚定交还用户
+                        chatHoldAnchor = null
+                        chatAtBottom = pageScroll.scrollY >= maxY - dp(48)
+                        if (chatAtBottom) {
+                            pendingNewMsgs = 0
+                            chatMsgs.maxOfOrNull { it.id }?.let { lastId ->
+                                chatLastSeenMsgId[chatId] = lastId
+                            }
+                        }
+                        if (row != null) {
+                            currentChatAnchor(chatId)?.let {
+                                persistChatAnchor(chatId, it)
+                            }
+                        }
+                    }
                     updateJumpLatestBtn()
                 }
             }
-            pendingPrependAdjust -> {
+            chatHoldBottom -> {
+                // 首次进入锚住底部：历史往上补齐，最新消息在视口里不动
+                val loading = chatHistoryLoading
+                postScroll {
+                    pageScroll.fullScroll(View.FOCUS_DOWN)
+                    chatAtBottom = true
+                    pendingNewMsgs = 0
+                    chatMsgs.maxOfOrNull { it.id }?.let { lastId ->
+                        chatLastSeenMsgId[chatId] = lastId
+                    }
+                    if (!loading) {
+                        chatHoldBottom = false
+                        currentChatAnchor(chatId)?.let {
+                            persistChatAnchor(chatId, it)
+                        }
+                    }
+                    updateJumpLatestBtn()
+                }
+            }
+            pendingPrependAdjust && preRenderValid -> {
                 // 前面插了旧消息：按内容变高的差值下移，保持正在看的那条不动
                 pendingPrependAdjust = false
                 val y = preRenderScrollY
                 val prevH = preRenderContentHeight
-                pageScroll.post {
+                postScroll {
                     val maxY = maxOf(0, content.height - pageScroll.height)
                     val target = y + maxOf(0, content.height - prevH)
                     pageScroll.scrollTo(0, target.coerceIn(0, maxY))
@@ -1985,15 +2180,16 @@ contactPrivates = tg.currentPrivates()
                     updateJumpLatestBtn()
                 }
             }
-            else -> {
+            preRenderValid -> {
                 // 界面重建（头像/媒体下载回调）保持当前阅读位置，不跳
                 val y = preRenderScrollY
-                pageScroll.post {
+                postScroll {
                     val maxY = maxOf(0, content.height - pageScroll.height)
                     if (y in 1..maxY) pageScroll.scrollTo(0, y)
                     updateJumpLatestBtn()
                 }
             }
+            else -> pendingPrependAdjust = false
         }
         updateJumpLatestBtn()
     }
@@ -2343,6 +2539,9 @@ contactPrivates = tg.currentPrivates()
                     chatMsgs = emptyList(); chatLoading = true
                     pendingNewMsgs = 0; prevChatMsgCount = 0; prevFirstMsgId = 0L
                     pendingPrependAdjust = false; historyLoadedForChatId = null
+                    chatHistoryLoading = true
+                    chatHoldAnchor = null; chatHoldBottom = false
+                    scrollChatBottom = false
                     render()
                     tg.openChatHistory(e.chatId)
                 }

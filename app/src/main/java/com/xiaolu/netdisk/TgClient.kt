@@ -68,7 +68,7 @@ fun onConnection(state: String)
 fun onSync(state: String)
 fun onContacts(groups: List<ContactEntry>, channels: List<ContactEntry>, bots: List<ContactEntry>, privates: List<ContactEntry>)
 fun onChatUpdated(chatId: Long)
-fun onChatHistory(chatId: Long, msgs: List<ChatMsg>)
+fun onChatHistory(chatId: Long, msgs: List<ChatMsg>, loadComplete: Boolean)
 }
 
 companion object {
@@ -425,7 +425,7 @@ historyMsgs[idx] = fresh
 } else if (historyMsgs.none { it.id == m.id }) historyMsgs.add(fresh)
 }
 if (historyLoadingChatId != m.chatId)
-cb.onChatHistory(m.chatId, synchronized(historyMsgs) { historyMsgs.toList() })
+cb.onChatHistory(m.chatId, synchronized(historyMsgs) { historyMsgs.toList() }, true)
 }
 cb.onChatUpdated(m.chatId)
 }
@@ -439,7 +439,7 @@ h.sending = false; h.sendFailed = true
 }
 }
 if (historyLoadingChatId != m.chatId)
-cb.onChatHistory(m.chatId, synchronized(historyMsgs) { historyMsgs.toList() })
+cb.onChatHistory(m.chatId, synchronized(historyMsgs) { historyMsgs.toList() }, true)
 }
 cb.onError("消息发送失败，检查连接后重试")
 }
@@ -457,7 +457,7 @@ historyMsgs[idx] = fresh
 }
 }
 if (historyLoadingChatId != obj.chatId)
-cb.onChatHistory(obj.chatId, synchronized(historyMsgs) { historyMsgs.toList() })
+cb.onChatHistory(obj.chatId, synchronized(historyMsgs) { historyMsgs.toList() }, true)
 }
 }
 is TdApi.UpdateMessageEdited -> {
@@ -989,7 +989,7 @@ if (historyMsgs.none { it.id == m.id }) historyMsgs.add(toChatMsg(m))
 }
 autoDownloadHistoryMedia()
 if (historyLoadingChatId != m.chatId)
-cb.onChatHistory(m.chatId, synchronized(historyMsgs) { historyMsgs.toList() })
+cb.onChatHistory(m.chatId, synchronized(historyMsgs) { historyMsgs.toList() }, true)
 markRead(m.chatId, listOf(m.id))
 }
 }
@@ -1070,7 +1070,7 @@ historyMsgs.clear()
 historyMsgs.addAll((acc.values + extras).sortedBy { it.id })
 historyMsgs.toList()
 }
-cb.onChatHistory(chatId, merged)
+cb.onChatHistory(chatId, merged, historyLoadingChatId != chatId)
 }
 
 private fun finishHistoryLoad(chatId: Long, gen: Int, acc: LinkedHashMap<Long, ChatMsg>) {
@@ -1137,7 +1137,7 @@ synchronized(historyMsgs) {
 if (historyMsgs.none { it.id == m.id }) historyMsgs.add(toChatMsg(m))
 }
 if (historyLoadingChatId != m.chatId)
-cb.onChatHistory(m.chatId, synchronized(historyMsgs) { historyMsgs.toList() })
+cb.onChatHistory(m.chatId, synchronized(historyMsgs) { historyMsgs.toList() }, true)
 }
 cb.onChatUpdated(m.chatId)
 },
@@ -1300,7 +1300,7 @@ if (path.isNotEmpty()) h.senderPhotoPath = path
 }
 if (fileId != 0 && path.isEmpty()) download(fileId, 8)
 if (openHistoryChatId == chatId && historyLoadingChatId != chatId) {
-cb.onChatHistory(chatId, synchronized(historyMsgs) { historyMsgs.toList() })
+cb.onChatHistory(chatId, synchronized(historyMsgs) { historyMsgs.toList() }, true)
 }
 }
 

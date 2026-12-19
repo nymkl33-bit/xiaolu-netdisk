@@ -193,7 +193,11 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
     private var viewerIndex = 0
     private var viewerImg: ZoomImageView? = null
     private var viewerCounter: TextView? = null
-    private var viewerCaption: TextView? = null
+    private var viewerCaption: View? = null
+    private var viewerCaptionText: TextView? = null
+    private var viewerCaptionScroll: ScrollView? = null
+    private var viewerCaptionToggle: TextView? = null
+    private var viewerCaptionExpanded = false
     private var viewerTopBar: View? = null
     private var viewerBmp: android.graphics.Bitmap? = null
 
@@ -3004,7 +3008,7 @@ contactPrivates = tg.currentPrivates()
             val show = viewerTopBar?.visibility != View.VISIBLE
             viewerTopBar?.visibility = if (show) View.VISIBLE else View.GONE
             viewerCaption?.visibility =
-                if (show && viewerCaption?.text?.isNotBlank() == true)
+                if (show && viewerCaptionText?.text?.isNotBlank() == true)
                     View.VISIBLE else View.GONE
         }
         overlay.addView(img)
@@ -3040,15 +3044,47 @@ contactPrivates = tg.currentPrivates()
         topBar.addView(barBtn(R.drawable.ic_share, "分享") { shareViewerImage() })
         overlay.addView(topBar)
         viewerTopBar = topBar
-        viewerCaption = TextView(this).apply {
+        // 说明文字：底部半透明条，默认折叠限高（约 3 行），长文点「展开」
+        // 后在条内滚动，最高不超过屏高 42%，不再铺满全屏盖住图片。
+        val capText = TextView(this).apply {
             setTextColor(Color.WHITE)
             textSize = 15f
-            setPadding(dp(18), dp(12), dp(18), dp(18))
-            setBackgroundColor(Color.argb(140, 0, 0, 0))
+            setLineSpacing(0f, 1.25f)
+            setPadding(dp(18), dp(10), dp(18), dp(6))
+            layoutParams = FrameLayout.LayoutParams(-1, -2)
+        }
+        val capScroll = ScrollView(this).apply {
+            isFillViewport = false
+            overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+            layoutParams = LinearLayout.LayoutParams(-1, -2)
+            addView(capText)
+        }
+        val capToggle = TextView(this).apply {
+            setTextColor(Color.argb(220, 255, 255, 255))
+            textSize = 13f
+            gravity = Gravity.END
+            setPadding(dp(18), dp(2), dp(18), dp(10))
+            layoutParams = LinearLayout.LayoutParams(-1, -2)
+            visibility = View.GONE
+            setOnClickListener {
+                viewerCaptionExpanded = !viewerCaptionExpanded
+                applyViewerCaptionHeight()
+            }
+        }
+        viewerCaptionText = capText
+        viewerCaptionScroll = capScroll
+        viewerCaptionToggle = capToggle
+        viewerCaptionExpanded = false
+        viewerCaption = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.argb(150, 0, 0, 0))
+            isClickable = true
             layoutParams = FrameLayout.LayoutParams(-1, -2).apply {
                 gravity = Gravity.BOTTOM
             }
             visibility = View.GONE
+            addView(capScroll)
+            addView(capToggle)
         }
         overlay.addView(viewerCaption)
         viewerOverlay = overlay
@@ -3061,7 +3097,9 @@ contactPrivates = tg.currentPrivates()
         (overlay.parent as? android.view.ViewGroup)?.removeView(overlay)
         viewerOverlay = null
         viewerImg = null; viewerCounter = null
-        viewerCaption = null; viewerTopBar = null
+        viewerCaption = null; viewerCaptionText = null
+        viewerCaptionScroll = null; viewerCaptionToggle = null
+        viewerCaptionExpanded = false; viewerTopBar = null
         viewerItems = emptyList()
         viewerBmp?.recycle(); viewerBmp = null
     }
@@ -3082,10 +3120,33 @@ contactPrivates = tg.currentPrivates()
         val state = if (item.getPath().isEmpty()) "原图下载中…" else ""
         val cap = listOf(item.caption, state).filter { it.isNotBlank() }
             .joinToString("\n")
-        viewerCaption?.text = cap
+        viewerCaptionText?.text = cap
+        viewerCaptionExpanded = false
+        viewerCaptionScroll?.scrollTo(0, 0)
+        applyViewerCaptionHeight()
         viewerCaption?.visibility =
             if (cap.isNotBlank() && viewerTopBar?.visibility == View.VISIBLE)
                 View.VISIBLE else View.GONE
+    }
+
+    // 说明条限高：短文按内容高；长文默认折叠约 3 行，展开后条内滚动，
+    // 最高屏高 42%。切换图片时回到折叠态，不遮图片主体。
+    private fun applyViewerCaptionHeight() {
+        val scroll = viewerCaptionScroll ?: return
+        val toggle = viewerCaptionToggle ?: return
+        val cap = viewerCaptionText?.text?.toString().orEmpty()
+        val long = cap.length > 140 || cap.count { it == '\n' } >= 3
+        toggle.visibility = if (long) View.VISIBLE else View.GONE
+        toggle.text = if (viewerCaptionExpanded) "收起说明 ⌃" else "展开说明 ⌄"
+        val lp = scroll.layoutParams
+        lp.height = when {
+            !long -> -2
+            viewerCaptionExpanded ->
+                minOf(dp(340), (resources.displayMetrics.heightPixels * 0.42f).toInt())
+            else -> dp(84)
+        }
+        scroll.layoutParams = lp
+        if (!viewerCaptionExpanded) scroll.scrollTo(0, 0)
     }
 
     // 查看器解码：长边采样到 2048 内，ARGB 保证画质，单张封顶防爆内存

@@ -177,7 +177,7 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
     }
     private var lastFileRenderMs = 0L
     private var folderLimit = 30
-    private var contactLimit = 40
+    private var contactLimit = 100
     private var fileLimit = 60
     private var renderPending = false
     private var lastRenderMs = 0L
@@ -372,7 +372,7 @@ contactPrivates = tg.currentPrivates()
                 searchQuery = e?.toString()?.trim() ?: ""
                 if (tab == 3) tab = 0
                 openFolderId = null
-                folderLimit = 30; contactLimit = 40
+                folderLimit = 30; contactLimit = 100
                 scheduleRender(250)
             }
             override fun beforeTextChanged(c: CharSequence?, a: Int, b: Int, d: Int) {}
@@ -1323,6 +1323,8 @@ contactPrivates = tg.currentPrivates()
             return true
         }
         // 主页面子层级返回走截图推挤（旧页向右推出、上层页从左推入）
+        // 推挤期间顶栏保持子层级标题+返回箭头，结束再换上一级
+        chromeHoldTitle = mainTitleText(); chromeHoldBack = true
         val snap = takeSnapshot()
         if (!goBackStateOnly()) {
             clearSnapshot(); clearChromeHold()
@@ -1334,8 +1336,28 @@ contactPrivates = tg.currentPrivates()
             animatePush(-1, true) {
                 clearChromeHold(); clearSnapshot(); applyChromeOnly()
             }
+        } else {
+            clearChromeHold(); applyChromeOnly()
         }
         return true
+    }
+
+    // 进联系人子列表（私聊/群组/频道/Bot）：整页从右推入、联系人主页
+    // 向左推出，和右滑返回的推挤成对，一页推着一页走。
+    private fun enterContactsSection(section: String) {
+        if (pushAnimating) return
+        currentPageKey?.let { savePageScroll(it) }
+        chromeHoldTitle = mainTitleText(); chromeHoldBack = false
+        if (!takeSnapshot()) {
+            clearChromeHold()
+            contactsSection = section; render(); return
+        }
+        contactsSection = section
+        renderForTransition()
+        mainPageScroll.translationX = mainPager.width.toFloat()
+        animatePush(1, true) {
+            clearChromeHold(); clearSnapshot(); applyChromeOnly()
+        }
     }
 
     private fun clearChromeHold() {
@@ -1356,7 +1378,7 @@ contactPrivates = tg.currentPrivates()
         }
         if (::mainRoot.isInitialized) mainRoot.translationX = 0f
         contactsSection = null
-        folderLimit = 30; contactLimit = 40; fileLimit = 60
+        folderLimit = 30; contactLimit = 100; fileLimit = 60
         if (tab == 0) filterTag = null
     }
 
@@ -1422,10 +1444,14 @@ contactPrivates = tg.currentPrivates()
                 if (!swipeConsuming) {
                     val dx = ev.x - touchDownX
                     val dy = ev.y - touchDownY
-                    // 子层级（尤其单聊天页）右滑返回更灵敏：位移和横纵比门槛都放低
+                    // 子层级（联系人子列表/单聊天页等）右滑返回更灵敏：
+                    // 位移和横纵比门槛都放低，斜着滑也能跟手推挤返回，
+                    // 不用非得水平直滑（旧门槛 16dp+1.2 倍，松手判定又要
+                    // 1.5 倍，斜滑触发了拖动、松手却被判取消弹回子列表，
+                    // 看着就是侧滑返回没生效）。
                     val backCandidate = dx > 0 && inSublevel()
-                    val swipeThreshold = if (backCandidate) dp(16) else dp(24)
-                    val swipeRatio = if (backCandidate) 1.2f else 1.8f
+                    val swipeThreshold = if (backCandidate) dp(14) else dp(24)
+                    val swipeRatio = if (backCandidate) 1.0f else 1.8f
                     if (kotlin.math.abs(dx) > swipeThreshold &&
                         kotlin.math.abs(dx) > kotlin.math.abs(dy) * swipeRatio) {
                         swipeConsuming = true
@@ -1459,11 +1485,12 @@ contactPrivates = tg.currentPrivates()
                             savedOpenChatName = openChatName
                             savedFilterTag = filterTag
                             swipeToTab = tab
-                            if (savedOpenChatId != null) {
-                                chromeHoldTitle =
-                                    savedOpenChatName.ifBlank { "消息" }
-                                chromeHoldInChat = true; chromeHoldBack = true
-                            }
+                            // 推挤期间顶栏保持子层级样子（标题+返回箭头），
+                            // 动画结束再换回上一级；旧版只给聊天页保持，
+                            // 联系人子列表一开始拖标题就先变「联系人」、
+                            // 返回箭头先消失，和还在推出的子列表对不上。
+                            chromeHoldTitle = mainTitleText()
+                            chromeHoldBack = true
                             goBackStateOnly()
                             renderForTransition()
                         } else if (!swipeBack && openChatId == null &&
@@ -1495,10 +1522,15 @@ contactPrivates = tg.currentPrivates()
                     val dx = ev.x - touchDownX
                     val dy = ev.y - touchDownY
                     val dt = ev.eventTime - touchDownMs
-                    val fling = dt < 300 && kotlin.math.abs(dx) > dp(36)
+                    val fling = dt < 300 &&
+                        kotlin.math.abs(dx) > dp(if (swipeBack) 24 else 36)
+                    // 子层级右滑返回完成门槛与触发门槛对齐（36dp/横纵比 1.0），
+                    // 斜滑跟手推出一段松手就返回上一级，不再弹回子列表；
+                    // 切标签保持原门槛防误切。
                     val complete = swipeToTab != -1 &&
-                        (kotlin.math.abs(dx) > dp(if (swipeBack) 48 else 64) || fling) &&
-                        kotlin.math.abs(dx) > kotlin.math.abs(dy) * 1.5f
+                        (kotlin.math.abs(dx) > dp(if (swipeBack) 36 else 64) || fling) &&
+                        kotlin.math.abs(dx) >
+                        kotlin.math.abs(dy) * (if (swipeBack) 1.0f else 1.5f)
                     if (swipeChatBack) {
                         swipeChatBack = false
                         swipeBack = false
@@ -3243,7 +3275,7 @@ contactPrivates = tg.currentPrivates()
                 unread = contactPrivates.sumOf { it.unreadCount },
                 muted = contactPrivates.none { !it.muted && it.unreadCount > 0 }
             ) {
-                contactsSection = "privates"; render()
+                enterContactsSection("privates")
             })
             content.addView(contactRow(
                 "群组", sectionSub(contactGroups.size, "个群组", contactGroups),
@@ -3251,7 +3283,7 @@ contactPrivates = tg.currentPrivates()
                 unread = contactGroups.sumOf { it.unreadCount },
                 muted = contactGroups.none { !it.muted && it.unreadCount > 0 }
             ) {
-                contactsSection = "groups"; render()
+                enterContactsSection("groups")
             })
             content.addView(contactRow(
                 "频道", sectionSub(contactChannels.size, "个频道", contactChannels),
@@ -3259,7 +3291,7 @@ contactPrivates = tg.currentPrivates()
                 unread = contactChannels.sumOf { it.unreadCount },
                 muted = contactChannels.none { !it.muted && it.unreadCount > 0 }
             ) {
-                contactsSection = "channels"; render()
+                enterContactsSection("channels")
             })
             content.addView(contactRow(
                 "Bot", sectionSub(contactBots.size, "个 Bot", contactBots),
@@ -3267,7 +3299,7 @@ contactPrivates = tg.currentPrivates()
                 unread = contactBots.sumOf { it.unreadCount },
                 muted = contactBots.none { !it.muted && it.unreadCount > 0 }
             ) {
-                contactsSection = "bots"; render()
+                enterContactsSection("bots")
             })
             // 分类标签保留在联系人页下方
             val counts = linkedMapOf<String, Int>()

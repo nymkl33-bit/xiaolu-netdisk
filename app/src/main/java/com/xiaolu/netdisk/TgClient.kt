@@ -25,7 +25,9 @@ var muteUseDefault: Boolean = true, var muteFor: Int = 0,
 // private / group / channel，决定看哪类默认通知设置；bot 属 private
 var scopeKind: String = "private",
 var lastOutgoing: Boolean = false,
-var lastMsgId: Long = 0
+var lastMsgId: Long = 0,
+// 已归档聊天：联系人分类里照常显示，但不播种进聊天页（归档多半是不想看的）
+var archived: Boolean = false
 )
 
 data class ChatMsg(
@@ -173,6 +175,7 @@ val inIds = inChatIds(); val removed = removedChatDates()
 var changed = false
 for (e in entries) {
 if (e.chatId in inIds) continue
+if (e.archived) continue
 if (e.unreadCount <= 0 && !e.lastOutgoing) continue
 val removedDate = removed[e.chatId]
 if (removedDate != null && e.lastMsgDate <= removedDate) continue
@@ -708,13 +711,39 @@ val now = System.currentTimeMillis()
 if (!force && contactsLoadedOnce && now - lastContactsMs < 60000) return
 lastContactsMs = now
 contactsLoading = true
-send(TdApi.LoadChats(TdApi.ChatListMain(), 200), { fetchChatList() },
-{ fetchChatList() }, quietError = true)
+// 拉全：主列表 + 已归档列表都循环 LoadChats 到 404（全部加载完）。
+// 旧版只 LoadChats/GetChats 各 200 个，聊天超过 200 或群在归档里，
+// 群组就只剩几个（Guo 群组只显示 6 个就是这么截断的）。
+loadAllChats(TdApi.ChatListMain()) {
+loadAllChats(TdApi.ChatListArchive()) { fetchChatList() }
+}
+}
+
+// LoadChats 成功=又加载了一批，继续拉；返回 404=该列表已全部加载完。
+// 轮次封顶防死循环（100 轮 x 200 = 20000 个聊天，足够）。
+private fun loadAllChats(list: TdApi.ChatList, rounds: Int = 0, done: () -> Unit) {
+if (rounds >= 100) { done(); return }
+send(TdApi.LoadChats(list, 200), { loadAllChats(list, rounds + 1, done) },
+{ done() }, quietError = true)
 }
 
 private fun fetchChatList() {
-send(TdApi.GetChats(TdApi.ChatListMain(), 200), { obj ->
-val ids = (obj as? TdApi.Chats)?.chatIds?.toList() ?: emptyList()
+send(TdApi.GetChats(TdApi.ChatListMain(), 5000), { mainObj ->
+val mainIds = (mainObj as? TdApi.Chats)?.chatIds?.toList() ?: emptyList()
+send(TdApi.GetChats(TdApi.ChatListArchive(), 5000), { archObj ->
+val archIds = (archObj as? TdApi.Chats)?.chatIds?.toList() ?: emptyList()
+classifyChats(mainIds, archIds)
+}, { classifyChats(mainIds, emptyList()) }, quietError = true)
+}, { e ->
+contactsLoading = false
+contactsLoadedOnce = true
+log("联系人列表失败 ${e.code} ${e.message}")
+}, quietError = true)
+}
+
+private fun classifyChats(mainIds: List<Long>, archIds: List<Long>) {
+val archivedIds = archIds.toSet()
+val ids = (mainIds + archIds).distinct()
 val groups = mutableListOf<ContactEntry>()
 val channels = mutableListOf<ContactEntry>()
 val bots = mutableListOf<ContactEntry>()
@@ -725,14 +754,14 @@ contactsLoadedOnce = true
 cachedGroups = groups; cachedChannels = channels; cachedBots = bots
 cachedPrivates = privates
 cb.onContacts(groups, channels, bots, privates)
-return@send
+return
 }
 var remaining = ids.size
 fun done() {
 if (--remaining == 0) {
 contactsLoading = false
 contactsLoadedOnce = true
-log("联系人归档：私聊 ${privates.size} 群组 ${groups.size} 频道 ${channels.size} Bot ${bots.size}（聊天总数 ${ids.size}）")
+log("联系人归档：私聊 ${privates.size} 群组 ${groups.size} 频道 ${channels.size} Bot ${bots.size}（聊天总数 ${ids.size}，其中归档 ${archIds.size}）")
 val byDate = compareByDescending<ContactEntry> { it.lastMsgDate }
 cachedGroups = groups.sortedWith(byDate); cachedChannels = channels.sortedWith(byDate)
 cachedBots = bots.sortedWith(byDate); cachedPrivates = privates.sortedWith(byDate)
@@ -756,6 +785,7 @@ chat.lastMessage?.date ?: 0
 e.muteUseDefault = chat.notificationSettings?.useDefaultMuteFor ?: true
 e.muteFor = chat.notificationSettings?.muteFor ?: 0
 e.scopeKind = scopeKind
+e.archived = chat.id in archivedIds
 e.lastOutgoing = chat.lastMessage?.isOutgoing ?: false
 e.lastMsgId = chat.lastMessage?.id ?: 0
 if (e.lastMsgId > 0 &&
@@ -786,11 +816,6 @@ else -> done()
 }
 }, { done() }, quietError = true)
 }
-}, { e ->
-contactsLoading = false
-contactsLoadedOnce = true
-log("联系人列表失败 ${e.code} ${e.message}")
-}, quietError = true)
 }
 
 // ---- 频道 = 文件夹 ----

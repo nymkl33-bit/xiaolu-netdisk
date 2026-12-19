@@ -1756,50 +1756,121 @@ loadFiles(f, quiet = true)
 }
 
 // ---- 留言 = 文件 ----
-fun loadFiles(folder: Folder, quiet: Boolean = false) {
-if (folder.filesLoading) return
+// 和评论区同一套拉法：先 GetMessageThread 拿到讨论群坐标并 OpenChat，
+// 再用讨论群坐标拉留言串历史，频道坐标兜底。旧版直接拿频道坐标拉
+// GetMessageThreadHistory，讨论群没打开/串没加载时直接报错，
+// 黄果短剧就黑屏弹「留言读取失败」；失败也不重试、空结果还标记
+// 已加载，30 秒内点什么都不会重拉。
+private val filesLoadGen = mutableMapOf<Long, Int>()
+
+fun loadFiles(folder: Folder, quiet: Boolean = false, force: Boolean = false) {
 val now = System.currentTimeMillis()
-if (folder.filesLoaded && now - folder.lastFilesMs < 30000) {
+if (folder.filesLoading && now - folder.lastFilesMs < 60000) return
+if (!force && folder.filesLoaded && now - folder.lastFilesMs < 30000) {
 if (!quiet) cb.onFiles(folder)
 return
 }
 folder.filesLoading = true
 folder.lastFilesMs = now
-fetchThread(folder, 0, mutableListOf(), quiet)
+val gen = synchronized(filesLoadGen) {
+val g = (filesLoadGen[folder.msgId] ?: 0) + 1
+filesLoadGen[folder.msgId] = g; g
+}
+send(TdApi.GetMessageThread(CHANNEL_ID, folder.msgId), { obj ->
+if (synchronized(filesLoadGen) { filesLoadGen[folder.msgId] } != gen) return@send
+val info = obj as? TdApi.MessageThreadInfo
+if (info == null) {
+fetchThread(folder, gen, CHANNEL_ID, folder.msgId, 0,
+mutableListOf(), quiet, 0, 0, false, -1)
+return@send
+}
+val expected = info.replyInfo?.replyCount ?: -1
+log("文件夹留言串 folder=${folder.msgId} threadChat=${info.chatId} " +
+"threadId=${info.messageThreadId} 留言数=$expected")
+send(TdApi.OpenChat(info.chatId), {}, {}, quietError = true)
+fetchThread(folder, gen, info.chatId, info.messageThreadId, 0,
+mutableListOf(), quiet, 0, 0, true, expected)
+}, { e ->
+if (synchronized(filesLoadGen) { filesLoadGen[folder.msgId] } != gen) return@send
+log("拿文件夹留言串失败 folder=${folder.msgId} ${e.code} ${e.message}，换频道坐标试")
+fetchThread(folder, gen, CHANNEL_ID, folder.msgId, 0,
+mutableListOf(), quiet, 0, 0, false, -1)
+}, quietError = true)
 }
 
 private fun fetchThread(
-folder: Folder, fromId: Long,
-acc: MutableList<TdApi.Message>, quiet: Boolean, emptyRetries: Int = 0
+folder: Folder, gen: Int, histChatId: Long, histMsgId: Long, fromId: Long,
+acc: MutableList<TdApi.Message>, quiet: Boolean,
+emptyRetries: Int, errorRetries: Int, canFallback: Boolean, expected: Int
 ) {
-send(TdApi.GetMessageThreadHistory(CHANNEL_ID, folder.msgId, fromId, 0, 100), { obj ->
-val msgs = (obj as? TdApi.Messages)?.messages?.toList()?: emptyList()
+if (synchronized(filesLoadGen) { filesLoadGen[folder.msgId] } != gen) return
+send(TdApi.GetMessageThreadHistory(histChatId, histMsgId, fromId, 0, 100), { obj ->
+if (synchronized(filesLoadGen) { filesLoadGen[folder.msgId] } != gen) return@send
+val msgs = (obj as? TdApi.Messages)?.messages?.toList() ?: emptyList()
 val seen = acc.mapTo(mutableSetOf()) { it.id }
 val fresh = msgs.filter { seen.add(it.id) }
 if (fresh.isEmpty()) {
-// 本地未加载全时可能暂时回空，延迟重试确认到头再收尾
-if (emptyRetries < 3 && acc.isNotEmpty()) {
-Thread { Thread.sleep(800); fetchThread(folder, fromId, acc, quiet, emptyRetries + 1) }.start()
-} else finishFiles(folder, acc, quiet)
+// 本地未加载全时可能暂时回空：明明有留言数就多等几轮，
+// 没拉到任何一条也先重试确认，绝不一次空就标记已加载把剧丢了
+val maxEmpty = when {
+acc.isNotEmpty() -> 3
+expected > 0 -> 6
+expected == 0 -> 0
+else -> 3
+}
+if (emptyRetries < maxEmpty) {
+Thread {
+Thread.sleep(800)
+fetchThread(folder, gen, histChatId, histMsgId, fromId, acc, quiet,
+emptyRetries + 1, errorRetries, canFallback, expected)
+}.start()
+} else if (canFallback && acc.isEmpty() && expected != 0) {
+fetchThread(folder, gen, CHANNEL_ID, folder.msgId, 0, acc, quiet,
+0, 0, false, expected)
+} else finishFiles(folder, acc, histChatId, histMsgId)
 return@send
 }
 acc.addAll(fresh)
-if (acc.size >= 1000 || msgs.last().id == fromId) finishFiles(folder, acc, quiet)
-else fetchThread(folder, msgs.last().id, acc, quiet, 0)
+if (acc.size >= 1000 || msgs.last().id == fromId)
+finishFiles(folder, acc, histChatId, histMsgId)
+else fetchThread(folder, gen, histChatId, histMsgId, msgs.last().id, acc,
+quiet, 0, 0, canFallback, expected)
 }, { e ->
-log("拉留言失败 folder=${folder.msgId} ${e.code} ${e.message}")
+if (synchronized(filesLoadGen) { filesLoadGen[folder.msgId] } != gen) return@send
+log("拉留言失败 folder=${folder.msgId} histChat=$histChatId " +
+"${e.code} ${e.message} 已拉=${acc.size} 期望=$expected")
+when {
+// 已经拉到一部分：按已拉到的完成，不报错、不黑屏
+acc.isNotEmpty() -> finishFiles(folder, acc, histChatId, histMsgId)
+errorRetries < 3 -> Thread {
+Thread.sleep(800L * (errorRetries + 1))
+fetchThread(folder, gen, histChatId, histMsgId, fromId, acc, quiet,
+emptyRetries, errorRetries + 1, canFallback, expected)
+}.start()
+canFallback -> fetchThread(folder, gen, CHANNEL_ID, folder.msgId, 0,
+acc, quiet, 0, 0, false, expected)
+else -> {
 folder.filesLoading = false
 folder.lastFilesMs = 0
-if (!quiet) cb.onError("留言读取失败，连接状态 $connState，点文件夹重试")
+// 已知文件还在就继续用旧的，不弹失败把播放打断
+if (folder.files.isEmpty() && !quiet)
+cb.onError("留言读取失败，连接状态 $connState，点画面重试")
 cb.onFiles(folder)
-})
+}
+}
+}, quietError = true)
 }
 
-private fun finishFiles(folder: Folder, msgs: List<TdApi.Message>, quiet: Boolean) {
+private fun finishFiles(
+folder: Folder, msgs: List<TdApi.Message>, histChatId: Long, histMsgId: Long
+) {
 val files = mutableListOf<TgFile>()
 for (m in msgs) {
 try {
+// 串根不算文件：频道原帖和讨论群里转发的那条封面帖都跳过，
+// 不然封面图会混进文件列表、集数顺序也错位
 if (m.chatId == CHANNEL_ID && m.id == folder.msgId) continue
+if (m.chatId == histChatId && m.id == histMsgId) continue
 fileOf(m)?.let { files.add(it)}
 } catch (e: Throwable) {
 log("文件解析失败 msg=${m.id} ${e.javaClass.simpleName}: ${e.message}")

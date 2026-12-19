@@ -235,7 +235,8 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
     private class ViewerItem(
         val fileId: Int, val caption: String, val mime: String, val name: String,
         val getPath: () -> String, val getThumb: () -> String,
-        val isDownloading: () -> Boolean, val startDownload: () -> Unit
+        val isDownloading: () -> Boolean, val startDownload: () -> Unit,
+        val thumbFileId: Int = 0
     )
     private var viewerOverlay: FrameLayout? = null
     private var viewerItems: List<ViewerItem> = emptyList()
@@ -291,6 +292,17 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
     private var updateDownloading = false
     private var searchTriggeredFor = ""
     private var pendingEnterChat: Triple<Long, String, Long>? = null
+    // 返回栈：链接/@/搜索从一个会话跳到另一个会话、话题跳搜索、
+    // 频道链接跳文件夹时，先把出发地压栈，返回先回出发地，
+    // 不再一律落回聊天列表（返回层级不对的根源）。
+    private data class NavPlace(
+        val tab: Int, val contactsSection: String?, val showFolders: Boolean,
+        val openFolderId: Long?, val filterTag: String?, val searchQuery: String,
+        val chatId: Long?, val chatName: String,
+        val threadRoot: ChatMsg?
+    )
+    private val navStack = mutableListOf<NavPlace>()
+    private var suppressNavPush = 0
     companion object { @Volatile private var crashLoggerInstalled = false }
     private var videoSeekOnPreparedMs = 0
 
@@ -1300,9 +1312,12 @@ chatFolders = tg.currentChatFolders()
                     }
                 }
             }
-            // 查看器正看的这张原图下完了：把缩略图换成原图
+            // 查看器正看的这张原图/缩略图下完了：立刻换上，
+            // 旧版只认原图，缩略图后到时查看器一直黑屏等原图
+            val viewing = viewerItems.getOrNull(viewerIndex)
             if (viewerOverlay != null && completed && path.isNotEmpty() &&
-                viewerItems.getOrNull(viewerIndex)?.fileId == fileId) {
+                viewing != null &&
+                (viewing.fileId == fileId || viewing.thumbFileId == fileId)) {
                 showViewerImage(preserveTransform = true)
             }
             if (visibleChanged) {
@@ -1825,6 +1840,66 @@ chatFolders = tg.currentChatFolders()
         openChatId != null || contactsSection != null || openFolderId != null ||
             showFolders || searchOpen()
 
+    private fun captureNavPlace(): NavPlace = NavPlace(
+        tab, contactsSection, showFolders, openFolderId, filterTag,
+        if (searchOpen()) searchQuery else "",
+        openChatId, openChatName,
+        if (openThreadMsgId != null) threadRootMsg else null
+    )
+
+    private fun pushNavPlace() {
+        if (suppressNavPush > 0) return
+        val place = captureNavPlace()
+        // 同一出发地重复压栈（连点链接）只留一份
+        if (navStack.lastOrNull() == place) return
+        navStack.add(place)
+        while (navStack.size > 20) navStack.removeAt(0)
+    }
+
+    // 回到压栈的出发地：出发地是会话就重进会话（在评论区就再进评论区），
+    // 是主页面就恢复标签/子列表/文件夹/搜索原样。
+    private fun restoreNavPlace(place: NavPlace) {
+        suppressNavPush++
+        try {
+            if (openThreadMsgId != null) finishExitThread()
+            if (openChatId != null) finishExitChat()
+            tab = if (place.chatId != null && place.tab !in listOf(0, 1)) 0
+                else place.tab
+            contactsSection = place.contactsSection
+            showFolders = place.showFolders
+            openFolderId = place.openFolderId
+            filterTag = place.filterTag
+            if (place.chatId != null) {
+                enterChat(place.chatId, place.chatName)
+                val root = place.threadRoot
+                if (root != null) {
+                    ui.postDelayed({
+                        if (openChatId == place.chatId &&
+                            openThreadMsgId == null && !pushAnimating) {
+                            suppressNavPush++
+                            try { enterComments(root) }
+                            finally { suppressNavPush-- }
+                        }
+                    }, 340)
+                }
+            } else {
+                searchQuery = place.searchQuery
+                if (::searchBar.isInitialized) {
+                    searchBar.visibility =
+                        if (place.searchQuery.isNotEmpty()) View.VISIBLE
+                        else View.GONE
+                    searchBar.editText?.let { et ->
+                        if (et.text?.toString() != place.searchQuery) {
+                            et.setText(place.searchQuery)
+                            et.setSelection(place.searchQuery.length)
+                        }
+                    }
+                }
+                render()
+            }
+        } finally { suppressNavPush-- }
+    }
+
     private fun goBackStateOnly(): Boolean {
         return when {
             openChatId != null -> { openChatId = null; true }
@@ -1836,7 +1911,8 @@ chatFolders = tg.currentChatFolders()
             }
             openFolderId != null -> { openFolderId = null; true }
             contactsSection != null -> { contactsSection = null; true }
-            showFolders -> { showFolders = false; filterTag = null; true }
+            showFolders && filterTag != null -> { filterTag = null; true }
+            showFolders -> { showFolders = false; true }
             else -> false
         }
     }
@@ -1898,7 +1974,7 @@ chatFolders = tg.currentChatFolders()
             }.start()
     }
 
-    private fun finishExitChat() {
+    private fun finishExitChat(restoreReturn: Boolean = false) {
         if (openThreadMsgId != null) finishExitThread()
         val wasChat = openChatId
         openChatId = null
@@ -1919,7 +1995,11 @@ chatFolders = tg.currentChatFolders()
             mainRoot.translationX = 0f
         }
         clearChromeHold()
-        render()
+        // 返回时先回压栈的出发地（链接跳来的回原会话/原列表），
+        // 内部切换（跳新会话前先退旧会话）不许把栈弹掉
+        if (restoreReturn && navStack.isNotEmpty()) {
+            restoreNavPlace(navStack.removeAt(navStack.size - 1))
+        } else render()
     }
 
     private fun goBack(): Boolean {
@@ -1938,8 +2018,15 @@ chatFolders = tg.currentChatFolders()
         saveChatScroll()
         chatHoldAnchor = null; chatHoldBottom = false; chatHistoryLoading = false
         if (openChatId != null) {
-            // 聊天单独页整页推出，主页面原样推回
-            animateChatOut { finishExitChat() }
+            // 聊天单独页整页推出，出发地（原会话/原列表）原样推回
+            animateChatOut { finishExitChat(restoreReturn = true) }
+            return true
+        }
+        // 话题搜索/频道文件夹是从会话里跳过来的：返回先回那个会话，
+        // 不先关搜索/退文件夹层（文件夹详情里先退回文件夹列表）
+        if (navStack.lastOrNull()?.chatId != null && openFolderId == null &&
+            (searchOpen() || showFolders)) {
+            restoreNavPlace(navStack.removeAt(navStack.size - 1))
             return true
         }
         // 主页面子层级返回走截图推挤（旧页向右推出、上层页从左推入）
@@ -1986,6 +2073,8 @@ chatFolders = tg.currentChatFolders()
     }
 
     private fun applyTabState(newTab: Int) {
+        // 主动切标签是回根层级，旧的返回栈作废
+        navStack.clear()
         saveChatScroll()
         chatHoldAnchor = null; chatHoldBottom = false; chatHistoryLoading = false
         tab = newTab
@@ -2101,8 +2190,11 @@ chatFolders = tg.currentChatFolders()
             }
             return super.dispatchTouchEvent(ev)
         }
-        // 图片查看器打开时手势全归它（缩放/拖动/左右滑翻图），不触发翻页
-        if (viewerOverlay != null || dramaOverlay != null) return super.dispatchTouchEvent(ev)
+        // 图片查看器/视频播放器打开时手势全归它，不触发翻页/侧滑返回：
+        // 旧版漏了视频播放器，频道里点视频右滑一下就被当返回推出去，
+        // 拖进度也被翻页手势抢走，看着就是播放不了
+        if (viewerOverlay != null || videoOverlay != null ||
+            dramaOverlay != null) return super.dispatchTouchEvent(ev)
         if (pushAnimating) return true
         when (ev.actionMasked) {
             android.view.MotionEvent.ACTION_DOWN -> {
@@ -2231,7 +2323,9 @@ chatFolders = tg.currentChatFolders()
                         if (complete) {
                             chatHoldAnchor = null; chatHoldBottom = false
                             chatHistoryLoading = false
-                            animateChatOut(true) { finishExitChat() }
+                            animateChatOut(true) {
+                                finishExitChat(restoreReturn = true)
+                            }
                         } else {
                             animateChatIn(true) { }
                         }
@@ -2933,6 +3027,19 @@ chatFolders = tg.currentChatFolders()
         ).apply { setPadding(dp(16), dp(8), dp(16), dp(14)) })
         if (f.filesLoaded && f.files.isEmpty()) {
             content.addView(emptyState(R.drawable.ic_doc, "留言区还没有文件"))
+            content.addView(bigButton(
+                "重新读取留言", BtnKind.OUTLINED, R.drawable.ic_refresh) {
+                tg.loadFiles(f, force = true); render()
+            })
+            return
+        }
+        if (!f.filesLoaded && !f.filesLoading) {
+            content.addView(emptyState(
+                R.drawable.ic_doc, "留言读取失败\n检查连接后重试"))
+            content.addView(bigButton(
+                "重新读取留言", BtnKind.FILLED, R.drawable.ic_refresh) {
+                tg.loadFiles(f, force = true); render()
+            })
             return
         }
         for ((idx, file) in f.files.take(fileLimit).withIndex()) {
@@ -3564,6 +3671,8 @@ chatFolders = tg.currentChatFolders()
         if (pushAnimating) {
             pendingEnterChat = Triple(chatId, name, focusMsgId); return
         }
+        // 出发地压栈：返回先回出发地（列表/子列表/搜索/原会话）
+        if (openChatId != chatId) pushNavPlace()
         // 先存主页面列表位置（键盘弹出等会让底下主页面高度变化，
         // 返回刷新时按锚点恢复）；聊天单独页整页推入，
         // 主页面不重建、不因输入框/导航高度差重新布局。
@@ -4522,17 +4631,28 @@ chatFolders = tg.currentChatFolders()
     }
 
     private fun onChatMediaTap(m: ChatMsg) {
-        if (m.fileId == 0) return
-        // 图片进内置查看器：同会话所有图片左右滑翻，原图没下完先看缩略图自动下
-        if (m.kind == "photo") {
+        if (m.fileId == 0) { toast("这个媒体还没加载出来，稍等再点"); return }
+        // 图片进内置查看器：同会话所有图片左右滑翻，原图没下完先看缩略图自动下。
+        // 频道里以文件形式发的图片（document + image/*）同样进查看器，
+        // 旧版只认 photo，点下去只会下载/跳外部，看着就是图片打不开。
+        val isPhoto = m.kind == "photo" ||
+            (m.kind == "document" && m.mimeType.startsWith("image/"))
+        if (isPhoto) {
             val source = if (openThreadMsgId != null) threadMsgs else chatMsgs
-            val photos = source.filter { it.kind == "photo" && it.fileId != 0 }
+            val photos = source.filter {
+                (it.kind == "photo" ||
+                    (it.kind == "document" && it.mimeType.startsWith("image/"))) &&
+                    it.fileId != 0
+            }
             openPhotoViewer(photos.map { p ->
                 ViewerItem(p.fileId, p.caption, p.mimeType.ifBlank { "image/jpeg" },
                     p.fileName, { p.localPath }, { p.thumbPath },
                     { p.downloading },
                     { if (!p.downloading && p.localPath.isEmpty()) {
-                        p.downloading = true; tg.download(p.fileId) } })
+                        p.downloading = true; tg.download(p.fileId)
+                        if (p.thumbFileId != 0 && p.thumbPath.isEmpty())
+                            tg.download(p.thumbFileId, 24)
+                    } }, p.thumbFileId)
             }, photos.indexOf(m).coerceAtLeast(0))
             return
         }
@@ -5639,8 +5759,18 @@ private fun playDrama(folder: Folder, resume: Boolean) {
     if (eps.isEmpty()) {
         try { dramaVideo?.stopPlayback() } catch (_: Throwable) {}
         dramaPlaying = false
+        dramaPlayBtn?.setImageResource(R.drawable.ic_play)
         dramaEpStrip?.removeAllViews()
-        dramaEpTv?.text = "留言区还没有视频"
+        // 没拉到和真没视频分开说：失败时封面顶着、点画面强制重拉，
+        // 不再黑屏只剩一句 toast
+        dramaCoverImg?.visibility = View.VISIBLE
+        if (folder.filesLoaded) {
+            dramaEpTv?.text = "留言区还没有视频"
+            dramaStatusTv?.text = "点画面重新读取"
+        } else {
+            dramaEpTv?.text = "剧集读取失败"
+            dramaStatusTv?.text = "点画面重试"
+        }
         return
     }
     val prefs = dramaPrefs()
@@ -5753,6 +5883,15 @@ private fun toggleDramaPlay() {
             dramaPlayBtn?.setImageResource(R.drawable.ic_pause)
         } else if (dramaWaitingFolderId != 0L) {
             dramaPlayBtn?.setImageResource(R.drawable.ic_pause)
+        } else if (dramaFolders().firstOrNull { it.msgId == dramaFolderId }
+                ?.let { dramaEpisodes(it).isEmpty() } == true) {
+            // 剧集没拉到：点画面/播放强制重拉留言，不受 30 秒节流
+            val folder = dramaFolders().first { it.msgId == dramaFolderId }
+            dramaWaitingFolderId = folder.msgId
+            dramaEpTv?.text = "读取剧集…"
+            dramaStatusTv?.text = ""
+            dramaPlayBtn?.setImageResource(R.drawable.ic_pause)
+            tg.loadFiles(folder, force = true)
         } else {
             // 还没准备好/出错：重新拉当前集
             playDramaEpisode(dramaEpIndex, dramaPrefs().getInt("f${dramaFolderId}_pos", 0))
@@ -7064,7 +7203,8 @@ private fun serveDramaStream(sock: java.net.Socket) {
                 }
             }
             "hashtag" -> {
-                // 话题点开走全局搜索（聊天记录里搜这个话题）
+                // 话题点开走全局搜索（聊天记录里搜这个话题），返回回原会话
+                pushNavPlace()
                 if (openThreadMsgId != null) finishExitThread()
                 if (openChatId != null) finishExitChat()
                 tab = 0; showFolders = false; contactsSection = null
@@ -7254,9 +7394,11 @@ private fun serveDramaStream(sock: java.net.Socket) {
                                   startParam: String = "") {
         if (isFinishing || isDestroyed) return
         if (e.chatId == TgClient.CHANNEL_ID) {
+            pushNavPlace()
             if (openThreadMsgId != null) finishExitThread()
             if (openChatId != null) finishExitChat()
-            tab = 0; showFolders = true; render(); return
+            tab = 0; contactsSection = null; openFolderId = null
+            showFolders = true; render(); return
         }
         val focusMsgId = if (post > 0) post shl 20 else 0
         if (!e.joined && e.scopeKind != "private") {
@@ -7289,10 +7431,15 @@ private fun serveDramaStream(sock: java.net.Socket) {
             }
             return
         }
+        // 先压出发地再退旧会话：返回要回原会话/原列表，
+        // 旧版退完再进、tab 还被强制改成聊天页，层级全丢
+        pushNavPlace()
         if (openThreadMsgId != null) finishExitThread()
         if (openChatId != null) finishExitChat()
-        tab = 0
-        enterChat(chatId, name, focusMsgId)
+        if (tab !in listOf(0, 1)) tab = 0
+        suppressNavPush++
+        try { enterChat(chatId, name, focusMsgId) }
+        finally { suppressNavPush-- }
     }
 
     private fun scrollChatToMsg(msgId: Long) {

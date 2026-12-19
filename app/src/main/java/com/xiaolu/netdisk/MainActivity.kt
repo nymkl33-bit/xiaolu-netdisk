@@ -1531,9 +1531,9 @@ chatFolders = tg.currentChatFolders()
     private fun updateHeaderButtons() {
         if (!::headerSearchBtn.isInitialized) return
         val chatListPage = tab == 0 && !showFolders && openFolderId == null
-        val noAdd = chatListPage || tab == 3
+        val noAdd = chatListPage || tab == 3 || tab == 2
         headerSearchBtn.visibility =
-            if (tab == 1) View.INVISIBLE else View.VISIBLE
+            if (tab == 1 || tab == 2) View.INVISIBLE else View.VISIBLE
         headerAddBtn.visibility =
             if (noAdd) View.GONE else View.VISIBLE
         if (::headerLeftSpacer.isInitialized) {
@@ -1543,7 +1543,7 @@ chatFolders = tg.currentChatFolders()
                 LinearLayout.LayoutParams(dp(44 * (rightSlots - 1)), dp(44))
         }
         if (::searchBar.isInitialized) {
-            if (tab == 1) searchBar.visibility = View.GONE
+            if (tab == 1 || tab == 2) searchBar.visibility = View.GONE
             else if (searchQuery.isNotEmpty()) searchBar.visibility = View.VISIBLE
             searchBar.hint = when {
                 chatListPage -> "搜索账号或聊天记录"
@@ -2788,7 +2788,7 @@ chatFolders = tg.currentChatFolders()
         }
     }
 
-    // 发现：推荐文件夹（频道全部文件夹，新的在前）+ 分类入口
+    // 发现：只有黄果短剧入口，不要推荐和分类
     private fun renderDiscover() {
         // 黄果短剧入口：小行式，前面图标后面名字，点进竖屏播放页
         val entry = rowCard { openDramaPlayer() }
@@ -2820,31 +2820,7 @@ chatFolders = tg.currentChatFolders()
         entry.addView(entryRow)
         entry.addView(divider())
         content.addView(entry)
-        content.addView(sectionTitle("推荐"))
-        if (folders.isEmpty()) {
-            content.addView(emptyState(
-                R.drawable.ic_discover,
-                if (syncState.isNotBlank()) syncState
-                else "暂无推荐\n频道发新文件夹后这里会出现"
-            ))
-            return
-        }
-        val rec = if (searchQuery.isEmpty()) folders else folders.filter {
-            it.title.contains(searchQuery, true) || it.tags.any { t -> t.contains(searchQuery, true) }
-        }
-        for (f in rec.asReversed().take(folderLimit)) content.addView(folderCard(f))
-        if (rec.size > folderLimit) content.addView(
-            bigButton("显示更多（还有 ${rec.size - folderLimit} 个）", BtnKind.OUTLINED) {
-                folderLimit += 30; render()
-            })
-        val counts = linkedMapOf<String, Int>()
-        for (f in folders) for (t in f.tags) if (t != "最新" && t != "最新剧集") counts[t] = (counts[t] ?: 0) + 1
-        if (counts.isNotEmpty()) {
-            content.addView(sectionTitle("分类"))
-            content.addView(tagChips(counts.keys.toList()))
-        }
     }
-
     // 联系人：群组 / 频道 / Bot 三卡片归档，方形小圆角头像 + 名称
     private fun squareAvatar(photoPath: String, fallbackIcon: Int, sizeDp: Int = 48): View {
         val box = MaterialCardView(this).apply {
@@ -4606,7 +4582,7 @@ private fun openDramaPlayer(folder: Folder? = null) {
     // 底部信息：标题 / 标签 / 当前集 / 进度条 / 选集条
     val bottom = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
-        setPadding(dp(16), dp(10), dp(16), dp(14))
+        setPadding(dp(16), dp(10), dp(16), dp(4)) // 信息整体往下靠底
         layoutParams = FrameLayout.LayoutParams(-1, -2).apply { gravity = Gravity.BOTTOM }
     }
     dramaTitleTv = TextView(this).apply {
@@ -4760,7 +4736,7 @@ private fun playDrama(folder: Folder, resume: Boolean) {
     }
     dramaTitleTv?.text = folder.title
     dramaTagsRow?.removeAllViews()
-    for (t in folder.tags.drop(1).filter { it != "最新" && it != "最新剧集" }) {
+    for (t in listOfNotNull(folder.tags.getOrNull(1), folder.tags.getOrNull(2)).filter { it != "最新" && it != "最新剧集" }) { // 两个题材标签：季+题材
         dramaTagsRow?.addView(TextView(this).apply {
             text = "#$t"
             setTextColor(Color.WHITE); textSize = 12f
@@ -4941,7 +4917,7 @@ private fun closeDramaPlayer() {
     dramaPlaying = false
 }
 
-// 右上三杠：剧集发现页，读频道第一个标签 #黄果短剧 的帖子，按题材（第三个标签）分类
+// 右上三杠：剧集发现页，不要分类/推荐/搜索/加号，平铺剧集，信息带季+题材两标签
 private fun openDramaCatalog() {
     val overlay = dramaOverlay ?: return
     dramaCatalog?.let { (it.parent as? android.view.ViewGroup)?.removeView(it) }
@@ -4982,28 +4958,27 @@ private fun openDramaCatalog() {
     val dramas = dramaFolders()
     if (dramas.isEmpty()) {
         list.addView(emptyState(R.drawable.ic_discover,
-            "还没有黄果短剧\n频道发帖第一个标签写 #黄果短剧，这里按题材分类出现"))
+            "还没有黄果短剧\n频道发帖第一个标签写 #黄果短剧，这里出现"))
     }
-    val byGenre = linkedMapOf<String, MutableList<Folder>>()
-    for (f in dramas) byGenre.getOrPut(f.tags.getOrNull(2)?.takeUnless { it == "最新" || it == "最新剧集" } ?: "其他") { mutableListOf() }.add(f) // 不要最新剧集分类
-    for ((genre, items) in byGenre) {
-        list.addView(sectionTitle("#$genre"))
-        for (f in items) {
-            if (!f.filesLoaded) tg.loadFiles(f, quiet = true)
-            val eps = dramaEpisodes(f).size
-            val sub = listOf(
-                f.tags.drop(1).filter { it != "最新" && it != "最新剧集" }.joinToString(" ") { "#$it" },
-                if (f.filesLoaded) "全${eps}集" else "读取剧集中…",
-                dramaPrefs().getInt("f${f.msgId}_pos", 0).let {
-                    if (it > 3000) "看到第${dramaPrefs().getInt("f${f.msgId}_ep", 0) + 1}集" else ""
-                }
-            ).filter { it.isNotEmpty() }.joinToString(" · ")
-            list.addView(contactRow(f.title, sub, f.coverPath, R.drawable.ic_play) {
-                closeDramaCatalog()
-                saveDramaHistory()
-                playDrama(f, resume = true)
-            })
-        }
+    // 不要分类/推荐：剧集平铺，信息带两个标签（季+题材）
+    for (f in dramas) {
+        if (!f.filesLoaded) tg.loadFiles(f, quiet = true)
+        val eps = dramaEpisodes(f).size
+        val twoTags = listOfNotNull(f.tags.getOrNull(1), f.tags.getOrNull(2))
+            .filter { it != "最新" && it != "最新剧集" }
+            .joinToString(" ") { "#$it" }
+        val sub = listOf(
+            twoTags,
+            if (f.filesLoaded) "全${eps}集" else "读取剧集中…",
+            dramaPrefs().getInt("f${f.msgId}_pos", 0).let {
+                if (it > 3000) "看到第${dramaPrefs().getInt("f${f.msgId}_ep", 0) + 1}集" else ""
+            }
+        ).filter { it.isNotEmpty() }.joinToString(" · ")
+        list.addView(contactRow(f.title, sub, f.coverPath, R.drawable.ic_play) {
+            closeDramaCatalog()
+            saveDramaHistory()
+            playDrama(f, resume = true)
+        })
     }
     scroll.addView(list)
     col.addView(scroll)

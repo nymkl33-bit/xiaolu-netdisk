@@ -11,8 +11,8 @@ android {
         applicationId = "com.xiaolu.netdisk"
         minSdk = 24
         targetSdk = 34
-        versionCode = 40
-        versionName = "2.5.2"
+        versionCode = 41
+        versionName = "2.5.3"
     }
 
     buildFeatures { buildConfig = true }

@@ -2838,7 +2838,7 @@ chatFolders = tg.currentChatFolders()
                 folderLimit += 30; render()
             })
         val counts = linkedMapOf<String, Int>()
-        for (f in folders) for (t in f.tags) counts[t] = (counts[t] ?: 0) + 1
+        for (f in folders) for (t in f.tags) if (t != "最新" && t != "最新剧集") counts[t] = (counts[t] ?: 0) + 1
         if (counts.isNotEmpty()) {
             content.addView(sectionTitle("分类"))
             content.addView(tagChips(counts.keys.toList()))
@@ -4760,7 +4760,7 @@ private fun playDrama(folder: Folder, resume: Boolean) {
     }
     dramaTitleTv?.text = folder.title
     dramaTagsRow?.removeAllViews()
-    for (t in folder.tags.drop(1)) {
+    for (t in folder.tags.drop(1).filter { it != "最新" && it != "最新剧集" }) {
         dramaTagsRow?.addView(TextView(this).apply {
             text = "#$t"
             setTextColor(Color.WHITE); textSize = 12f
@@ -4985,14 +4985,14 @@ private fun openDramaCatalog() {
             "还没有黄果短剧\n频道发帖第一个标签写 #黄果短剧，这里按题材分类出现"))
     }
     val byGenre = linkedMapOf<String, MutableList<Folder>>()
-    for (f in dramas) byGenre.getOrPut(f.tags.getOrNull(2) ?: "其他") { mutableListOf() }.add(f)
+    for (f in dramas) byGenre.getOrPut(f.tags.getOrNull(2)?.takeUnless { it == "最新" || it == "最新剧集" } ?: "其他") { mutableListOf() }.add(f) // 不要最新剧集分类
     for ((genre, items) in byGenre) {
         list.addView(sectionTitle("#$genre"))
         for (f in items) {
             if (!f.filesLoaded) tg.loadFiles(f, quiet = true)
             val eps = dramaEpisodes(f).size
             val sub = listOf(
-                f.tags.drop(1).joinToString(" ") { "#$it" },
+                f.tags.drop(1).filter { it != "最新" && it != "最新剧集" }.joinToString(" ") { "#$it" },
                 if (f.filesLoaded) "全${eps}集" else "读取剧集中…",
                 dramaPrefs().getInt("f${f.msgId}_pos", 0).let {
                     if (it > 3000) "看到第${dramaPrefs().getInt("f${f.msgId}_ep", 0) + 1}集" else ""
@@ -5091,7 +5091,7 @@ private fun openDramaEpSheet() {
     })
     headTexts.addView(TextView(this).apply {
         text = listOf("全${eps.size}集",
-            folder.tags.drop(1).joinToString(" ") { "#$it" },
+            folder.tags.drop(1).filter { it != "最新" && it != "最新剧集" }.joinToString(" ") { "#$it" },
             "看到第${dramaEpIndex + 1}集")
             .filter { it.isNotEmpty() }.joinToString(" · ")
         setTextColor(Color.rgb(130, 130, 130)); textSize = 13f
@@ -5127,7 +5127,7 @@ private fun openDramaEpSheet() {
         setLineSpacing(0f, 1.35f)
     })
     introCol.addView(TextView(this).apply {
-        text = listOf(folder.tags.joinToString(" ") { "#$it" }, "全${eps.size}集")
+        text = listOf(folder.tags.filter { it != "最新" && it != "最新剧集" }.joinToString(" ") { "#$it" }, "全${eps.size}集")
             .filter { it.isNotEmpty() }.joinToString("\n")
         setTextColor(Color.rgb(140, 140, 140)); textSize = 13f
         setPadding(0, dp(14), 0, 0); setLineSpacing(0f, 1.4f)

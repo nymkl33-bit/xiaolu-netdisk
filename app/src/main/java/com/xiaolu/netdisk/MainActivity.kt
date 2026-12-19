@@ -2860,7 +2860,10 @@ contactPrivates = tg.currentPrivates()
                 val streams = java.util.Vector<java.io.InputStream>()
                 for ((i, url) in parts.withIndex()) {
                     ui.post { status.text = "下载更新 ${i + 1}/${parts.size}…" }
-                    streams.add(URL(url).openStream())
+                    // 分片加时间戳绕 raw CDN 缓存：刚发版时缓存里可能还是
+                    // 上一版的分片，拼出来就是坏包
+                    val sep = if (url.contains("?")) "&" else "?"
+                    streams.add(URL(url + sep + "t=" + System.currentTimeMillis()).openStream())
                 }
                 java.util.Base64.getMimeDecoder()
                     .wrap(java.io.SequenceInputStream(streams.elements()))

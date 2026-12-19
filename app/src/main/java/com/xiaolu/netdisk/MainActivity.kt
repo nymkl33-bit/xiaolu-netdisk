@@ -56,6 +56,25 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
     private lateinit var mainPager: FrameLayout
     private lateinit var chatPager: FrameLayout
     private lateinit var chatTitle: TextView
+    // 评论区单独页：频道帖点「评论」整页推入盖在聊天页之上，
+    // 自有顶栏/滚动区/输入框，右滑返回频道消息，位置互不影响。
+    private lateinit var threadRoot: LinearLayout
+    private lateinit var threadContent: LinearLayout
+    private lateinit var threadScroll: ScrollView
+    private lateinit var threadPager: FrameLayout
+    private lateinit var threadTitle: TextView
+    private lateinit var threadInputEdit: EditText
+    private lateinit var threadJumpBtn: FrameLayout
+    private lateinit var threadJumpBadge: TextView
+    private var openThreadChatId: Long? = null
+    private var openThreadMsgId: Long? = null
+    private var threadRootMsg: ChatMsg? = null
+    private var threadMsgs: List<ChatMsg> = emptyList()
+    private var threadLoading = false
+    private var threadAtBottom = true
+    private var threadScrollBottom = false
+    private var threadPendingNew = 0
+    private var swipeThreadBack = false
     private var swipeChatBack = false
     private var snapshotView: ImageView? = null
     private var snapshotBmp: android.graphics.Bitmap? = null
@@ -662,10 +681,167 @@ contactPrivates = tg.currentPrivates()
             addView(chatPager)
             addView(chatInputBar)
         }
+        // 组装评论单独页并盖在聊天页之上（默认隐藏，点「评论」整页推入）
+        threadScroll = ScrollView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(-1, -1)
+            isFillViewport = true
+            setBackgroundColor(color(android.R.attr.colorBackground, Color.WHITE))
+        }
+        threadContent = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(4), 0, dp(24))
+        }
+        threadScroll.addView(threadContent)
+        threadPager = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(-1, 0, 1f)
+            setBackgroundColor(color(android.R.attr.colorBackground, Color.WHITE))
+        }
+        threadPager.addView(threadScroll)
+        // 评论页右下下箭头：不在最新评论处时出现，带新评论数角标
+        threadJumpBadge = TextView(this).apply {
+            textSize = 11f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            minWidth = dp(20); minHeight = dp(20)
+            setPadding(dp(5), 0, dp(5), 0)
+            background = android.graphics.drawable.GradientDrawable().apply {
+                cornerRadius = dp(10).toFloat()
+                setColor(Color.rgb(250, 81, 81))
+            }
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(-2, dp(20)).apply {
+                gravity = Gravity.TOP or Gravity.END
+            }
+        }
+        threadJumpBtn = FrameLayout(this).apply {
+            visibility = View.GONE
+            elevation = dp(6).toFloat()
+            layoutParams = FrameLayout.LayoutParams(dp(56), dp(56)).apply {
+                gravity = Gravity.BOTTOM or Gravity.END
+                rightMargin = dp(16); bottomMargin = dp(16)
+            }
+            addView(ImageButton(this@MainActivity).apply {
+                setImageResource(R.drawable.ic_arrow_down)
+                contentDescription = "拉到最新评论"
+                imageTintList = ColorStateList.valueOf(cOnSurface)
+                setPadding(dp(13), dp(13), dp(13), dp(13))
+                background = android.graphics.drawable.GradientDrawable().apply {
+                    shape = android.graphics.drawable.GradientDrawable.OVAL
+                    setColor(cSurface)
+                    setStroke(maxOf(1, dp(1)), cOutlineVariant)
+                }
+                layoutParams = FrameLayout.LayoutParams(dp(50), dp(50)).apply {
+                    gravity = Gravity.BOTTOM or Gravity.START
+                }
+                setOnClickListener {
+                    threadPendingNew = 0
+                    threadAtBottom = true
+                    threadScrollBottom = true
+                    render()
+                }
+            })
+            addView(threadJumpBadge)
+        }
+        threadPager.addView(threadJumpBtn)
+        threadScroll.setOnScrollChangeListener { _, _, scrollY, _, _ ->
+            if (openThreadMsgId != null &&
+                displayedPageKey?.startsWith("thread:") == true) {
+                val maxY = maxOf(0, threadContent.height - threadScroll.height)
+                threadAtBottom = scrollY >= maxY - dp(48)
+                if (threadAtBottom) threadPendingNew = 0
+                updateThreadJumpBtn()
+            }
+        }
+        val threadHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(16), dp(12), dp(2))
+        }
+        threadHeader.addView(ImageButton(this).apply {
+            setImageResource(R.drawable.ic_back)
+            contentDescription = "返回"
+            setBackgroundResource(android.R.drawable.list_selector_background)
+            imageTintList = ColorStateList.valueOf(cOnSurface)
+            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
+            setOnClickListener { goBack() }
+        })
+        threadTitle = TextView(this).apply {
+            text = "评论"
+            gravity = Gravity.CENTER
+            setTextAppearance(com.google.android.material.R.style.TextAppearance_Material3_TitleLarge)
+            setTextColor(cOnSurface)
+            maxLines = 1
+            setSingleLine(true)
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+        }
+        fitTitleText(threadTitle)
+        threadHeader.addView(threadTitle)
+        threadHeader.addView(View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
+        })
+        // 评论输入框：发送按钮在框内右侧，和聊天页同款
+        threadInputEdit = EditText(this).apply {
+            hint = "发表评论…"
+            textSize = 16f
+            setTextColor(cOnSurface)
+            setHintTextColor(cOnSurfaceVariant)
+            inputType = InputType.TYPE_CLASS_TEXT or
+                InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+                InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+            maxLines = 4
+            imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_SEND
+            setPadding(dp(18), dp(12), dp(58), dp(12))
+            background = android.graphics.drawable.GradientDrawable().apply {
+                cornerRadius = dp(24).toFloat()
+                setColor(cSurface)
+                setStroke(maxOf(1, dp(1)), cOutlineVariant)
+            }
+            layoutParams = FrameLayout.LayoutParams(-1, -2)
+            setOnEditorActionListener { _, actionId, _ ->
+                if (actionId == android.view.inputmethod.EditorInfo.IME_ACTION_SEND) {
+                    sendCommentText(); true
+                } else false
+            }
+        }
+        val threadSendBtn = ImageButton(this).apply {
+            setImageResource(R.drawable.ic_menu_send)
+            contentDescription = "发送评论"
+            setColorFilter(Color.WHITE)
+            background = android.graphics.drawable.GradientDrawable().apply {
+                shape = android.graphics.drawable.GradientDrawable.OVAL
+                setColor(cPrimary)
+            }
+            setPadding(dp(9), dp(9), dp(9), dp(9))
+            layoutParams = FrameLayout.LayoutParams(dp(40), dp(40)).apply {
+                gravity = Gravity.END or Gravity.CENTER_VERTICAL
+                rightMargin = dp(5)
+            }
+            setOnClickListener { sendCommentText() }
+        }
+        val threadInputFrame = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(-1, -2)
+            addView(threadInputEdit)
+            addView(threadSendBtn)
+        }
+        val threadInputBar = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(8), dp(14), dp(14))
+            setBackgroundColor(color(android.R.attr.colorBackground, Color.WHITE))
+            addView(threadInputFrame)
+        }
+        threadRoot = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            setBackgroundColor(color(android.R.attr.colorBackground, Color.WHITE))
+            layoutParams = FrameLayout.LayoutParams(-1, -1)
+            addView(threadHeader)
+            addView(threadPager)
+            addView(threadInputBar)
+        }
         val rootFrame = FrameLayout(this).apply {
             setBackgroundColor(color(android.R.attr.colorBackground, Color.WHITE))
             addView(mainRoot, FrameLayout.LayoutParams(-1, -1))
             addView(chatRoot)
+            addView(threadRoot)
         }
         rootView = rootFrame
         setContentView(rootFrame)
@@ -765,6 +941,13 @@ contactPrivates = tg.currentPrivates()
     override fun onChatHistory(chatId: Long, msgs: List<ChatMsg>, loadComplete: Boolean) {
         ui.post {
             if (openChatId != chatId) return@post
+            if (openThreadMsgId != null) {
+                // 正在看评论：频道新帖只更新缓存，返回时再显示，
+                // 别把评论页的滚动/角标状态带乱
+                chatMsgs = msgs
+                chatMsgCache[chatId] = msgs
+                return@post
+            }
             val initial = historyLoadedForChatId != chatId
             if (initial) {
                 historyLoadedForChatId = chatId
@@ -830,6 +1013,34 @@ contactPrivates = tg.currentPrivates()
         }
     }
 
+    override fun onComments(
+        chatId: Long, msgId: Long, msgs: List<ChatMsg>,
+        loadComplete: Boolean, error: String?
+    ) {
+        ui.post {
+            if (openThreadChatId != chatId || openThreadMsgId != msgId) return@post
+            if (error != null) {
+                toast(error)
+                finishExitThread()
+                return@post
+            }
+            val delta = msgs.size - threadMsgs.size
+            threadMsgs = msgs
+            threadLoading = !loadComplete
+            if (delta > 0) {
+                val newOnes = msgs.takeLast(delta)
+                if (threadAtBottom || newOnes.any { it.outgoing }) {
+                    threadScrollBottom = true
+                    threadPendingNew = 0
+                } else {
+                    // 正在看旧评论：不打扰，角标计数，点下箭头再拉最新
+                    threadPendingNew += newOnes.count { !it.outgoing }
+                }
+            }
+            scheduleRender(60, urgent = true)
+        }
+    }
+
     override fun onFiles(folder: Folder) {
         ui.post {
             if (openFolderId == folder.msgId || tab == 0 || tab == 2) scheduleRender(600)
@@ -855,6 +1066,21 @@ contactPrivates = tg.currentPrivates()
         ui.post {
             var changed = false
             for (m in chatMsgs) {
+                if (m.fileId == fileId) {
+                    m.downloaded = downloaded
+                    if (completed && path.isNotEmpty()) {
+                        m.localPath = path; m.downloading = false
+                    }
+                    changed = true
+                }
+                if (m.thumbFileId == fileId && completed && path.isNotEmpty()) {
+                    m.thumbPath = path; changed = true
+                }
+                if (m.senderPhotoFileId == fileId && completed && path.isNotEmpty()) {
+                    m.senderPhotoPath = path; changed = true
+                }
+            }
+            for (m in threadMsgs) {
                 if (m.fileId == fileId) {
                     m.downloaded = downloaded
                     if (completed && path.isNotEmpty()) {
@@ -1203,6 +1429,10 @@ contactPrivates = tg.currentPrivates()
             chatRoot.translationX = 0f
             if (::mainRoot.isInitialized) mainRoot.translationX = 0f
         }
+        if (openThreadMsgId == null && !pushAnimating && ::threadRoot.isInitialized) {
+            threadRoot.visibility = View.GONE
+            threadRoot.translationX = 0f
+        }
         updateJumpLatestBtn()
     }
 
@@ -1308,6 +1538,7 @@ contactPrivates = tg.currentPrivates()
     }
 
     private fun finishExitChat() {
+        if (openThreadMsgId != null) finishExitThread()
         val wasChat = openChatId
         openChatId = null
         if (wasChat != null) {
@@ -1326,6 +1557,11 @@ contactPrivates = tg.currentPrivates()
     private fun goBack(): Boolean {
         if (viewerOverlay != null) { closePhotoViewer(); return true }
         if (pushAnimating) return true
+        if (openThreadMsgId != null) {
+            // 评论页整页推出，频道消息原样推回（位置不动）
+            animateThreadOut { finishExitThread() }
+            return true
+        }
         saveChatScroll()
         chatHoldAnchor = null; chatHoldBottom = false; chatHistoryLoading = false
         if (openChatId != null) {
@@ -1381,6 +1617,7 @@ contactPrivates = tg.currentPrivates()
         tab = newTab
         openFolderId = null
         showFolders = false
+        if (openThreadMsgId != null) finishExitThread()
         openChatId?.let { tg.closeChatHistory(it) }
         openChatId = null
         chatMsgs = emptyList()
@@ -1477,7 +1714,13 @@ contactPrivates = tg.currentPrivates()
                         swipeBack = swipeDir < 0 && inSublevel()
                         val idx = tabOrder.indexOf(tab)
                         val next = idx + swipeDir
-                        if (swipeBack && openChatId != null) {
+                        if (swipeBack && openThreadMsgId != null) {
+                            // 评论页右滑返回：评论整页跟手，频道页从左推入
+                            swipeThreadBack = true
+                            swipeToTab = tab
+                            threadRoot.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+                            chatRoot.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+                        } else if (swipeBack && openChatId != null) {
                             // 聊天单独页右滑返回：整页跟手，主页面从左推入；
                             // 状态先不动，松手完成才清，取消则整页滑回。
                             swipeChatBack = true
@@ -1542,7 +1785,13 @@ contactPrivates = tg.currentPrivates()
                         (kotlin.math.abs(dx) > dp(if (swipeBack) 36 else 64) || fling) &&
                         kotlin.math.abs(dx) >
                         kotlin.math.abs(dy) * (if (swipeBack) 1.0f else 1.5f)
-                    if (swipeChatBack) {
+                    if (swipeThreadBack) {
+                        swipeThreadBack = false
+                        swipeBack = false
+                        swipeToTab = -1
+                        if (complete) animateThreadOut { finishExitThread() }
+                        else animateThreadIn { }
+                    } else if (swipeChatBack) {
                         swipeChatBack = false
                         swipeBack = false
                         swipeToTab = -1
@@ -1583,7 +1832,12 @@ contactPrivates = tg.currentPrivates()
                 }
             }
             android.view.MotionEvent.ACTION_CANCEL -> {
-                if (swipeConsuming && swipeChatBack) {
+                if (swipeConsuming && swipeThreadBack) {
+                    swipeThreadBack = false
+                    swipeBack = false
+                    swipeToTab = -1
+                    animateThreadIn { }
+                } else if (swipeConsuming && swipeChatBack) {
                     swipeChatBack = false
                     swipeBack = false
                     swipeToTab = -1
@@ -1616,6 +1870,14 @@ contactPrivates = tg.currentPrivates()
     // 跟手推挤：旧页截图与新页同速同向移动，边缘夹住不露底。
     // 聊天页右滑返回：聊天整页跟手右移，主页面从左被推入，两页边缘相接。
     private fun updatePushDrag(dx: Float) {
+        if (swipeThreadBack) {
+            val w = rootView.width.toFloat()
+            if (w <= 0) return
+            val clamped = dx.coerceIn(0f, w)
+            threadRoot.translationX = clamped
+            chatRoot.translationX = clamped - w
+            return
+        }
         if (swipeChatBack) {
             val w = rootView.width.toFloat()
             if (w <= 0) return
@@ -1644,6 +1906,7 @@ contactPrivates = tg.currentPrivates()
         val open = folders.firstOrNull { it.msgId == openFolderId }
         return when {
             authState != "READY" && tab != 3 -> "login"
+            openThreadMsgId != null -> "thread:$openThreadChatId:$openThreadMsgId"
             openChatId != null && (tab == 0 || tab == 1) -> "chat:$openChatId"
             open != null && tab != 3 -> "folder:${open.msgId}"
             tab == 0 && showFolders -> "folders:${filterTag ?: ""}:$searchQuery"
@@ -1721,24 +1984,38 @@ contactPrivates = tg.currentPrivates()
         lastRenderMs = System.currentTimeMillis()
         // 登录失效时聊天页作废，回主页面
         if (authState != "READY" && openChatId != null && tab != 3) {
+            if (openThreadMsgId != null) finishExitThread()
             openChatId = null
             if (::chatRoot.isInitialized) {
                 chatRoot.visibility = View.GONE; chatRoot.translationX = 0f
             }
             if (::mainRoot.isInitialized) mainRoot.translationX = 0f
         }
-        // 渲染目标页：开着聊天就只重建聊天页，主页面内容/位置原样保留；
-        // 没开聊天只重建主页面。两页互不重新布局。
-        val targetChat = openChatId != null && (tab == 0 || tab == 1)
+        // 渲染目标页：开着评论只重建评论页，开着聊天只重建聊天页，
+        // 底下页面内容/位置原样保留，互不重新布局。
+        val targetThread = openThreadMsgId != null
+        val targetChat = !targetThread && openChatId != null && (tab == 0 || tab == 1)
         if (::chatRoot.isInitialized) {
-            if (targetChat) {
-                content = chatContent; pageScroll = chatPageScroll; pager = chatPager
-                if (chatRoot.visibility != View.VISIBLE) chatRoot.visibility = View.VISIBLE
-            } else {
-                content = mainContent; pageScroll = mainPageScroll; pager = mainPager
-                if (!pushAnimating) {
-                    chatRoot.visibility = View.GONE; chatRoot.translationX = 0f
-                    if (::mainRoot.isInitialized) mainRoot.translationX = 0f
+            when {
+                targetThread -> {
+                    content = threadContent; pageScroll = threadScroll; pager = threadPager
+                    if (chatRoot.visibility != View.VISIBLE) chatRoot.visibility = View.VISIBLE
+                    if (threadRoot.visibility != View.VISIBLE) threadRoot.visibility = View.VISIBLE
+                }
+                targetChat -> {
+                    content = chatContent; pageScroll = chatPageScroll; pager = chatPager
+                    if (chatRoot.visibility != View.VISIBLE) chatRoot.visibility = View.VISIBLE
+                    if (!pushAnimating) {
+                        threadRoot.visibility = View.GONE; threadRoot.translationX = 0f
+                    }
+                }
+                else -> {
+                    content = mainContent; pageScroll = mainPageScroll; pager = mainPager
+                    if (!pushAnimating) {
+                        chatRoot.visibility = View.GONE; chatRoot.translationX = 0f
+                        threadRoot.visibility = View.GONE; threadRoot.translationX = 0f
+                        if (::mainRoot.isInitialized) mainRoot.translationX = 0f
+                    }
                 }
             }
         }
@@ -1753,8 +2030,13 @@ contactPrivates = tg.currentPrivates()
             // 真正离开前已在 switchTab/滑动判定处显式存过。
             // 指针已切到目标页时，旧页在另一棵视图树里原样保留，
             // 不能拿目标页的 scrollY 存旧页位置（进出聊天串位置的根源）
-            val displayedChat = displayedPageKey?.startsWith("chat:") == true
-            if (!swipeConsuming && !pushAnimating && displayedChat == targetChat) {
+            fun pageType(key: String?): Int = when {
+                key?.startsWith("thread:") == true -> 2
+                key?.startsWith("chat:") == true -> 1
+                else -> 0
+            }
+            if (!swipeConsuming && !pushAnimating &&
+                pageType(displayedPageKey) == pageType(newPageKey)) {
                 savePageScroll(currentPageKey!!)
             }
             // 再作废旧页所有延迟滚动和滚动动画：聊天页排队的滚到底/平滑滚动
@@ -1833,6 +2115,7 @@ contactPrivates = tg.currentPrivates()
         } else {
             val open = folders.firstOrNull { it.msgId == openFolderId }
             when {
+                openThreadMsgId != null -> renderThreadComments()
                 openChatId != null && (tab == 0 || tab == 1) -> renderChatHistory()
                 open != null && tab != 3 -> renderFolderDetail(open)
                 tab == 0 && showFolders -> renderFolders()
@@ -1846,7 +2129,8 @@ contactPrivates = tg.currentPrivates()
         // 同页重建（头像/未读/同步回调）保持当前处不跳。单聊天页除外（见上）。
         // 必须等新内容布局完再算：旧版用 post，执行时 content.height 还是旧页的，
         // maxY 算错把位置钳到别处，进出会话位置就乱跳。
-        if (!newPageKey.startsWith("chat:") && ::pageScroll.isInitialized) {
+        if (!newPageKey.startsWith("chat:") && ::pageScroll.isInitialized &&
+            !(newPageKey.startsWith("thread:") && threadScrollBottom)) {
             val targetY = if (pageChanged) pageScrollPos[newPageKey] ?: 0
                 else keepScrollY ?: pageScroll.scrollY
             val anchor = if (pageChanged) pageAnchors[newPageKey] else null
@@ -1871,9 +2155,25 @@ contactPrivates = tg.currentPrivates()
         }
     }
 
+    private fun updateThreadJumpBtn() {
+        if (!::threadJumpBtn.isInitialized) return
+        val show = openThreadMsgId != null && authState == "READY" &&
+            (!threadAtBottom || threadPendingNew > 0)
+        threadJumpBtn.visibility = if (show) View.VISIBLE else View.GONE
+        if (threadPendingNew > 0) {
+            threadJumpBadge.text =
+                if (threadPendingNew > 99) "99+" else threadPendingNew.toString()
+            threadJumpBadge.visibility = View.VISIBLE
+        } else {
+            threadJumpBadge.visibility = View.GONE
+        }
+    }
+
     private fun updateJumpLatestBtn() {
+        updateThreadJumpBtn()
         if (!::jumpLatestBtn.isInitialized) return
-        val show = openChatId != null && (tab == 0 || tab == 1) &&
+        val show = openChatId != null && openThreadMsgId == null &&
+            (tab == 0 || tab == 1) &&
             authState == "READY" && (!chatAtBottom || pendingNewMsgs > 0)
         jumpLatestBtn.visibility = if (show) View.VISIBLE else View.GONE
         if (pendingNewMsgs > 0) {
@@ -2549,6 +2849,203 @@ contactPrivates = tg.currentPrivates()
         }
     }
 
+    // 一条消息的行：发送者头像+气泡+居中时间，聊天页/评论页共用。
+    // tagOverride 给原帖卡用负数 tag，免得和评论 id 数值撞上锚点找错行。
+    private fun addMessageRow(
+        m: ChatMsg, inThread: Boolean,
+        fmt: java.text.SimpleDateFormat, tagOverride: Long? = null
+    ) {
+        val bubbleRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = if (m.outgoing) Gravity.END else Gravity.START
+            setPadding(dp(16), dp(3), dp(16), dp(1))
+            layoutParams = LinearLayout.LayoutParams(-1, -2)
+            tag = tagOverride ?: m.id
+        }
+        val bubbleCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = if (m.outgoing) Gravity.END else Gravity.START
+            layoutParams = LinearLayout.LayoutParams(-2, -2)
+        }
+        if (!m.outgoing) {
+            // 名字还没查到时也占一行：名字后到再撑高气泡，
+            // 上方每条都变高，进聊天就一跳一跳。占位与有字同高。
+            bubbleCol.addView(text(
+                m.senderName.ifBlank { " " },
+                com.google.android.material.R.style.TextAppearance_Material3_LabelMedium,
+                cOnSurfaceVariant
+            ).apply {
+                setPadding(dp(4), 0, dp(4), dp(2))
+                layoutParams = LinearLayout.LayoutParams(-2, -2)
+            })
+        }
+        bubbleCol.addView(chatBubble(m, inThread))
+        val avatar = squareAvatar(m.senderPhotoPath, R.drawable.ic_contacts, 36)
+        val spacer = View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(8), dp(1))
+        }
+        if (m.outgoing) {
+            bubbleRow.addView(bubbleCol)
+            bubbleRow.addView(spacer)
+            bubbleRow.addView(avatar)
+        } else {
+            bubbleRow.addView(avatar)
+            bubbleRow.addView(spacer)
+            bubbleRow.addView(bubbleCol)
+        }
+        content.addView(bubbleRow)
+        // 时间居中，放在每条消息下面
+        val timeLabel = fmt.format(java.util.Date(m.date * 1000L)) + when {
+            m.sendFailed -> " · 发送失败"
+            m.sending -> " · 发送中…"
+            else -> ""
+        }
+        content.addView(text(
+            timeLabel,
+            com.google.android.material.R.style.TextAppearance_Material3_LabelSmall,
+            if (m.sendFailed) cError else cOnSurfaceVariant
+        ).apply {
+            gravity = Gravity.CENTER
+            setPadding(dp(16), dp(1), dp(16), dp(5))
+            layoutParams = LinearLayout.LayoutParams(-1, -2)
+        })
+    }
+
+    // ---- 评论区：频道帖气泡下点「评论」进留言区看评论、发评论 ----
+    private fun enterComments(m: ChatMsg) {
+        val chatId = openChatId ?: return
+        if (pushAnimating || openThreadMsgId != null) return
+        saveChatScroll()
+        openThreadChatId = chatId
+        openThreadMsgId = m.id
+        threadRootMsg = m
+        threadMsgs = emptyList()
+        threadLoading = true
+        threadAtBottom = true
+        threadScrollBottom = true
+        threadPendingNew = 0
+        if (::threadTitle.isInitialized) setTitleText(threadTitle, "评论")
+        if (::threadInputEdit.isInitialized) threadInputEdit.setText("")
+        threadRoot.visibility = View.VISIBLE
+        renderForTransition()
+        animateThreadIn {
+            // 推挤落稳再拉评论，动画期间不全量重建抢主线程
+            if (openThreadMsgId == m.id) tg.openComments(chatId, m.id)
+        }
+    }
+
+    private fun animateThreadIn(onDone: () -> Unit) {
+        val w = rootView.width.toFloat()
+        if (w <= 0) { onDone(); return }
+        pushAnimating = true
+        threadRoot.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+        chatRoot.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+        if (threadRoot.translationX == 0f) threadRoot.translationX = w
+        chatRoot.animate().translationX(-w).setDuration(260)
+            .setInterpolator(android.view.animation.DecelerateInterpolator()).start()
+        threadRoot.animate().translationX(0f).setDuration(260)
+            .setInterpolator(android.view.animation.DecelerateInterpolator())
+            .withEndAction {
+                pushAnimating = false
+                threadRoot.setLayerType(View.LAYER_TYPE_NONE, null)
+                chatRoot.setLayerType(View.LAYER_TYPE_NONE, null)
+                chatRoot.translationX = 0f
+                onDone()
+            }.start()
+    }
+
+    private fun animateThreadOut(onDone: () -> Unit) {
+        val w = rootView.width.toFloat()
+        if (w <= 0) { onDone(); return }
+        pushAnimating = true
+        threadRoot.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+        chatRoot.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+        chatRoot.animate().translationX(0f).setDuration(260)
+            .setInterpolator(android.view.animation.DecelerateInterpolator()).start()
+        threadRoot.animate().translationX(w).setDuration(260)
+            .setInterpolator(android.view.animation.DecelerateInterpolator())
+            .withEndAction {
+                pushAnimating = false
+                threadRoot.setLayerType(View.LAYER_TYPE_NONE, null)
+                chatRoot.setLayerType(View.LAYER_TYPE_NONE, null)
+                onDone()
+            }.start()
+    }
+
+    private fun finishExitThread() {
+        tg.closeComments()
+        openThreadChatId = null
+        openThreadMsgId = null
+        threadRootMsg = null
+        threadMsgs = emptyList()
+        threadLoading = false
+        threadPendingNew = 0
+        if (::threadRoot.isInitialized) {
+            threadRoot.visibility = View.GONE
+            threadRoot.translationX = 0f
+        }
+        if (::chatRoot.isInitialized) chatRoot.translationX = 0f
+        // 回到频道消息：停在进去前的位置（聊天页视图没被动过，
+        // renderChatHistory 按锚点/底部状态恢复，不滚到别处）
+        render()
+    }
+
+    private fun sendCommentText() {
+        if (openThreadMsgId == null) return
+        val text = threadInputEdit.text.toString().trim()
+        if (text.isEmpty()) return
+        threadInputEdit.setText("")
+        threadAtBottom = true
+        threadScrollBottom = true
+        tg.sendComment(text)
+    }
+
+    // 评论页：顶部原帖，下面评论按时间正序（旧上新下），底部输入框发评论
+    private fun renderThreadComments() {
+        val fmt = java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.CHINA)
+        threadRootMsg?.let { root ->
+            content.addView(text(
+                "原帖",
+                com.google.android.material.R.style.TextAppearance_Material3_LabelMedium,
+                cOnSurfaceVariant
+            ).apply {
+                setPadding(dp(20), dp(8), dp(20), dp(2))
+                layoutParams = LinearLayout.LayoutParams(-1, -2)
+            })
+            addMessageRow(root, true, fmt, tagOverride = -root.id)
+            content.addView(divider().apply {
+                layoutParams = LinearLayout.LayoutParams(-1, maxOf(1, dp(1))).apply {
+                    leftMargin = dp(16); rightMargin = dp(16)
+                    topMargin = dp(6); bottomMargin = dp(8)
+                }
+            })
+        }
+        if (threadMsgs.isEmpty()) {
+            if (!threadLoading) {
+                content.addView(emptyState(R.drawable.ic_comment,
+                    "暂无评论\n在下面输入框发第一条吧"))
+            }
+        } else {
+            for (m in threadMsgs) addMessageRow(m, true, fmt)
+        }
+        if (threadScrollBottom) {
+            threadScrollBottom = false
+            val gen = scrollGen
+            val key = pageKey()
+            val doScroll = {
+                if (gen == scrollGen && displayedPageKey == key &&
+                    openThreadMsgId != null) {
+                    pageScroll.fullScroll(View.FOCUS_DOWN)
+                    threadAtBottom = true
+                    threadPendingNew = 0
+                    updateThreadJumpBtn()
+                }
+            }
+            if (forceLayoutNow()) doScroll() else doAfterLayout { doScroll() }
+        }
+        updateThreadJumpBtn()
+    }
+
     // 点联系人看消息历史：气泡宽度跟消息内容走（自适应），时间居中在每条消息下面，
     // 图片/视频/文件/语音/贴纸等媒体能显示、下载、播放；底部输入框能发消息
     private fun renderChatHistory() {
@@ -2571,63 +3068,7 @@ contactPrivates = tg.currentPrivates()
             return
         }
         val fmt = java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.CHINA)
-        for (m in chatMsgs) {
-            // 气泡旁发送者头像：方形小圆角，自己在右、对方在左
-            val bubbleRow = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = if (m.outgoing) Gravity.END else Gravity.START
-                setPadding(dp(16), dp(3), dp(16), dp(1))
-                layoutParams = LinearLayout.LayoutParams(-1, -2)
-                tag = m.id
-            }
-            val bubbleCol = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                gravity = if (m.outgoing) Gravity.END else Gravity.START
-                layoutParams = LinearLayout.LayoutParams(-2, -2)
-            }
-            if (!m.outgoing) {
-                // 名字还没查到时也占一行：名字后到再撑高气泡，
-                // 上方每条都变高，进聊天就一跳一跳。占位与有字同高。
-                bubbleCol.addView(text(
-                    m.senderName.ifBlank { " " },
-                    com.google.android.material.R.style.TextAppearance_Material3_LabelMedium,
-                    cOnSurfaceVariant
-                ).apply {
-                    setPadding(dp(4), 0, dp(4), dp(2))
-                    layoutParams = LinearLayout.LayoutParams(-2, -2)
-                })
-            }
-            bubbleCol.addView(chatBubble(m))
-            val avatar = squareAvatar(m.senderPhotoPath, R.drawable.ic_contacts, 36)
-            val spacer = View(this).apply {
-                layoutParams = LinearLayout.LayoutParams(dp(8), dp(1))
-            }
-            if (m.outgoing) {
-                bubbleRow.addView(bubbleCol)
-                bubbleRow.addView(spacer)
-                bubbleRow.addView(avatar)
-            } else {
-                bubbleRow.addView(avatar)
-                bubbleRow.addView(spacer)
-                bubbleRow.addView(bubbleCol)
-            }
-            content.addView(bubbleRow)
-            // 时间居中，放在每条消息下面
-            val timeLabel = fmt.format(java.util.Date(m.date * 1000L)) + when {
-                m.sendFailed -> " · 发送失败"
-                m.sending -> " · 发送中…"
-                else -> ""
-            }
-            content.addView(text(
-                timeLabel,
-                com.google.android.material.R.style.TextAppearance_Material3_LabelSmall,
-                if (m.sendFailed) cError else cOnSurfaceVariant
-            ).apply {
-                gravity = Gravity.CENTER
-                setPadding(dp(16), dp(1), dp(16), dp(5))
-                layoutParams = LinearLayout.LayoutParams(-1, -2)
-            })
-        }
+        for (m in chatMsgs) addMessageRow(m, false, fmt)
         // 所有延迟滚动都带页面代次校验：执行时若已离开这个会话，
         // 直接作废，绝不滚到上一级列表上、污染它的位置。
         val gen = scrollGen
@@ -2757,7 +3198,7 @@ contactPrivates = tg.currentPrivates()
     }
 
     // 气泡：宽度自适应内容（wrap_content，上限屏宽 78%），不撑满整行
-    private fun chatBubble(m: ChatMsg): View {
+    private fun chatBubble(m: ChatMsg, inThread: Boolean = false): View {
         val maxBubbleW = (resources.displayMetrics.widthPixels * 0.72f).toInt()
         val noBubble = m.kind == "sticker" || m.kind == "emoji"
         val bubble = LinearLayout(this).apply {
@@ -2980,6 +3421,32 @@ contactPrivates = tg.currentPrivates()
             "emoji", "dice" -> bubble.addView(bubbleText(m.text, 44f))
             else -> bubble.addView(bubbleText(m.text.ifBlank { "[消息]" }))
         }
+        // 评论入口：频道帖（或已有回复的群消息）气泡底部「评论 N」，
+        // 点开进留言区。评论页里不再嵌套入口。
+        if (!inThread && (m.isChannelPost || m.replyCount > 0)) {
+            val fg = if (m.outgoing && !noBubble) cOnPrimary else cOnSurfaceVariant
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(6), dp(7), dp(6), dp(2))
+                layoutParams = LinearLayout.LayoutParams(-2, -2)
+                isClickable = true; isFocusable = true
+                setOnClickListener { enterComments(m) }
+            }
+            row.addView(ImageView(this).apply {
+                setImageResource(R.drawable.ic_comment)
+                imageTintList = ColorStateList.valueOf(fg)
+                layoutParams = LinearLayout.LayoutParams(dp(17), dp(17))
+            })
+            row.addView(TextView(this).apply {
+                text = if (m.replyCount > 0) "评论 ${m.replyCount}" else "评论"
+                textSize = 13f
+                setTextColor(fg)
+                setPadding(dp(5), 0, 0, 0)
+                layoutParams = LinearLayout.LayoutParams(-2, -2)
+            })
+            bubble.addView(row)
+        }
         return bubble
     }
 
@@ -2987,7 +3454,8 @@ contactPrivates = tg.currentPrivates()
         if (m.fileId == 0) return
         // 图片进内置查看器：同会话所有图片左右滑翻，原图没下完先看缩略图自动下
         if (m.kind == "photo") {
-            val photos = chatMsgs.filter { it.kind == "photo" && it.fileId != 0 }
+            val source = if (openThreadMsgId != null) threadMsgs else chatMsgs
+            val photos = source.filter { it.kind == "photo" && it.fileId != 0 }
             openPhotoViewer(photos.map { p ->
                 ViewerItem(p.fileId, p.caption, p.mimeType.ifBlank { "image/jpeg" },
                     p.fileName, { p.localPath }, { p.thumbPath },

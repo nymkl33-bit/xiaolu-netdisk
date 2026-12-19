@@ -48,7 +48,9 @@ var fileName: String = "", var mimeType: String = "",
 var sending: Boolean = false, var sendFailed: Boolean = false,
 // 发送者头像（气泡旁方形小圆角显示）
 var senderId: Long = 0, var senderIsChat: Boolean = false,
-var senderPhotoFileId: Int = 0, var senderPhotoPath: String = ""
+var senderPhotoFileId: Int = 0, var senderPhotoPath: String = "",
+// 评论区：replyCount<0 表示没有留言串信息；频道帖气泡下显示「评论 N」入口
+var replyCount: Int = -1, var isChannelPost: Boolean = false
 )
 
 data class Folder(
@@ -75,6 +77,9 @@ fun onSync(state: String)
 fun onContacts(groups: List<ContactEntry>, channels: List<ContactEntry>, bots: List<ContactEntry>, privates: List<ContactEntry>)
 fun onChatUpdated(chatId: Long)
 fun onChatHistory(chatId: Long, msgs: List<ChatMsg>, loadComplete: Boolean)
+// 评论区（频道帖留言串）：error 非空表示打不开（未开启评论/连接问题）
+fun onComments(chatId: Long, msgId: Long, msgs: List<ChatMsg>,
+loadComplete: Boolean, error: String?)
 }
 
 companion object {
@@ -134,6 +139,14 @@ private val historyMsgs = mutableListOf<ChatMsg>()
 // 免得界面先收到 1 条就当加载完了；分页每刷出一批由 publishHistory 统一回调
 @Volatile private var historyGen = 0
 @Volatile private var historyLoadingChatId: Long = 0
+// 评论区状态：openThread* 是频道帖，threadChatId/threadId 是讨论群里
+// 那条转发帖（留言串根），发评论就是往讨论群的这个留言串里发。
+@Volatile private var openThreadChatId: Long = 0
+@Volatile private var openThreadMsgId: Long = 0
+@Volatile private var threadChatId: Long = 0
+@Volatile private var threadId: Long = 0
+@Volatile private var threadGen = 0
+private val threadMsgs = mutableListOf<ChatMsg>()
 @Volatile private var lastUnknownChatReloadMs = 0L
 fun currentPrivates(): List<ContactEntry> = cachedPrivates
 
@@ -463,7 +476,19 @@ if (authState == "READY" && entryOf(obj.chat.id) == null) reloadContactsThrottle
 }
 is TdApi.UpdateMessageSendSucceeded -> {
 val m = obj.message
-markInChatList(m.chatId)
+// 评论（留言串消息）不把讨论群塞进聊天页会话列表
+if (!isThreadTopic(m)) markInChatList(m.chatId)
+if (isOpenThreadMsg(m)) {
+synchronized(threadMsgs) {
+val idx = threadMsgs.indexOfFirst { it.id == obj.oldMessageId }
+val fresh = toChatMsg(m)
+if (idx >= 0) {
+fresh.senderName = threadMsgs[idx].senderName
+threadMsgs[idx] = fresh
+} else if (threadMsgs.none { it.id == m.id }) threadMsgs.add(fresh)
+}
+publishComments(true)
+}
 if (m.chatId == openHistoryChatId) {
 synchronized(historyMsgs) {
 val idx = historyMsgs.indexOfFirst { it.id == obj.oldMessageId }
@@ -481,6 +506,14 @@ cb.onChatUpdated(m.chatId)
 is TdApi.UpdateMessageSendFailed -> {
 val m = obj.message
 log("消息发送失败 chat=${m.chatId} ${obj.error?.code} ${obj.error?.message}")
+if (isOpenThreadMsg(m)) {
+synchronized(threadMsgs) {
+for (h in threadMsgs) if (h.id == obj.oldMessageId || h.id == m.id) {
+h.sending = false; h.sendFailed = true
+}
+}
+publishComments(true)
+}
 if (m.chatId == openHistoryChatId) {
 synchronized(historyMsgs) {
 for (h in historyMsgs) if (h.id == obj.oldMessageId || h.id == m.id) {
@@ -501,6 +534,11 @@ val idx = historyMsgs.indexOfFirst { it.id == obj.messageId }
 if (idx >= 0) {
 val oldMsg = historyMsgs[idx]
 val fresh = ChatMsg(oldMsg.id, "", oldMsg.date, oldMsg.outgoing, oldMsg.senderName)
+fresh.senderId = oldMsg.senderId; fresh.senderIsChat = oldMsg.senderIsChat
+fresh.senderPhotoFileId = oldMsg.senderPhotoFileId
+fresh.senderPhotoPath = oldMsg.senderPhotoPath
+fresh.replyCount = oldMsg.replyCount
+fresh.isChannelPost = oldMsg.isChannelPost
 fillContent(fresh, obj.newContent)
 historyMsgs[idx] = fresh
 }
@@ -508,6 +546,36 @@ historyMsgs[idx] = fresh
 if (historyLoadingChatId != obj.chatId)
 cb.onChatHistory(obj.chatId, synchronized(historyMsgs) { historyMsgs.toList() }, true)
 }
+if (openThreadMsgId != 0L && obj.chatId == threadChatId) {
+var hit = false
+synchronized(threadMsgs) {
+val idx = threadMsgs.indexOfFirst { it.id == obj.messageId }
+if (idx >= 0) {
+val oldMsg = threadMsgs[idx]
+val fresh = ChatMsg(oldMsg.id, "", oldMsg.date, oldMsg.outgoing, oldMsg.senderName)
+fresh.senderId = oldMsg.senderId; fresh.senderIsChat = oldMsg.senderIsChat
+fresh.senderPhotoFileId = oldMsg.senderPhotoFileId
+fresh.senderPhotoPath = oldMsg.senderPhotoPath
+fillContent(fresh, obj.newContent)
+threadMsgs[idx] = fresh
+hit = true
+}
+}
+if (hit) publishComments(true)
+}
+}
+is TdApi.UpdateMessageInteractionInfo -> {
+// 评论数变化实时刷到气泡「评论 N」
+val count = obj.interactionInfo?.replyInfo?.replyCount ?: -1
+var changed = false
+synchronized(historyMsgs) {
+for (h in historyMsgs) if (h.id == obj.messageId &&
+obj.chatId == openHistoryChatId && h.replyCount != count) {
+h.replyCount = count; changed = true
+}
+}
+if (changed && historyLoadingChatId != obj.chatId)
+cb.onChatHistory(obj.chatId, synchronized(historyMsgs) { historyMsgs.toList() }, true)
 }
 is TdApi.UpdateMessageEdited -> {
 if (authState == "READY" &&
@@ -521,6 +589,24 @@ is TdApi.UpdateFile -> {
 val f = obj.file
 synchronized(historyMsgs) {
 for (h in historyMsgs) {
+if (h.fileId == f.id) {
+h.downloaded = f.local?.downloadedSize ?: h.downloaded
+if (f.local?.isDownloadingCompleted == true && !f.local.path.isNullOrEmpty()) {
+h.localPath = f.local.path; h.downloading = false
+}
+}
+if (h.thumbFileId == f.id &&
+f.local?.isDownloadingCompleted == true && !f.local.path.isNullOrEmpty()) {
+h.thumbPath = f.local.path
+}
+if (h.senderPhotoFileId == f.id &&
+f.local?.isDownloadingCompleted == true && !f.local.path.isNullOrEmpty()) {
+h.senderPhotoPath = f.local.path
+}
+}
+}
+synchronized(threadMsgs) {
+for (h in threadMsgs) {
 if (h.fileId == f.id) {
 h.downloaded = f.local?.downloadedSize ?: h.downloaded
 if (f.local?.isDownloadingCompleted == true && !f.local.path.isNullOrEmpty()) {
@@ -1059,6 +1145,17 @@ loadContacts(force = true)
 }
 
 private fun onIncomingMessage(m: TdApi.Message) {
+// 打开着的评论区：新评论直接进留言串，不把讨论群塞进聊天页、不加未读
+if (isOpenThreadMsg(m)) {
+synchronized(threadMsgs) {
+if (threadMsgs.none { it.id == m.id }) threadMsgs.add(toChatMsg(m))
+while (threadMsgs.size > 300) threadMsgs.removeAt(0)
+}
+autoDownloadMedia(synchronized(threadMsgs) { threadMsgs.toList() })
+publishComments(true)
+markRead(m.chatId, listOf(m.id))
+return
+}
 // 有新消息（或自己主动发消息）的会话进聊天页，一直留到手动删除
 markInChatList(m.chatId)
 val e = entryOf(m.chatId)
@@ -1187,6 +1284,181 @@ synchronized(historyMsgs) { historyMsgs.clear() }
 send(TdApi.CloseChat(chatId), {}, {}, quietError = true)
 }
 
+// ---- 评论区：频道帖点「评论」进留言区看评论、发评论 ----
+// 留言串就是讨论群里回复转发帖的那串消息：GetMessageThread 拿到
+// 讨论群 chatId + 留言串根 messageThreadId，GetMessageThreadHistory
+// 拉评论（小鹿网盘文件夹的文件就是这么拉的，已验证通），
+// 发评论就是往讨论群的留言串里发一条。
+private fun isThreadTopic(m: TdApi.Message): Boolean =
+m.topicId is TdApi.MessageTopicThread
+
+private fun isOpenThreadMsg(m: TdApi.Message): Boolean {
+if (openThreadMsgId == 0L || threadChatId == 0L || m.chatId != threadChatId)
+return false
+val topic = m.topicId as? TdApi.MessageTopicThread
+if (topic != null && topic.messageThreadId == threadId) return true
+val reply = m.replyTo as? TdApi.MessageReplyToMessage
+return reply != null && (reply.messageId == threadId ||
+synchronized(threadMsgs) { threadMsgs.any { it.id == reply.messageId } })
+}
+
+private fun publishComments(loadComplete: Boolean, error: String? = null) {
+if (openThreadMsgId == 0L) return
+val msgs = synchronized(threadMsgs) { threadMsgs.sortedBy { it.id } }
+cb.onComments(openThreadChatId, openThreadMsgId, msgs, loadComplete, error)
+}
+
+fun openComments(chatId: Long, msgId: Long) {
+openThreadChatId = chatId
+openThreadMsgId = msgId
+threadChatId = 0
+threadId = 0
+val gen = ++threadGen
+synchronized(threadMsgs) { threadMsgs.clear() }
+// 先拿留言串信息（发评论要用讨论群 id + 串根 id），历史同时拉不互相等
+send(TdApi.GetMessageThread(chatId, msgId), { obj ->
+if (gen != threadGen || openThreadMsgId != msgId) return@send
+val info = obj as? TdApi.MessageThreadInfo ?: return@send
+threadChatId = info.chatId
+threadId = info.messageThreadId
+log("评论区 thread chat=${info.chatId} threadId=${info.messageThreadId} " +
+"评论数=${info.replyInfo?.replyCount}")
+send(TdApi.OpenChat(info.chatId), {}, {}, quietError = true)
+}, { e ->
+log("拿留言串信息失败 chat=$chatId msg=$msgId ${e.code} ${e.message}")
+}, quietError = true)
+fetchCommentsPage(chatId, msgId, gen, 0, linkedMapOf(), 0)
+}
+
+private fun fetchCommentsPage(
+chatId: Long, msgId: Long, gen: Int, fromId: Long,
+acc: LinkedHashMap<Long, ChatMsg>, noNewRetries: Int
+) {
+if (gen != threadGen || openThreadMsgId != msgId) return
+send(TdApi.GetMessageThreadHistory(chatId, msgId, fromId, 0, 100), { obj ->
+if (gen != threadGen || openThreadMsgId != msgId) return@send
+val page = (obj as? TdApi.Messages)?.messages?.toList() ?: emptyList()
+var added = 0
+for (m in page) {
+// 串根（频道原帖/讨论群转发帖）不算评论，界面单独显示原帖
+if (m.chatId == chatId && m.id == msgId) continue
+if (threadChatId != 0L && m.chatId == threadChatId && m.id == threadId) continue
+if (!acc.containsKey(m.id)) { acc[m.id] = toChatMsg(m); added++ }
+}
+if (added > 0) {
+synchronized(threadMsgs) {
+val extras = threadMsgs.filter { !acc.containsKey(it.id) }
+threadMsgs.clear()
+threadMsgs.addAll((acc.values + extras).sortedBy { it.id })
+while (threadMsgs.size > 300) threadMsgs.removeAt(0)
+}
+publishComments(false)
+}
+val oldest = acc.keys.minOrNull() ?: 0L
+when {
+acc.size >= 300 -> finishCommentsLoad(gen)
+added > 0 && page.size >= 100 ->
+fetchCommentsPage(chatId, msgId, gen, oldest, acc, 0)
+added > 0 -> finishCommentsLoad(gen)
+noNewRetries < 4 -> {
+// 这批没新条：可能真没评论，也可能服务器评论还没拉到本地，
+// 延迟再问几轮（和消息历史同理）；界面先显示已到的。
+if (acc.isEmpty() && noNewRetries == 0) publishComments(false)
+Thread {
+Thread.sleep(800)
+if (gen == threadGen && openThreadMsgId == msgId)
+fetchCommentsPage(chatId, msgId, gen, oldest, acc, noNewRetries + 1)
+}.start()
+}
+else -> finishCommentsLoad(gen)
+}
+}, { e ->
+if (gen != threadGen || openThreadMsgId != msgId) return@send
+log("拉评论失败 chat=$chatId msg=$msgId ${e.code} ${e.message}")
+if (acc.isEmpty() && noNewRetries < 2) {
+Thread {
+Thread.sleep(1000)
+if (gen == threadGen && openThreadMsgId == msgId)
+fetchCommentsPage(chatId, msgId, gen, fromId, acc, noNewRetries + 1)
+}.start()
+} else if (acc.isEmpty()) {
+publishComments(true, "评论区打不开，频道可能未开启评论")
+} else finishCommentsLoad(gen)
+}, quietError = true)
+}
+
+private fun finishCommentsLoad(gen: Int) {
+if (gen != threadGen) return
+publishComments(true)
+autoDownloadMedia(synchronized(threadMsgs) { threadMsgs.toList() })
+log("评论加载完成 chat=$openThreadChatId msg=$openThreadMsgId " +
+"共 ${synchronized(threadMsgs) { threadMsgs.size }} 条")
+}
+
+fun closeComments() {
+val wasThreadChat = threadChatId
+openThreadChatId = 0
+openThreadMsgId = 0
+threadChatId = 0
+threadId = 0
+threadGen++
+synchronized(threadMsgs) { threadMsgs.clear() }
+if (wasThreadChat != 0L && wasThreadChat != openHistoryChatId)
+send(TdApi.CloseChat(wasThreadChat), {}, {}, quietError = true)
+}
+
+// 发评论：往讨论群留言串里发。参数组合各客户端不一，依次试
+// topic+replyTo / 只 topic / 只 replyTo，哪种通哪种（日志记下）。
+fun sendComment(text: String) {
+val t = text.trim()
+if (t.isEmpty() || openThreadMsgId == 0L) return
+if (threadChatId == 0L || threadId == 0L) {
+// 留言串信息还没拿到（刚打开就发/之前失败）：现拿一次再发
+val chatId = openThreadChatId; val msgId = openThreadMsgId
+send(TdApi.GetMessageThread(chatId, msgId), { obj ->
+val info = obj as? TdApi.MessageThreadInfo
+if (info == null || openThreadMsgId != msgId) {
+cb.onError("评论发送失败，频道可能未开启评论")
+return@send
+}
+threadChatId = info.chatId
+threadId = info.messageThreadId
+doSendComment(t, 0)
+}, { e ->
+log("发评论拿留言串失败 ${e.code} ${e.message}")
+cb.onError("评论发送失败，频道可能未开启评论")
+}, quietError = true)
+return
+}
+doSendComment(t, 0)
+}
+
+private fun doSendComment(text: String, attempt: Int) {
+val topic = if (attempt == 2) null
+else TdApi.MessageTopicThread(threadId)
+val replyTo = if (attempt == 1) null
+else TdApi.InputMessageReplyToMessage(threadId, null, 0, null)
+send(
+TdApi.SendMessage(
+threadChatId, topic, replyTo, null, null,
+TdApi.InputMessageText(TdApi.FormattedText(text, emptyArray()), null, true)
+),
+{ obj ->
+val m = obj as? TdApi.Message ?: return@send
+log("评论已发送 attempt=$attempt chat=${m.chatId} id=${m.id}")
+synchronized(threadMsgs) {
+if (threadMsgs.none { it.id == m.id }) threadMsgs.add(toChatMsg(m))
+}
+publishComments(true)
+},
+{ e ->
+log("发评论失败 attempt=$attempt ${e.code} ${e.message}")
+if (attempt < 2 && openThreadMsgId != 0L) doSendComment(text, attempt + 1)
+else cb.onError("评论发送失败，可能被禁言或连接有问题")
+}, quietError = true
+)
+}
+
 // 打开着的会话新消息不断进来时封顶，免得 historyMsgs 无限累积
 private fun trimHistoryLocked() {
 while (historyMsgs.size > 90) historyMsgs.removeAt(0)
@@ -1210,8 +1482,10 @@ quietError = true)
 }
 
 // 打开历史时自动下缩略图；图片/静态贴纸直接下显示图（单轮封顶防爆内存/流量）
-private fun autoDownloadHistoryMedia() {
-val list = synchronized(historyMsgs) { historyMsgs.toList() }
+private fun autoDownloadHistoryMedia() =
+autoDownloadMedia(synchronized(historyMsgs) { historyMsgs.toList() })
+
+private fun autoDownloadMedia(list: List<ChatMsg>) {
 var budget = 40
 for (h in list.asReversed()) {
 if (budget <= 0) break
@@ -1416,10 +1690,22 @@ if (path.isNotEmpty()) h.senderPhotoPath = path
 }
 }
 }
+var threadHit = false
+synchronized(threadMsgs) {
+for (h in threadMsgs) {
+if (h.senderId == id && h.senderIsChat == isChat && !h.outgoing) {
+if (name.isNotBlank() && h.senderName.isBlank()) h.senderName = name
+h.senderPhotoFileId = fileId
+if (path.isNotEmpty()) h.senderPhotoPath = path
+threadHit = true
+}
+}
+}
 if (fileId != 0 && path.isEmpty()) download(fileId, 8)
 if (openHistoryChatId == chatId && historyLoadingChatId != chatId) {
 cb.onChatHistory(chatId, synchronized(historyMsgs) { historyMsgs.toList() }, true)
 }
+if (threadHit && openThreadMsgId != 0L) publishComments(true)
 }
 
 private fun fetchSenderUser(userId: Long, chatId: Long) {
@@ -1454,6 +1740,8 @@ synchronized(senderFetchPending) { senderFetchPending.remove(senderChatId) }
 
 private fun toChatMsg(m: TdApi.Message): ChatMsg {
 val msg = ChatMsg(m.id, "", m.date, m.isOutgoing, m.authorSignature ?: "")
+msg.replyCount = m.interactionInfo?.replyInfo?.replyCount ?: -1
+msg.isChannelPost = m.isChannelPost
 msg.sending = m.sendingState is TdApi.MessageSendingStatePending
 msg.sendFailed = m.sendingState is TdApi.MessageSendingStateFailed
 fillContent(msg, m.content)

@@ -374,6 +374,53 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
         } catch (_: Throwable) { null }
     }
 
+    // 已下载视频的封面兜底：缩略图没下到/格式解不了时，从本地视频抽一帧。
+    // 缩到显示尺寸再进缓存，不然整帧太大不进缓存、每次重建都重抽。
+    private fun decodeVideoFrame(path: String, reqW: Int, reqH: Int): android.graphics.Bitmap? {
+        if (path.isEmpty() || !java.io.File(path).exists()) return null
+        val key = "$path@frame${reqW}x$reqH"
+        coverCache.get(key)?.let { return it }
+        var retriever: android.media.MediaMetadataRetriever? = null
+        return try {
+            retriever = android.media.MediaMetadataRetriever()
+            retriever.setDataSource(path)
+            val raw = retriever.getFrameAtTime(0,
+                android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                ?: retriever.frameAtTime
+            if (raw == null) null else {
+                val scale = minOf(reqW.toFloat() / raw.width,
+                    reqH.toFloat() / raw.height, 1f)
+                val bmp = if (scale < 1f) android.graphics.Bitmap.createScaledBitmap(
+                    raw, (raw.width * scale).toInt().coerceAtLeast(1),
+                    (raw.height * scale).toInt().coerceAtLeast(1), true) else raw
+                if (bmp !== raw) raw.recycle()
+                if (bmp.byteCount <= 512 * 1024) coverCache.put(key, bmp)
+                bmp
+            }
+        } catch (_: Throwable) { null } finally {
+            try { retriever?.release() } catch (_: Throwable) {}
+        }
+    }
+
+    // 气泡封面：视频/动图/视频消息的 localPath 是视频文件本身，
+    // 拿它当图片解必然失败——旧版 localPath 非空就不再看 thumbPath，
+    // 播放/下载完封面就变灰占位。按类型排候选、逐个试，解出哪个用哪个：
+    // 图片/静态贴纸优先原图，其余优先缩略图，视频最后抽帧兜底。
+    private fun mediaCoverBmp(m: ChatMsg, reqW: Int, reqH: Int): android.graphics.Bitmap? {
+        val candidates = if (m.kind == "photo" ||
+            (m.kind == "sticker" && m.mimeType == "image/webp"))
+            listOf(m.localPath, m.thumbPath)
+        else listOf(m.thumbPath, m.localPath)
+        for (path in candidates.distinct()) {
+            if (path.isEmpty()) continue
+            decodeCover(path, reqW, reqH)?.let { return it }
+        }
+        if (m.kind in setOf("video", "animation", "videonote") ||
+            (m.kind == "document" && m.mimeType.startsWith("video/")))
+            return decodeVideoFrame(m.localPath, reqW, reqH)
+        return null
+    }
+
     private fun color(attr: Int, fallback: Int = Color.BLACK): Int =
         MaterialColors.getColor(this, attr, fallback)
     private val cPrimary get() = color(com.google.android.material.R.attr.colorPrimary)
@@ -1319,6 +1366,10 @@ chatFolders = tg.currentChatFolders()
                         if (completed && path.isNotEmpty()) {
                             file.localPath = path; file.downloading = false
                         }
+                        if (mainVisible && openFolderId == f.msgId) visibleChanged = true
+                    }
+                    if (file.thumbFileId == fileId && completed && path.isNotEmpty()) {
+                        file.thumbPath = path
                         if (mainVisible && openFolderId == f.msgId) visibleChanged = true
                     }
                 }
@@ -3117,7 +3168,22 @@ chatFolders = tg.currentChatFolders()
             )
             layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
         }
-        iconCard.addView(ImageView(this).apply {
+        // 文件夹文件行封面：缩略图优先，图片用本体，视频抽帧兜底；
+        // 播放/下载完不许变灰（同气泡封面同因）
+        if (file.thumbPath.isEmpty() && file.thumbFileId != 0 &&
+            file.thumbFileId != file.fileId) tg.download(file.thumbFileId, 24)
+        val fileCover = listOf(file.thumbPath, file.localPath).distinct()
+            .firstNotNullOfOrNull { path ->
+                if (path.isEmpty()) null else decodeCover(path, 144, 144)
+            } ?: if (file.kind == "video") decodeVideoFrame(file.localPath, 144, 144)
+                 else null
+        if (fileCover != null) {
+            iconCard.addView(ImageView(this).apply {
+                layoutParams = FrameLayout.LayoutParams(-1, -1)
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                setImageBitmap(fileCover)
+            })
+        } else iconCard.addView(ImageView(this).apply {
             layoutParams = FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER)
             setImageResource(when {
                 file.downloading -> R.drawable.ic_pause
@@ -4254,8 +4320,10 @@ chatFolders = tg.currentChatFolders()
                     setColor(cPrimaryContainer)
                 }
             }
-            val path = m.localPath.ifEmpty { m.thumbPath }
-            val bmp = if (path.isNotEmpty()) decodeCover(path, 384, 384) else null
+            // 缩略图还没下到就补下（播放完回来封面能恢复，不等整页重拉）
+            if (m.thumbPath.isEmpty() && m.thumbFileId != 0 &&
+                m.thumbFileId != m.fileId) tg.download(m.thumbFileId, 24)
+            val bmp = mediaCoverBmp(m, 384, 384)
             if (bmp != null) {
                 img.setImageBitmap(bmp)
                 img.clipToOutline = true
@@ -4319,15 +4387,32 @@ chatFolders = tg.currentChatFolders()
                 isClickable = true; isFocusable = true
                 setOnClickListener { onChatMediaTap(m) }
             }
+            // 音频专辑封面/文件缩略图：有就显示封面，没有才用图标；
+            // 同样不能拿音频/文件本体当图片解（下载完封面变灰同因）
+            if (m.thumbPath.isEmpty() && m.thumbFileId != 0 &&
+                m.thumbFileId != m.fileId) tg.download(m.thumbFileId, 24)
+            val coverBmp = mediaCoverBmp(m, 126, 126)
             row.addView(ImageView(this).apply {
-                setImageResource(iconRes)
-                imageTintList = ColorStateList.valueOf(
-                    if (m.outgoing) cOnPrimary else cOnPrimaryContainer)
-                setPadding(dp(9), dp(9), dp(9), dp(9))
-                background = android.graphics.drawable.GradientDrawable().apply {
-                    shape = android.graphics.drawable.GradientDrawable.OVAL
-                    setColor(if (m.outgoing) Color.argb(60, 255, 255, 255)
-                             else cPrimaryContainer)
+                if (coverBmp != null) {
+                    setImageBitmap(coverBmp)
+                    scaleType = ImageView.ScaleType.CENTER_CROP
+                    clipToOutline = true
+                    outlineProvider = object : android.view.ViewOutlineProvider() {
+                        override fun getOutline(view: View, outline: android.graphics.Outline) {
+                            outline.setRoundRect(0, 0, view.width, view.height,
+                                dp(9).toFloat())
+                        }
+                    }
+                } else {
+                    setImageResource(iconRes)
+                    imageTintList = ColorStateList.valueOf(
+                        if (m.outgoing) cOnPrimary else cOnPrimaryContainer)
+                    setPadding(dp(9), dp(9), dp(9), dp(9))
+                    background = android.graphics.drawable.GradientDrawable().apply {
+                        shape = android.graphics.drawable.GradientDrawable.OVAL
+                        setColor(if (m.outgoing) Color.argb(60, 255, 255, 255)
+                                 else cPrimaryContainer)
+                    }
                 }
                 layoutParams = LinearLayout.LayoutParams(dp(42), dp(42))
             })
@@ -4374,8 +4459,9 @@ chatFolders = tg.currentChatFolders()
             }
             "sticker" -> {
                 // 固定尺寸框：没下时 emoji 占位、下完换图，高度不变不跳
-                val path = m.localPath.ifEmpty { m.thumbPath }
-                val bmp = if (path.isNotEmpty()) decodeCover(path, 256, 256) else null
+                if (m.thumbPath.isEmpty() && m.thumbFileId != 0 &&
+                    m.thumbFileId != m.fileId) tg.download(m.thumbFileId, 24)
+                val bmp = mediaCoverBmp(m, 256, 256)
                 val (w, h) = mediaSize(dp(150), dp(150))
                 val frame = FrameLayout(this).apply {
                     layoutParams = LinearLayout.LayoutParams(w, h)

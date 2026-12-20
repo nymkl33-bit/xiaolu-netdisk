@@ -12,7 +12,8 @@ import java.io.File
 data class TgFile(
 val msgId: Long, val chatId: Long, val name: String, val size: Long,
 val duration: Int, val kind: String, val fileId: Int,
-var localPath: String = "", var downloaded: Long = 0, var downloading: Boolean = false
+var localPath: String = "", var downloaded: Long = 0, var downloading: Boolean = false,
+var thumbFileId: Int = 0, var thumbPath: String = ""
 )
 
 data class ContactEntry(
@@ -1885,7 +1886,17 @@ files.sortBy { it.msgId }
 // 保留已下载状态
 val oldById = folder.files.associateBy { it.msgId}
 for (f in files) oldById[f.msgId]?.let {
-f.localPath = it.localPath; f.downloaded = it.downloaded
+if (f.localPath.isEmpty()) f.localPath = it.localPath
+f.downloaded = it.downloaded
+if (f.thumbPath.isEmpty()) f.thumbPath = it.thumbPath
+}
+// 文件行封面缩略图先下（封顶防流量/内存），下完界面按 thumbFileId 刷新
+var thumbBudget = 60
+for (f in files) {
+if (thumbBudget <= 0) break
+if (f.thumbFileId != 0 && f.thumbPath.isEmpty() && f.thumbFileId != f.fileId) {
+download(f.thumbFileId, 8); thumbBudget--
+}
 }
 folder.files = files
 folder.filesLoaded = true
@@ -2505,6 +2516,23 @@ msg.thumbFileId = f.id
 msg.thumbPath = localPathOf(f)
 }
 
+// 缩略图文件（解不了的格式跳过）：文件夹文件行封面用
+private fun thumbFileOf(t: TdApi.Thumbnail?): TdApi.File? {
+if (t == null) return null
+if (t.format is TdApi.ThumbnailFormatTgs || t.format is TdApi.ThumbnailFormatWebm ||
+t.format is TdApi.ThumbnailFormatMpeg4 || t.format is TdApi.ThumbnailFormatGif) return null
+return t.file
+}
+
+// 视频封面：thumbnail 可能是 mpeg4 格式解不了，cover 是正经图片，优先它
+private fun videoCoverFile(c: TdApi.MessageVideo): TdApi.File? {
+val cover = c.cover?.sizes?.let { sizes ->
+(sizes.filter { it.width >= 320 }.minByOrNull { it.width }
+?: sizes.maxByOrNull { it.width })?.photo
+}
+return cover ?: thumbFileOf(c.video?.thumbnail)
+}
+
 // 把各种消息内容解析进 ChatMsg，界面按 kind 显示/播放/下载
 private fun fillContent(msg: ChatMsg, content: TdApi.MessageContent?) {
 msg.text = messagePreview(content)
@@ -2540,7 +2568,10 @@ msg.width = v?.width ?: 0; msg.height = v?.height ?: 0
 msg.fileName = v?.fileName ?: ""
 msg.mimeType = v?.mimeType?.takeIf { it.isNotBlank() } ?: "video/mp4"
 fillFile(msg, v?.video)
-fillThumb(msg, v?.thumbnail)
+videoCoverFile(content)?.let { f ->
+msg.thumbFileId = f.id
+msg.thumbPath = localPathOf(f)
+} ?: fillThumb(msg, v?.thumbnail)
 }
 is TdApi.MessageAnimation -> {
 msg.kind = "animation"
@@ -2926,7 +2957,9 @@ m.id, m.chatId,
 v.fileName?.takeIf { it.isNotBlank()}?: "视频 ${m.id}",
 v.video?.size?: v.video?.expectedSize?: 0,
 v.duration, "video", v.video?.id?: 0,
-localPathOf(v.video), v.video?.local?.downloadedSize?: 0
+localPathOf(v.video), v.video?.local?.downloadedSize?: 0,
+thumbFileId = videoCoverFile(c)?.id ?: 0,
+thumbPath = localPathOf(videoCoverFile(c))
 )
 }
 is TdApi.MessageDocument -> {
@@ -2936,7 +2969,9 @@ m.id, m.chatId,
 d.fileName?.takeIf { it.isNotBlank()}?: "文件 ${m.id}",
 d.document?.size?: d.document?.expectedSize?: 0,
 0, "file", d.document?.id?: 0,
-localPathOf(d.document), d.document?.local?.downloadedSize?: 0
+localPathOf(d.document), d.document?.local?.downloadedSize?: 0,
+thumbFileId = thumbFileOf(d.thumbnail)?.id ?: 0,
+thumbPath = localPathOf(thumbFileOf(d.thumbnail))
 )
 }
 is TdApi.MessageAnimation -> {
@@ -2946,7 +2981,9 @@ m.id, m.chatId,
 a.fileName?.takeIf { it.isNotBlank()}?: "动图 ${m.id}",
 a.animation?.size?: a.animation?.expectedSize?: 0,
 a.duration, "video", a.animation?.id?: 0,
-localPathOf(a.animation), a.animation?.local?.downloadedSize?: 0
+localPathOf(a.animation), a.animation?.local?.downloadedSize?: 0,
+thumbFileId = thumbFileOf(a.thumbnail)?.id ?: 0,
+thumbPath = localPathOf(thumbFileOf(a.thumbnail))
 )
 }
 is TdApi.MessageAudio -> {
@@ -2958,7 +2995,9 @@ a.fileName?.takeIf { it.isNotBlank()}
 .joinToString(" - ").ifBlank { "音频 ${m.id}"},
 a.audio?.size?: a.audio?.expectedSize?: 0,
 a.duration, "audio", a.audio?.id?: 0,
-localPathOf(a.audio), a.audio?.local?.downloadedSize?: 0
+localPathOf(a.audio), a.audio?.local?.downloadedSize?: 0,
+thumbFileId = thumbFileOf(a.albumCoverThumbnail)?.id ?: 0,
+thumbPath = localPathOf(thumbFileOf(a.albumCoverThumbnail))
 )
 }
 is TdApi.MessageVoiceNote -> {
@@ -2976,7 +3015,9 @@ TgFile(
 m.id, m.chatId, "视频消息",
 v.video?.size?: v.video?.expectedSize?: 0,
 v.duration, "video", v.video?.id?: 0,
-localPathOf(v.video), v.video?.local?.downloadedSize?: 0
+localPathOf(v.video), v.video?.local?.downloadedSize?: 0,
+thumbFileId = thumbFileOf(v.thumbnail)?.id ?: 0,
+thumbPath = localPathOf(thumbFileOf(v.thumbnail))
 )
 }
 is TdApi.MessagePhoto -> {

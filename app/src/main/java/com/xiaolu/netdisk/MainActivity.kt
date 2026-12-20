@@ -74,6 +74,13 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
     private var threadAtBottom = true
     private var threadScrollBottom = false
     private var threadPendingNew = 0
+    // 进评论区那一刻频道页的精确位置（顶部可见消息 id + 距视口顶偏移，
+    // 或当时在底部）：返回时按它恢复。旧版只靠 saveChatScroll 存锚点，
+    // 返回 render 时切页逻辑先把聊天页 scrollTo(0,0)、又没把锚点设回
+    // chatHoldAnchor，renderChatHistory 无锚可恢复，就停在第一条消息。
+    private var threadReturnChatId: Long? = null
+    private var threadReturnAnchor: ChatAnchor? = null
+    private var threadReturnAtBottom = false
     private var swipeThreadBack = false
     private var swipeChatBack = false
     private var snapshotView: ImageView? = null
@@ -299,7 +306,11 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
         val tab: Int, val contactsSection: String?, val showFolders: Boolean,
         val openFolderId: Long?, val filterTag: String?, val searchQuery: String,
         val chatId: Long?, val chatName: String,
-        val threadRoot: ChatMsg?
+        val threadRoot: ChatMsg?,
+        // 出发地会话的精确锚点：链接跳走再返回，停回出发时那条消息，
+        // 不靠可能已被新消息/别的会话覆盖的持久化锚点猜。
+        val chatAnchorMsgId: Long = 0, val chatAnchorOffset: Int = 0,
+        val chatAtBottom: Boolean = false
     )
     private val navStack = mutableListOf<NavPlace>()
     private var suppressNavPush = 0
@@ -1840,18 +1851,40 @@ chatFolders = tg.currentChatFolders()
         openChatId != null || contactsSection != null || openFolderId != null ||
             showFolders || searchOpen()
 
-    private fun captureNavPlace(): NavPlace = NavPlace(
-        tab, contactsSection, showFolders, openFolderId, filterTag,
-        if (searchOpen()) searchQuery else "",
-        openChatId, openChatName,
-        if (openThreadMsgId != null) threadRootMsg else null
-    )
+    private fun captureNavPlace(): NavPlace {
+        // 在评论区里跳走：出发地位置是进评论前频道页的位置，
+        // 不是评论页自己的滚动位置。
+        val inThread = openThreadMsgId != null
+        val anchor = when {
+            openChatId == null -> null
+            inThread && threadReturnChatId == openChatId -> threadReturnAnchor
+            chatHoldAnchor != null -> chatHoldAnchor
+            else -> currentChatAnchor(openChatId!!) ?: chatAnchorOf(openChatId!!)
+        }
+        return NavPlace(
+            tab, contactsSection, showFolders, openFolderId, filterTag,
+            if (searchOpen()) searchQuery else "",
+            openChatId, openChatName,
+            if (inThread) threadRootMsg else null,
+            anchor?.msgId ?: 0, anchor?.offset ?: 0,
+            if (inThread) threadReturnAtBottom
+            else chatHoldBottom || chatAtBottom
+        )
+    }
 
     private fun pushNavPlace() {
         if (suppressNavPush > 0) return
         val place = captureNavPlace()
-        // 同一出发地重复压栈（连点链接）只留一份
-        if (navStack.lastOrNull() == place) return
+        // 同一出发地重复压栈（连点链接）只留一份；锚点不同不算新出发地，
+        // 但用最新锚点覆盖，返回停得更准
+        val last = navStack.lastOrNull()
+        if (last != null && last.copy(
+                chatAnchorMsgId = place.chatAnchorMsgId,
+                chatAnchorOffset = place.chatAnchorOffset,
+                chatAtBottom = place.chatAtBottom) == place) {
+            navStack[navStack.size - 1] = place
+            return
+        }
         navStack.add(place)
         while (navStack.size > 20) navStack.removeAt(0)
     }
@@ -1870,7 +1903,14 @@ chatFolders = tg.currentChatFolders()
             openFolderId = place.openFolderId
             filterTag = place.filterTag
             if (place.chatId != null) {
-                enterChat(place.chatId, place.chatName)
+                val anchor = if (place.chatAnchorMsgId != 0L)
+                    ChatAnchor(place.chatAnchorMsgId, place.chatAnchorOffset)
+                else null
+                // 先落持久化：推挤中 enterChat 被排队时也能拿到同一锚点
+                if (anchor != null) persistChatAnchor(place.chatId, anchor)
+                enterChat(place.chatId, place.chatName,
+                    restoreAnchor = anchor,
+                    restoreAtBottom = place.chatAtBottom)
                 val root = place.threadRoot
                 if (root != null) {
                     ui.postDelayed({
@@ -2597,7 +2637,13 @@ chatFolders = tg.currentChatFolders()
             if (::pageScroll.isInitialized) {
                 // scrollTo 会终止正在进行的平滑滚动/惯性滚动（旧页的动画
                 // 不许继续滚新页）；进聊天页先回到顶部等锚点落位。
-                if (newPageKey.startsWith("chat:")) pageScroll.scrollTo(0, 0)
+                // 评论区返回同一会话：聊天页视图树在评论底下原样保留，
+                // scrollY 就是进评论前的位置，不许清零（清了又无锚恢复
+                // 就停在第一条）；scrollTo 当前值同样终止惯性滚动，
+                // 随后 renderChatHistory 按返回锚点精确落位。
+                val fromThread = displayedPageKey?.startsWith("thread:") == true
+                if (newPageKey.startsWith("chat:") && !fromThread)
+                    pageScroll.scrollTo(0, 0)
                 else pageScroll.scrollTo(pageScroll.scrollX, pageScroll.scrollY)
             }
         }
@@ -3684,7 +3730,10 @@ chatFolders = tg.currentChatFolders()
     // 进单聊天页：有缓存直接渲染缓存并锚住上次位置；没缓存锚住底部。
     // 锚点在点开这一刻就定好，首帧就停在该停的地方，不先露列表的
     // scrollY 或最新一条、等历史批次到了再滚一下跳到锚点。
-    private fun enterChat(chatId: Long, name: String, focusMsgId: Long = 0) {
+    private fun enterChat(
+        chatId: Long, name: String, focusMsgId: Long = 0,
+        restoreAnchor: ChatAnchor? = null, restoreAtBottom: Boolean? = null
+    ) {
         if (pushAnimating) {
             pendingEnterChat = Triple(chatId, name, focusMsgId); return
         }
@@ -3709,10 +3758,14 @@ chatFolders = tg.currentChatFolders()
         prevFirstMsgId = cached.firstOrNull()?.id ?: 0L
         pendingPrependAdjust = false; historyLoadedForChatId = null
         chatHistoryLoading = true
-        chatHoldAnchor = if (focusMsgId > 0) ChatAnchor(focusMsgId, 0)
-            else chatAnchorOf(chatId)
-        chatHoldBottom = chatHoldAnchor == null
-        chatAtBottom = chatHoldBottom
+        chatHoldAnchor = when {
+            focusMsgId > 0 -> ChatAnchor(focusMsgId, 0)
+            restoreAnchor != null -> restoreAnchor
+            else -> chatAnchorOf(chatId)
+        }
+        chatHoldBottom = chatHoldAnchor == null && restoreAtBottom != false
+        chatAtBottom = chatHoldBottom ||
+            (restoreAnchor != null && restoreAtBottom == true)
         scrollChatBottom = false
         if (::chatTitle.isInitialized) {
             setTitleText(chatTitle, openChatName)
@@ -3799,6 +3852,12 @@ chatFolders = tg.currentChatFolders()
     private fun enterComments(m: ChatMsg) {
         val chatId = openChatId ?: return
         if (pushAnimating || openThreadMsgId != null) return
+        // 先记精确返回位置再存/切页：锚定期用将要落到的锚点，
+        // 平时用此刻顶部可见消息（原帖在视口里的相对位置原样保留）
+        threadReturnChatId = chatId
+        threadReturnAnchor = chatHoldAnchor ?: currentChatAnchor(chatId)
+            ?: chatAnchorOf(chatId)
+        threadReturnAtBottom = chatHoldBottom || chatAtBottom
         saveChatScroll()
         openThreadChatId = chatId
         openThreadMsgId = m.id
@@ -3879,12 +3938,38 @@ chatFolders = tg.currentChatFolders()
 
     private fun finishExitThread() {
         tg.closeComments()
+        val returnChatId = threadReturnChatId
+        val returnAnchor = threadReturnAnchor
+        val returnAtBottom = threadReturnAtBottom
+        threadReturnChatId = null
+        threadReturnAnchor = null
+        threadReturnAtBottom = false
         openThreadChatId = null
         openThreadMsgId = null
         threadRootMsg = null
         threadMsgs = emptyList()
         threadLoading = false
         threadPendingNew = 0
+        // 还停在原会话就把进评论前的位置设回锚点，render 按它落位；
+        // 锚点消息已被新批次挤出加载范围时退回持久化锚点/底部，
+        // 绝不留无锚状态停在第一条。评论期间历史批次只更新缓存、
+        // 没更新 chatHistoryLoading，这里按已有消息解除陈旧加载态，
+        // 否则锚点不在消息里时整页空白等不到下一批。
+        if (openChatId != null && openChatId == returnChatId) {
+            val inMsgs = { a: ChatAnchor? ->
+                a != null && (chatMsgs.isEmpty() ||
+                    chatMsgs.any { it.id == a.msgId })
+            }
+            chatHoldAnchor = when {
+                inMsgs(returnAnchor) -> returnAnchor
+                else -> chatAnchorOf(openChatId!!)
+                    .takeIf { inMsgs(it) }
+            }
+            chatHoldBottom = chatHoldAnchor == null && returnAtBottom
+            chatAtBottom = returnAtBottom
+            scrollChatBottom = false
+            if (chatMsgs.isNotEmpty()) chatHistoryLoading = false
+        }
         if (::threadRoot.isInitialized) {
             threadRoot.visibility = View.GONE
             threadRoot.translationX = 0f
@@ -3893,8 +3978,8 @@ chatFolders = tg.currentChatFolders()
             chatRoot.visibility = View.VISIBLE
             chatRoot.translationX = 0f
         }
-        // 回到频道消息：停在进去前的位置（聊天页视图没被动过，
-        // renderChatHistory 按锚点/底部状态恢复，不滚到别处）
+        // 回到频道消息：停在进去前的位置（上面已设回返回锚点，
+        // renderChatHistory 按锚点/底部状态精确恢复，不滚到别处）
         render()
     }
 

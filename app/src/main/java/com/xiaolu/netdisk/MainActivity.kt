@@ -74,6 +74,10 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
     private var threadAtBottom = true
     private var threadScrollBottom = false
     private var threadPendingNew = 0
+    // 评论区新消息分割线：看旧评论时新评论的第一条 id；箭头先定位它、再到底部。
+    // 分割线在本页停留期间保留（滚到底只清角标/标记已消费），离开评论区清掉。
+    private var threadNewDividerMsgId = 0L
+    private var threadDividerConsumed = false
     // 进评论区那一刻频道页的精确位置（顶部可见消息 id + 距视口顶偏移，
     // 或当时在底部）：返回时按它恢复。旧版只靠 saveChatScroll 存锚点，
     // 返回 render 时切页逻辑先把聊天页 scrollTo(0,0)、又没把锚点设回
@@ -179,6 +183,17 @@ class MainActivity : AppCompatActivity(), TgClient.Callback {
     private val chatLastSeenMsgId = mutableMapOf<Long, Long>()
     private var chatAtBottom = true
     private var pendingNewMsgs = 0
+    // 新消息分割线：第一条未读/新消息的 id（chatNewDividerChatId 标明属于哪个会话，
+    // 切会话不串）。进会话时按 TG 未读位置或本地上次看到的位置定；看旧消息时
+    // 新消息进来也定。分割线在本次停留期间保留，滚到底清角标并标记已消费，
+    // 之后箭头直达底部；离开会话时若还没看到底部，位置靠持久化 lastSeen 下次恢复。
+    private var chatNewDividerMsgId = 0L
+    private var chatNewDividerChatId: Long? = null
+    private var chatDividerConsumed = false
+    // 进会话那一刻捕获的 TG 未读（openChatHistory 会立即标已读，必须先捕获）
+    private var chatEntryUnreadCount = 0
+    private var chatEntryLastReadId = 0L
+    private var chatEntryReadKnown = false
     private var prevChatMsgCount = 0
     // 历史分页前插旧消息时区分前插/尾部新消息，并补偿滚动位置不跳
     private var prevFirstMsgId = 0L
@@ -636,15 +651,38 @@ chatFolders = tg.currentChatFolders()
                 }
                 setOnClickListener {
                     val cid = openChatId ?: return@setOnClickListener
-                    pendingNewMsgs = 0
-                    chatAtBottom = true
+                    if (displayedPageKey != "chat:$cid") return@setOnClickListener
                     chatHoldAnchor = null; chatHoldBottom = false
+                    val dividerTop = if (!chatDividerConsumed &&
+                        chatNewDividerChatId == cid && chatNewDividerMsgId > 0)
+                        newDividerTop(chatContent) else null
+                    // 第一下：还在分割线上面就先定位到新消息分割线；
+                    // 已到/过了分割线（或没有分割线、已消费）再点才到底部。
+                    if (dividerTop != null &&
+                        chatPageScroll.scrollY < dividerTop - dp(80)) {
+                        val gen = scrollGen
+                        chatPageScroll.post {
+                            if (gen != scrollGen || openChatId != cid ||
+                                displayedPageKey != "chat:$cid") return@post
+                            val top = newDividerTop(chatContent) ?: return@post
+                            chatPageScroll.smoothScrollTo(
+                                0, maxOf(0, top - dp(12)))
+                        }
+                        updateJumpLatestBtn()
+                        return@setOnClickListener
+                    }
+                    pendingNewMsgs = 0
+                    markChatDividerConsumed()
+                    chatAtBottom = true
                     val gen = scrollGen
                     pageScroll.post {
                         // 已离开这个会话就作废，别把上一级列表平滑滚到底
                         if (gen != scrollGen || displayedPageKey != "chat:$cid" ||
                             openChatId != cid) return@post
                         pageScroll.smoothScrollTo(0, content.height)
+                        chatMsgs.maxOfOrNull { it.id }?.let {
+                            persistChatLastSeen(cid, it)
+                        }
                     }
                     updateJumpLatestBtn()
                 }
@@ -665,8 +703,11 @@ chatFolders = tg.currentChatFolders()
                 }
                 if (chatAtBottom && !chatHistoryLoading) {
                     if (pendingNewMsgs != 0) pendingNewMsgs = 0
+                    // 真正滚到底才算看完新消息：分割线保留显示，
+                    // 但箭头之后直达底部，不再先跳分割线
+                    if (chatNewDividerChatId == cid) markChatDividerConsumed()
                     chatMsgs.maxOfOrNull { it.id }?.let { lastId ->
-                        chatLastSeenMsgId[cid] = lastId
+                        persistChatLastSeen(cid, lastId)
                     }
                 }
                 // 用户自己滚动时实时更新记住的锚点（内存），离开时再持久化；
@@ -924,10 +965,23 @@ chatFolders = tg.currentChatFolders()
                     gravity = Gravity.BOTTOM or Gravity.START
                 }
                 setOnClickListener {
+                    if (openThreadMsgId == null) return@setOnClickListener
+                    val dividerTop = if (!threadDividerConsumed &&
+                        threadNewDividerMsgId > 0)
+                        newDividerTop(threadContent) else null
+                    // 同聊天页：第一下先定位新评论分割线，再点到底部
+                    if (dividerTop != null &&
+                        threadScroll.scrollY < dividerTop - dp(80)) {
+                        threadScroll.smoothScrollTo(
+                            0, maxOf(0, dividerTop - dp(12)))
+                        updateThreadJumpBtn()
+                        return@setOnClickListener
+                    }
                     threadPendingNew = 0
+                    threadDividerConsumed = true
                     threadAtBottom = true
-                    threadScrollBottom = true
-                    render()
+                    threadScroll.smoothScrollTo(0, threadContent.height)
+                    updateThreadJumpBtn()
                 }
             })
             addView(threadJumpBadge)
@@ -939,7 +993,10 @@ chatFolders = tg.currentChatFolders()
                 displayedPageKey?.startsWith("thread:") == true) {
                 val maxY = maxOf(0, threadContent.height - threadScroll.height)
                 threadAtBottom = scrollY >= maxY - dp(48)
-                if (threadAtBottom) threadPendingNew = 0
+                if (threadAtBottom) {
+                    threadPendingNew = 0
+                    threadDividerConsumed = true
+                }
                 updateThreadJumpBtn()
             }
         }
@@ -1191,6 +1248,7 @@ chatFolders = tg.currentChatFolders()
                 // 别把评论页的滚动/角标状态带乱
                 chatMsgs = msgs
                 chatMsgCache[chatId] = msgs
+                resolveChatDivider(chatId, msgs, loadComplete)
                 return@post
             }
             val initial = historyLoadedForChatId != chatId
@@ -1213,11 +1271,6 @@ chatFolders = tg.currentChatFolders()
                 }
             }
             chatHistoryLoading = !loadComplete
-            if (chatHoldAnchor != null) {
-                val lastSeen = chatLastSeenMsgId[chatId] ?: 0L
-                pendingNewMsgs = if (lastSeen > 0)
-                    msgs.count { it.id > lastSeen && !it.outgoing } else 0
-            }
             if (!initial && chatHoldAnchor == null && !chatHoldBottom) {
                 // 没锚定时（加载完成后，或用户碰屏幕接管了滚动）的新消息/编辑：
                 // 历史分页是往前面插旧消息，不是尾部
@@ -1237,8 +1290,20 @@ chatFolders = tg.currentChatFolders()
                         // 在底部（或自己发的）才跟到最新
                         scrollChatBottom = true
                         pendingNewMsgs = 0
+                        markChatDividerConsumed()
                     } else {
-                        // 正在看旧消息：不打扰，角标计数，点下箭头再拉最新
+                        // 正在看旧消息：不打扰，角标计数，分割线定在
+                        // 第一批新消息的第一条，箭头先定位它、再到底部
+                        val firstNew = newOnes.firstOrNull { !it.outgoing }
+                        if (firstNew != null &&
+                            !(chatNewDividerChatId == chatId &&
+                                chatNewDividerMsgId > 0 &&
+                                !chatDividerConsumed)) {
+                            chatNewDividerChatId = chatId
+                            chatNewDividerMsgId = firstNew.id
+                            storeChatDivider(chatId, firstNew.id)
+                            chatDividerConsumed = false
+                        }
                         pendingNewMsgs += newOnes.count { !it.outgoing }
                     }
                 }
@@ -1247,6 +1312,7 @@ chatFolders = tg.currentChatFolders()
             prevFirstMsgId = msgs.firstOrNull()?.id ?: 0L
             chatMsgs = msgs
             chatMsgCache[chatId] = msgs
+            resolveChatDivider(chatId, msgs, loadComplete)
             while (chatMsgCache.size > 8) {
                 chatMsgCache.remove(chatMsgCache.keys.first())
             }
@@ -1285,8 +1351,17 @@ chatFolders = tg.currentChatFolders()
                 if (threadAtBottom || newOnes.any { it.outgoing }) {
                     threadScrollBottom = true
                     threadPendingNew = 0
+                    threadDividerConsumed = true
                 } else {
-                    // 正在看旧评论：不打扰，角标计数，点下箭头再拉最新
+                    // 正在看旧评论：不打扰，角标计数，分割线定在第一条
+                    // 新评论，箭头先定位它、再到底部
+                    val firstNew = newOnes.firstOrNull { !it.outgoing }
+                    if (firstNew != null &&
+                        !(threadNewDividerMsgId > 0 &&
+                            !threadDividerConsumed)) {
+                        threadNewDividerMsgId = firstNew.id
+                        threadDividerConsumed = false
+                    }
                     threadPendingNew += newOnes.count { !it.outgoing }
                 }
             }
@@ -2834,6 +2909,131 @@ chatFolders = tg.currentChatFolders()
         }
     }
 
+
+    // ---- 新消息分割线 ----
+    // 上次真正看到底部的最后一条消息 id，持久化：离开时没看完的新消息，
+    // 下次进会话分割线还停在同一处；滚到底才推进。
+    private fun chatLastSeenOf(chatId: Long): Long {
+        chatLastSeenMsgId[chatId]?.let { return it }
+        val v = getSharedPreferences("chat_last_seen", MODE_PRIVATE)
+            .getLong(chatId.toString(), 0L)
+        if (v > 0) chatLastSeenMsgId[chatId] = v
+        return v
+    }
+
+    private fun persistChatLastSeen(chatId: Long, msgId: Long) {
+        if (msgId <= chatLastSeenOf(chatId)) return
+        chatLastSeenMsgId[chatId] = msgId
+        getSharedPreferences("chat_last_seen", MODE_PRIVATE).edit()
+            .putLong(chatId.toString(), msgId).apply()
+    }
+
+    // 分割线位置持久化：进会话会立即标 TG 已读，退出没看完再进来时
+    // TG 未读已是 0，靠这里把线恢复到同一条；真正滚到底才清掉。
+    private fun storedChatDivider(chatId: Long): Long =
+        getSharedPreferences("chat_new_divider", MODE_PRIVATE)
+            .getLong(chatId.toString(), 0L)
+
+    private fun storeChatDivider(chatId: Long, msgId: Long) {
+        getSharedPreferences("chat_new_divider", MODE_PRIVATE).edit()
+            .putLong(chatId.toString(), msgId).apply()
+    }
+
+    private fun markChatDividerConsumed() {
+        chatDividerConsumed = true
+        chatNewDividerChatId?.let { cid ->
+            getSharedPreferences("chat_new_divider", MODE_PRIVATE).edit()
+                .remove(cid.toString()).apply()
+        }
+    }
+
+    // 按进会话时捕获的未读状态 + 当前消息列表定分割线（只在还没定时定，
+    // 定了不随新批次乱移）。TG 未读优先：官方端已读过的不会再画线；
+    // TG 没未读但本地上次没看完（本 App 里标已读不等于真看完）仍画线，
+    // 除非 TG 已读位置已经越过本地位置（在别处看完了）。
+    private fun resolveChatDivider(
+        chatId: Long, msgs: List<ChatMsg>, loadComplete: Boolean = true
+    ) {
+        if (msgs.isEmpty()) return
+        val existing = if (chatNewDividerChatId == chatId)
+            chatNewDividerMsgId else 0L
+        // 已定且历史拉完了不再动；加载期旧批次前插可能露出更早的未读，
+        // 分割线要跟着往上移到真正的第一条新消息
+        if (existing > 0 && loadComplete) return
+        val lastSeen = chatLastSeenOf(chatId)
+        val stored = storedChatDivider(chatId)
+        val boundary = when {
+            chatEntryReadKnown && chatEntryUnreadCount > 0 ->
+                // 未读的起点：TG 已读位置与本地已看位置取更靠后的；
+                // 已读位置未知时按未读数从尾部倒数第一条未读
+                if (chatEntryLastReadId > 0)
+                    maxOf(chatEntryLastReadId, lastSeen)
+                else if (!loadComplete) return
+                else msgs.filter { !it.outgoing }
+                    .takeLast(chatEntryUnreadCount).firstOrNull()
+                    ?.let { it.id - 1 } ?: return
+            // 上次没看完就离开：TG 已被标已读，靠持久化分割线恢复同一处
+            stored > lastSeen -> stored - 1
+            lastSeen > 0 -> lastSeen
+            else -> return
+        }
+        val firstNew = msgs.firstOrNull { it.id > boundary && !it.outgoing }
+            ?: return
+        if (existing > 0 && firstNew.id >= existing) {
+            // 加载期批次没露出更早未读：只刷新计数，线不动
+            if (!chatAtBottom || chatHoldAnchor != null) {
+                pendingNewMsgs = maxOf(pendingNewMsgs,
+                    msgs.count { it.id > boundary && !it.outgoing },
+                    if (chatEntryReadKnown) chatEntryUnreadCount else 0)
+            }
+            return
+        }
+        // 全部已加载消息都是新的且前面还有没加载的未读：线画在第一条上方，
+        // 箭头定位到它，计数按 TG 未读数（角标不低报）
+        chatNewDividerChatId = chatId
+        chatNewDividerMsgId = firstNew.id
+        storeChatDivider(chatId, firstNew.id)
+        if (existing == 0L) chatDividerConsumed = false
+        if (!chatAtBottom || chatHoldAnchor != null) {
+            pendingNewMsgs = maxOf(
+                msgs.count { it.id > boundary && !it.outgoing },
+                if (chatEntryReadKnown) chatEntryUnreadCount else 0)
+        }
+    }
+
+    // 分割线行：左右细线 + 中间「新消息」小字，tag 供箭头定位找 top
+    private fun newMessageDivider(label: String): View =
+        LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            tag = "new-divider"
+            setPadding(dp(16), dp(10), dp(16), dp(6))
+            layoutParams = LinearLayout.LayoutParams(-1, -2)
+            fun line() = View(this@MainActivity).apply {
+                setBackgroundColor(cError)
+                alpha = 0.55f
+                layoutParams = LinearLayout.LayoutParams(
+                    0, maxOf(1, dp(1)), 1f)
+            }
+            addView(line())
+            addView(TextView(this@MainActivity).apply {
+                text = label
+                textSize = 12f
+                setTextColor(cError)
+                setPadding(dp(10), 0, dp(10), 0)
+                layoutParams = LinearLayout.LayoutParams(-2, -2)
+            })
+            addView(line())
+        }
+
+    private fun newDividerTop(container: LinearLayout): Int? {
+        for (i in 0 until container.childCount) {
+            val child = container.getChildAt(i)
+            if (child.tag == "new-divider") return child.top
+        }
+        return null
+    }
+
     // 记住的锚点：内存优先，没有再读持久化（重启 App 也停在上次的位置）
     private fun chatAnchorOf(chatId: Long): ChatAnchor? {
         chatAnchors[chatId]?.let { return it }
@@ -2882,7 +3082,7 @@ chatFolders = tg.currentChatFolders()
             currentChatAnchor(id)?.let { persistChatAnchor(id, it) }
         }
         if (chatAtBottom && !chatHistoryLoading) {
-            chatMsgs.maxOfOrNull { it.id }?.let { chatLastSeenMsgId[id] = it }
+            chatMsgs.maxOfOrNull { it.id }?.let { persistChatLastSeen(id, it) }
         }
     }
 
@@ -3809,6 +4009,17 @@ chatFolders = tg.currentChatFolders()
         // 返回刷新时按锚点恢复）；聊天单独页整页推入，
         // 主页面不重建、不因输入框/导航高度差重新布局。
         currentPageKey?.let { savePageScroll(it) }
+        if (openChatId != chatId) {
+            // 换会话：先捕获 TG 未读状态再进（拉历史会立即标已读），
+            // 分割线按这个会话重新定，不串上一个会话的
+            val rs = tg.readStateOf(chatId)
+            chatEntryReadKnown = rs != null
+            chatEntryUnreadCount = rs?.first ?: 0
+            chatEntryLastReadId = rs?.second ?: 0L
+            chatNewDividerMsgId = 0L
+            chatNewDividerChatId = null
+            chatDividerConsumed = false
+        }
         openChatId = chatId
         if (previewJoinChatId != chatId) {
             previewJoinChatId = null
@@ -3833,6 +4044,7 @@ chatFolders = tg.currentChatFolders()
         chatAtBottom = chatHoldBottom ||
             (restoreAnchor != null && restoreAtBottom == true)
         scrollChatBottom = false
+        if (cached.isNotEmpty()) resolveChatDivider(chatId, cached, false)
         if (::chatTitle.isInitialized) {
             setTitleText(chatTitle, openChatName)
         }
@@ -3933,6 +4145,8 @@ chatFolders = tg.currentChatFolders()
         threadAtBottom = true
         threadScrollBottom = true
         threadPendingNew = 0
+        threadNewDividerMsgId = 0L
+        threadDividerConsumed = false
         if (::threadTitle.isInitialized) setTitleText(threadTitle, "评论")
         if (::threadInputEdit.isInitialized) threadInputEdit.setText("")
         // 同 enterChat：先停右外侧再露面。旧版评论页先整页盖住频道页
@@ -4016,6 +4230,8 @@ chatFolders = tg.currentChatFolders()
         threadMsgs = emptyList()
         threadLoading = false
         threadPendingNew = 0
+        threadNewDividerMsgId = 0L
+        threadDividerConsumed = false
         // 还停在原会话就把进评论前的位置设回锚点，render 按它落位；
         // 锚点消息已被新批次挤出加载范围时退回持久化锚点/底部，
         // 绝不留无锚状态停在第一条。评论期间历史批次只更新缓存、
@@ -4085,7 +4301,11 @@ chatFolders = tg.currentChatFolders()
                     "暂无评论\n在下面输入框发第一条吧"))
             }
         } else {
-            for (m in threadMsgs) addMessageRow(m, true, fmt)
+            for (m in threadMsgs) {
+                if (m.id == threadNewDividerMsgId)
+                    content.addView(newMessageDivider("新评论"))
+                addMessageRow(m, true, fmt)
+            }
         }
         if (threadScrollBottom) {
             threadScrollBottom = false
@@ -4097,6 +4317,7 @@ chatFolders = tg.currentChatFolders()
                     pageScroll.fullScroll(View.FOCUS_DOWN)
                     threadAtBottom = true
                     threadPendingNew = 0
+                    threadDividerConsumed = true
                     updateThreadJumpBtn()
                 }
             }
@@ -4127,7 +4348,12 @@ chatFolders = tg.currentChatFolders()
             return
         }
         val fmt = java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.CHINA)
-        for (m in chatMsgs) addMessageRow(m, false, fmt)
+        resolveChatDivider(chatId, chatMsgs, !chatHistoryLoading)
+        for (m in chatMsgs) {
+            if (chatNewDividerChatId == chatId && m.id == chatNewDividerMsgId)
+                content.addView(newMessageDivider("新消息"))
+            addMessageRow(m, false, fmt)
+        }
         // 所有延迟滚动都带页面代次校验：执行时若已离开这个会话，
         // 直接作废，绝不滚到上一级列表上、污染它的位置。
         val gen = scrollGen
@@ -4155,8 +4381,9 @@ chatFolders = tg.currentChatFolders()
                     pageScroll.fullScroll(View.FOCUS_DOWN)
                     chatAtBottom = true
                     pendingNewMsgs = 0
+                    markChatDividerConsumed()
                     chatMsgs.maxOfOrNull { it.id }?.let { lastId ->
-                        chatLastSeenMsgId[chatId] = lastId
+                        persistChatLastSeen(chatId, lastId)
                     }
                     updateJumpLatestBtn()
                 }
@@ -4186,8 +4413,9 @@ chatFolders = tg.currentChatFolders()
                         chatAtBottom = pageScroll.scrollY >= maxY - dp(48)
                         if (chatAtBottom) {
                             pendingNewMsgs = 0
+                            markChatDividerConsumed()
                             chatMsgs.maxOfOrNull { it.id }?.let { lastId ->
-                                chatLastSeenMsgId[chatId] = lastId
+                                persistChatLastSeen(chatId, lastId)
                             }
                         }
                         if (row != null) {
@@ -4206,8 +4434,9 @@ chatFolders = tg.currentChatFolders()
                     pageScroll.fullScroll(View.FOCUS_DOWN)
                     chatAtBottom = true
                     pendingNewMsgs = 0
+                    markChatDividerConsumed()
                     chatMsgs.maxOfOrNull { it.id }?.let { lastId ->
-                        chatLastSeenMsgId[chatId] = lastId
+                        persistChatLastSeen(chatId, lastId)
                     }
                     if (!loading) {
                         chatHoldBottom = false

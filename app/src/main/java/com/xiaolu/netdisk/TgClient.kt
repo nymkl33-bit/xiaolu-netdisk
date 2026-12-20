@@ -38,7 +38,9 @@ var pinned: Boolean = false,
 var joined: Boolean = true,
 var isBot: Boolean = false,
 // 自建：群组/频道我是创建者，Bot 是我能编辑的（自己建的）
-var isMine: Boolean = false
+var isMine: Boolean = false,
+// TG 已读位置：进会话标已读前捕获，据此画新消息分割线
+var lastReadInboxMsgId: Long = 0
 )
 
 // TG 聊天文件夹（联系人页中间那段）
@@ -378,6 +380,11 @@ val e = entryOf(chatId) ?: return true
 return e.scopeKind != "channel" || e.canPost
 }
 
+// 进会话这一刻的未读数+已读位置（openChatHistory 会立即标已读，
+// 界面必须在那之前捕获，才能定位第一条新消息画分割线）
+fun readStateOf(chatId: Long): Pair<Int, Long>? =
+entryOf(chatId)?.let { it.unreadCount to it.lastReadInboxMsgId }
+
 // ---- 静音判定：单聊单独设置优先，否则看分类（私聊/群组/频道）默认 ----
 @Volatile private var scopeMutePrivate = 0
 @Volatile private var scopeMuteGroup = 0
@@ -657,6 +664,8 @@ cb.onChatUpdated(e.chatId)
 is TdApi.UpdateChatReadInbox -> {
 entryOf(obj.chatId)?.let {
 val local = locallyReadUpTo[obj.chatId] ?: 0L
+if (obj.lastReadInboxMessageId > it.lastReadInboxMsgId)
+it.lastReadInboxMsgId = obj.lastReadInboxMessageId
 if (obj.lastReadInboxMessageId >= local) {
 it.unreadCount = obj.unreadCount
 if (obj.unreadCount == 0 && obj.lastReadInboxMessageId > local)
@@ -1192,6 +1201,8 @@ it.list is TdApi.ChatListMain && it.isPinned && it.order != 0L
 } ?: false
 e.lastOutgoing = chat.lastMessage?.isOutgoing ?: false
 e.lastMsgId = chat.lastMessage?.id ?: 0
+e.lastReadInboxMsgId = maxOf(chat.lastReadInboxMessageId,
+locallyReadUpTo[chat.id] ?: 0L)
 if (e.lastMsgId > 0 &&
 (locallyReadUpTo[chat.id] ?: 0L) >= e.lastMsgId) e.unreadCount = 0
 if (chat.id == openHistoryChatId) e.unreadCount = 0
@@ -1263,6 +1274,7 @@ e.muteUseDefault = chat.notificationSettings?.useDefaultMuteFor ?: true
 e.muteFor = chat.notificationSettings?.muteFor ?: 0
 e.muted = computeMuted(e)
 e.lastMsgId = chat.lastMessage?.id ?: 0
+e.lastReadInboxMsgId = chat.lastReadInboxMessageId
 return e
 }
 when (val type = chat.type) {
@@ -2333,6 +2345,7 @@ private fun markRead(chatId: Long, ids: List<Long>) {
 val e = entryOf(chatId)
 val upTo = ids.maxOrNull() ?: 0L
 if (upTo > (locallyReadUpTo[chatId] ?: 0L)) locallyReadUpTo[chatId] = upTo
+if (e != null && upTo > e.lastReadInboxMsgId) e.lastReadInboxMsgId = upTo
 // 本地先清角标并通知界面，不等服务器回 UpdateChatReadInbox
 if (e != null && e.unreadCount != 0) {
 e.unreadCount = 0

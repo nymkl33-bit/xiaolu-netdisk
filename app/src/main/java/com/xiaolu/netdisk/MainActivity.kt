@@ -4544,10 +4544,31 @@ chatFolders = tg.currentChatFolders()
                 setStroke(maxOf(1, dp(1)), Color.rgb(232, 232, 232))
             }
             elevation = dp(10).toFloat()
+            // 阴影轮廓跟圆角走，不用默认的矩形 bounds，
+            // 否则圆角外会露出灰色方角（Guo 截图）
+            outlineProvider = object : android.view.ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: android.graphics.Outline) {
+                    outline.setRoundRect(0, 0, view.width, view.height,
+                        dp(28).toFloat())
+                }
+            }
         }
-        val dialog = android.app.Dialog(this).apply {
+        // 对话框窗口只包住卡片时，elevation 阴影伸出窗口被裁成
+        // 底部左右两块灰色矩形。外面套一层透明留白给阴影落，
+        // 点留白处关菜单（等同点窗口外）。
+        lateinit var dialog: android.app.Dialog
+        val wrap = FrameLayout(this).apply {
+            setPadding(dp(28), dp(28), dp(28), dp(32))
+            clipChildren = false
+            clipToPadding = false
+            isClickable = true
+            setOnClickListener { dialog.dismiss() }
+            addView(card)
+        }
+        card.isClickable = true // 点卡片空白处不穿透到留白关闭
+        dialog = android.app.Dialog(this).apply {
             requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
-            setContentView(card)
+            setContentView(wrap)
             window?.setBackgroundDrawable(
                 android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
             window?.setDimAmount(0.25f)

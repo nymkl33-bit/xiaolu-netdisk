@@ -2967,6 +2967,7 @@ chatFolders = tg.currentChatFolders()
             setPadding(dp(16), dp(10), dp(16), dp(10))
         }
         val coverCard = MaterialCardView(this).apply {
+            isClickable = false; isLongClickable = false; isCheckable = false
             // 方形头像，一点点圆角
             radius = dp(6).toFloat()
             cardElevation = 0f
@@ -3061,6 +3062,7 @@ chatFolders = tg.currentChatFolders()
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
         }
         val iconCard = MaterialCardView(this).apply {
+            isClickable = false; isLongClickable = false; isCheckable = false
             radius = dp(6).toFloat()
             cardElevation = 0f
             strokeWidth = 0
@@ -3135,11 +3137,24 @@ chatFolders = tg.currentChatFolders()
     }
 
     private fun onFileTap(file: TgFile) {
+        // 文件夹里以文件形式发的图片/视频/音频按扩展名识别，
+        // 和频道聊天页一样点开直接看/播，不先下载再跳外部
+        val ext = file.name.substringAfterLast('.', "").lowercase()
+        val effKind = when {
+            file.kind != "file" -> file.kind
+            ext in setOf("jpg", "jpeg", "png", "gif", "webp", "bmp") -> "photo"
+            ext in setOf("mp4", "mkv", "mov", "webm", "avi", "m4v", "ts") -> "video"
+            ext in setOf("mp3", "m4a", "aac", "ogg", "opus", "flac", "wav") -> "audio"
+            else -> file.kind
+        }
         // 文件夹里的图片也进内置查看器，左右滑看同文件夹图片
-        if (file.kind == "photo" && file.fileId != 0) {
+        if (effKind == "photo" && file.fileId != 0) {
             val folder = folders.firstOrNull { it.msgId == openFolderId }
-            val photos = folder?.files?.filter { it.kind == "photo" && it.fileId != 0 }
-                ?: listOf(file)
+            val photos = folder?.files?.filter {
+                it.fileId != 0 && (it.kind == "photo" || (it.kind == "file" &&
+                    it.name.substringAfterLast('.', "").lowercase() in
+                    setOf("jpg", "jpeg", "png", "gif", "webp", "bmp")))
+            } ?: listOf(file)
             openPhotoViewer(photos.map { p ->
                 ViewerItem(p.fileId, "", "image/jpeg", p.name,
                     { p.localPath }, { "" }, { p.downloading },
@@ -3148,9 +3163,9 @@ chatFolders = tg.currentChatFolders()
             }, photos.indexOf(file).coerceAtLeast(0))
             return
         }
-        if (file.kind == "video" && file.fileId != 0) {
+        if ((effKind == "video" || effKind == "audio") && file.fileId != 0) {
             openVideoPlayer(file.fileId, file.size, file.name, "",
-                file.localPath) { file.localPath }
+                "") { file.localPath }
             return
         }
         when {
@@ -3196,6 +3211,7 @@ chatFolders = tg.currentChatFolders()
             setPadding(dp(16), dp(10), dp(16), dp(10))
         }
         val iconBox = MaterialCardView(this).apply {
+            isClickable = false; isLongClickable = false; isCheckable = false
             radius = dp(6).toFloat()
             cardElevation = 0f
             strokeWidth = 0
@@ -3223,6 +3239,7 @@ chatFolders = tg.currentChatFolders()
     // 联系人：群组 / 频道 / Bot 三卡片归档，方形小圆角头像 + 名称
     private fun squareAvatar(photoPath: String, fallbackIcon: Int, sizeDp: Int = 48): View {
         val box = MaterialCardView(this).apply {
+            isClickable = false; isLongClickable = false; isCheckable = false
             radius = dp(6).toFloat()
             cardElevation = 0f
             strokeWidth = 0
@@ -4189,7 +4206,8 @@ chatFolders = tg.currentChatFolders()
             return frame
         }
         fun stateLabel(): String = when {
-            (m.kind == "video" || m.kind == "animation" || m.kind == "videonote") &&
+            (m.kind == "video" || m.kind == "animation" || m.kind == "videonote" ||
+                m.kind == "audio" || m.kind == "voice") &&
                 m.localPath.isEmpty() -> "点开播放 · 边下边播"
             m.localPath.isNotEmpty() -> "已下载 · 点开"
             m.downloading && m.size > 0 ->
@@ -4392,16 +4410,35 @@ chatFolders = tg.currentChatFolders()
             })
             bubble.addView(row)
         }
-        // 长按气泡弹菜单（编辑/复制/删除）；子视图（图片/文件/评论行）
-        // 也挂上，免得长按在媒体上被子视图吃掉没反应
-        fun attachLong(v: View) {
-            v.isLongClickable = true
-            v.setOnLongClickListener { showMessageMenu(m); true }
+        // 长按气泡弹菜单（编辑/复制/删除）。
+        // 根因修复（v2.6.1）：旧版给气泡里每一个子视图都挂长按，
+        // 图片/播放钮/文件名这些不可点的子视图被设成 longClickable 后
+        // 会消费掉按下事件，父层媒体框/文件行/评论行的点击永远收不到，
+        // 频道里视频、音频、图片、评论入口点下去全无反应（连提示都没有）。
+        // 改成只给气泡本身和本来就可点的层（媒体框、文件行、评论行、
+        // 机器人按钮）挂长按；不可点子视图显式关掉点击/长按，
+        // 触摸自然落到可点父层：短按打开媒体，长按弹菜单，两不耽误。
+        fun attachLong(v: View, isBubble: Boolean = false) {
+            if (isBubble || v.isClickable) {
+                v.isLongClickable = true
+                v.setOnLongClickListener { showMessageMenu(m); true }
+            } else {
+                v.isClickable = false
+                v.isLongClickable = false
+            }
             if (v is android.view.ViewGroup) {
                 for (i in 0 until v.childCount) attachLong(v.getChildAt(i))
             }
         }
-        attachLong(bubble)
+        // 媒体气泡整块可点：点封面、状态行、说明文字都打开，
+        // 不用非得点中封面；链接片段和评论/机器人按钮是子层先消费，
+        // 不会被整块点击抢走。长按仍弹菜单（长按后不触发点击）。
+        if (m.kind in setOf("photo", "video", "animation", "videonote",
+                "audio", "voice", "document", "sticker")) {
+            bubble.isClickable = true; bubble.isFocusable = true
+            bubble.setOnClickListener { onChatMediaTap(m) }
+        }
+        attachLong(bubble, isBubble = true)
         return bubble
     }
 
@@ -4657,13 +4694,17 @@ chatFolders = tg.currentChatFolders()
             return
         }
         if (m.kind == "video" || m.kind == "animation" || m.kind == "videonote" ||
-            (m.kind == "document" && m.mimeType.startsWith("video/"))) {
+            m.kind == "audio" || m.kind == "voice" ||
+            (m.kind == "document" && (m.mimeType.startsWith("video/") ||
+                m.mimeType.startsWith("audio/")))) {
             openVideoPlayer(
                 m.fileId, m.size,
                 m.fileName.ifBlank {
                     when (m.kind) {
                         "animation" -> "动图"
                         "videonote" -> "视频消息"
+                        "audio" -> "音频"
+                        "voice" -> "语音"
                         else -> "视频"
                     }
                 },
@@ -6155,6 +6196,7 @@ private fun openDramaEpSheet() {
         gravity = Gravity.CENTER_VERTICAL
     }
     val coverCard = MaterialCardView(this).apply {
+            isClickable = false; isLongClickable = false; isCheckable = false
         radius = dp(10).toFloat(); cardElevation = 0f; strokeWidth = 0
         setCardBackgroundColor(cPrimaryContainer)
         layoutParams = LinearLayout.LayoutParams(dp(56), dp(74))

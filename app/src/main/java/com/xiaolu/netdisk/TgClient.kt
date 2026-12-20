@@ -2961,6 +2961,24 @@ a.duration, "audio", a.audio?.id?: 0,
 localPathOf(a.audio), a.audio?.local?.downloadedSize?: 0
 )
 }
+is TdApi.MessageVoiceNote -> {
+val v = c.voiceNote?: return null
+TgFile(
+m.id, m.chatId, "语音",
+v.voice?.size?: v.voice?.expectedSize?: 0,
+v.duration, "audio", v.voice?.id?: 0,
+localPathOf(v.voice), v.voice?.local?.downloadedSize?: 0
+)
+}
+is TdApi.MessageVideoNote -> {
+val v = c.videoNote?: return null
+TgFile(
+m.id, m.chatId, "视频消息",
+v.video?.size?: v.video?.expectedSize?: 0,
+v.duration, "video", v.video?.id?: 0,
+localPathOf(v.video), v.video?.local?.downloadedSize?: 0
+)
+}
 is TdApi.MessagePhoto -> {
 val p = c.photo?.sizes?.maxByOrNull { it.width}?: return null
 TgFile(

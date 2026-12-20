@@ -11,8 +11,8 @@ export PATH=$JAVA_HOME/bin:$PATH
 KOTLINC=${KOTLINC_HOME:-$TC/kotlinc}/bin/kotlinc
 BT=$ANDROID_HOME/build-tools/34.0.0
 ANDROID_JAR=$ANDROID_HOME/platforms/android-34/android.jar
-VERSION_CODE=52
-VERSION_NAME=2.6.4
+VERSION_CODE=53
+VERSION_NAME=2.6.5
 OUT=$ROOT/build-manual
 rm -rf "$OUT"
 mkdir -p "$OUT/gen" "$OUT/classes" "$OUT/dex" "$OUT/apk/lib/arm64-v8a" "$OUT/apk/assets"

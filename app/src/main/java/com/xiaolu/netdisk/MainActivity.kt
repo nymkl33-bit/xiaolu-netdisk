@@ -5664,6 +5664,16 @@ private var dramaMp: android.media.MediaPlayer? = null
 private var dramaSpeed = 1f
 private var dramaSpeedBtn: TextView? = null
 private var dramaSaveCounter = 0
+private var dramaCenterBtn: ImageButton? = null
+private var dramaGestureTv: TextView? = null
+private var dramaSpinner: ProgressBar? = null
+private var dramaScrubbing = false
+private var dramaBuffering = false
+private var dramaError = false
+private var dramaCatalogResume = false
+private var dramaChromeHide: Runnable? = null
+private var dramaPendingTap: Runnable? = null
+private var dramaGestureHide: Runnable? = null
 private var dramaServer: java.net.ServerSocket? = null
 private var dramaServerPort = 0
 private val dramaStreamSizes = java.util.concurrent.ConcurrentHashMap<Int, Long>()
@@ -5704,24 +5714,174 @@ private fun openDramaPlayer(folder: Folder? = null) {
     }
     overlay.addView(video)
     dramaVideo = video
-    // 点画面暂停/继续；上下滑切剧（上滑下一部，下滑上一部）
+    // 手势状态机（一处判定，互不抢）：
+    // 单击=显隐信息栏（暂停时中央大按钮负责播放）；双击左/右=快退/快进10秒、
+    // 双击中央=播放/暂停；横滑=拖进度（松手才 seek）；竖滑跟手=切剧；
+    // 长按=临时2倍速，松手恢复。顶/底栏与按钮在上层，触摸不落到这里。
     var downY = 0f; var downX = 0f; var downMs = 0L
-    video.setOnTouchListener { _, ev ->
+    var gestureMode = 0 // 0未定 1竖滑切剧 2横滑进度 3长按倍速 4作废
+    var lastTapMs = 0L; var lastTapX = 0f; var lastTapY = 0f
+    var isDoubleTap = false
+    var scrubStartPos = 0; var scrubTarget = 0
+    var longPressRun: Runnable? = null
+    fun resetDramaFollow(animated: Boolean) {
+        for (v in listOf<View?>(dramaVideo, dramaCoverImg)) {
+            v ?: continue
+            if (animated) v.animate().translationY(0f).setDuration(180)
+                .setInterpolator(android.view.animation.DecelerateInterpolator()).start()
+            else { v.animate().cancel(); v.translationY = 0f }
+        }
+    }
+    video.setOnTouchListener { v, ev ->
         when (ev.actionMasked) {
             android.view.MotionEvent.ACTION_DOWN -> {
                 downY = ev.y; downX = ev.x; downMs = ev.eventTime
-            }
-            android.view.MotionEvent.ACTION_UP -> {
-                val dy = ev.y - downY; val dx = ev.x - downX
-                when {
-                    dy < -dp(70) && kotlin.math.abs(dy) > kotlin.math.abs(dx) * 1.5f ->
-                        switchDrama(1)
-                    dy > dp(70) && kotlin.math.abs(dy) > kotlin.math.abs(dx) * 1.5f ->
-                        switchDrama(-1)
-                    ev.eventTime - downMs < 350 &&
-                        kotlin.math.abs(dy) < dp(24) && kotlin.math.abs(dx) < dp(24) ->
-                        toggleDramaPlay()
+                gestureMode = 0
+                isDoubleTap = ev.eventTime - lastTapMs < 300 &&
+                    kotlin.math.abs(ev.x - lastTapX) < dp(64) &&
+                    kotlin.math.abs(ev.y - lastTapY) < dp(64)
+                if (isDoubleTap) {
+                    dramaPendingTap?.let { ui.removeCallbacks(it) }
+                    dramaPendingTap = null
                 }
+                cancelDramaChromeHide()
+                val lp = Runnable {
+                    if (gestureMode == 0 && dramaVideo?.isPlaying == true) {
+                        gestureMode = 3
+                        v.performHapticFeedback(
+                            android.view.HapticFeedbackConstants.LONG_PRESS)
+                        try {
+                            dramaMp?.let {
+                                it.playbackParams = it.playbackParams
+                                    .setSpeed(maxOf(2f, dramaSpeed))
+                            }
+                        } catch (_: Throwable) {}
+                        showDramaGesture("2.0x 快进中", sticky = true)
+                    }
+                }
+                longPressRun = lp
+                ui.postDelayed(lp, 450)
+            }
+            android.view.MotionEvent.ACTION_POINTER_DOWN -> {
+                gestureMode = 4
+                longPressRun?.let { ui.removeCallbacks(it) }
+                resetDramaFollow(animated = false)
+                dramaScrubbing = false
+            }
+            android.view.MotionEvent.ACTION_MOVE -> {
+                val dx = ev.x - downX; val dy = ev.y - downY
+                if (gestureMode == 0 &&
+                    maxOf(kotlin.math.abs(dx), kotlin.math.abs(dy)) > dp(16)) {
+                    longPressRun?.let { ui.removeCallbacks(it) }
+                    gestureMode = when {
+                        kotlin.math.abs(dy) > kotlin.math.abs(dx) * 1.2f -> 1
+                        kotlin.math.abs(dx) > kotlin.math.abs(dy) * 1.2f -> 2
+                        else -> 0
+                    }
+                    if (gestureMode == 2) {
+                        val dur = dramaVideo?.duration ?: 0
+                        if (dur > 0) {
+                            dramaScrubbing = true
+                            scrubStartPos = dramaVideo?.currentPosition ?: 0
+                            scrubTarget = scrubStartPos
+                        } else {
+                            gestureMode = 4
+                            showDramaGesture("缓冲中，稍等")
+                        }
+                    }
+                }
+                when (gestureMode) {
+                    1 -> {
+                        val follow = (dy * 0.55f).coerceIn(-dp(180).toFloat(), dp(180).toFloat())
+                        dramaVideo?.translationY = follow
+                        dramaCoverImg?.translationY = follow
+                    }
+                    2 -> {
+                        val dur = dramaVideo?.duration ?: 0
+                        val w = maxOf(1, v.width)
+                        if (dur > 0) {
+                            scrubTarget = (scrubStartPos +
+                                (dx / w * dur).toInt()).coerceIn(0, dur)
+                            dramaSeek?.progress =
+                                (scrubTarget.toLong() * 1000 / dur).toInt()
+                            dramaTimeTv?.text =
+                                "${fmtDur(scrubTarget / 1000)} / ${fmtDur(dur / 1000)}"
+                            val delta = (scrubTarget - scrubStartPos) / 1000
+                            showDramaGesture(
+                                "${if (delta >= 0) "+" else ""}${delta}秒 · ${fmtDur(scrubTarget / 1000)}",
+                                sticky = true)
+                        }
+                    }
+                }
+            }
+            android.view.MotionEvent.ACTION_UP,
+            android.view.MotionEvent.ACTION_CANCEL -> {
+                longPressRun?.let { ui.removeCallbacks(it) }
+                val cancelled = ev.actionMasked ==
+                    android.view.MotionEvent.ACTION_CANCEL
+                val dx = ev.x - downX; val dy = ev.y - downY
+                when {
+                    gestureMode == 3 -> {
+                        try {
+                            dramaMp?.let {
+                                it.playbackParams =
+                                    it.playbackParams.setSpeed(dramaSpeed)
+                            }
+                        } catch (_: Throwable) {}
+                        hideDramaGesture()
+                        scheduleDramaChromeHide()
+                    }
+                    gestureMode == 1 -> {
+                        val fling = ev.eventTime - downMs < 280 &&
+                            kotlin.math.abs(dy) > dp(40)
+                        resetDramaFollow(animated = true)
+                        if (!cancelled && (kotlin.math.abs(dy) > dp(72) || fling)) {
+                            switchDrama(if (dy < 0) 1 else -1)
+                        } else scheduleDramaChromeHide()
+                    }
+                    gestureMode == 2 -> {
+                        dramaScrubbing = false
+                        hideDramaGesture()
+                        if (!cancelled) {
+                            dramaVideo?.seekTo(scrubTarget)
+                            saveDramaHistory()
+                        }
+                        scheduleDramaChromeHide()
+                    }
+                    !cancelled && ev.eventTime - downMs < 350 &&
+                        kotlin.math.abs(dy) < dp(24) &&
+                        kotlin.math.abs(dx) < dp(24) -> {
+                        if (isDoubleTap) {
+                            lastTapMs = 0
+                            val third = v.width / 3f
+                            when {
+                                ev.x < third -> seekDramaBy(-10_000)
+                                ev.x > third * 2 -> seekDramaBy(10_000)
+                                else -> toggleDramaPlay()
+                            }
+                        } else {
+                            lastTapMs = ev.eventTime
+                            lastTapX = ev.x; lastTapY = ev.y
+                            val tap = Runnable {
+                                dramaPendingTap = null
+                                if (dramaError || dramaWaitingFolderId != 0L ||
+                                    dramaFolders().firstOrNull {
+                                        it.msgId == dramaFolderId
+                                    }?.let { dramaEpisodes(it).isEmpty() } == true) {
+                                    toggleDramaPlay() // 出错/没读出：点画面重试
+                                } else {
+                                    dramaInfoVisible = !dramaInfoVisible
+                                    applyDramaChrome()
+                                    if (dramaInfoVisible) scheduleDramaChromeHide()
+                                }
+                            }
+                            dramaPendingTap = tap
+                            ui.postDelayed(tap, 260)
+                        }
+                    }
+                    else -> scheduleDramaChromeHide()
+                }
+                gestureMode = 0
             }
         }
         true
@@ -5797,15 +5957,30 @@ private fun openDramaPlayer(folder: Folder? = null) {
         max = 1000
         layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
         setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {}
-            override fun onStartTrackingTouch(sb: SeekBar?) {}
+            override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                if (!fromUser) return
+                val dur = dramaVideo?.duration ?: 0
+                if (dur > 0) {
+                    val target = (dur.toLong() * p / 1000).toInt()
+                    dramaTimeTv?.text =
+                        "${fmtDur(target / 1000)} / ${fmtDur(dur / 1000)}"
+                    showDramaGesture(fmtDur(target / 1000), sticky = true)
+                }
+            }
+            override fun onStartTrackingTouch(sb: SeekBar?) {
+                dramaScrubbing = true
+                cancelDramaChromeHide()
+            }
             override fun onStopTrackingTouch(sb: SeekBar?) {
+                dramaScrubbing = false
+                hideDramaGesture()
                 val v = dramaVideo ?: return
                 val dur = v.duration
                 if (dur > 0) {
                     v.seekTo((dur.toLong() * (sb?.progress ?: 0) / 1000).toInt())
                     saveDramaHistory()
                 }
+                scheduleDramaChromeHide()
             }
         })
     }
@@ -5829,6 +6004,8 @@ private fun openDramaPlayer(folder: Folder? = null) {
             try {
                 dramaMp?.let { it.playbackParams = it.playbackParams.setSpeed(dramaSpeed) }
             } catch (_: Throwable) {}
+            showDramaGesture("${dramaSpeed}x 倍速")
+            scheduleDramaChromeHide()
         }
     }
     progRow.addView(dramaSpeedBtn)
@@ -5853,6 +6030,18 @@ private fun openDramaPlayer(folder: Folder? = null) {
         addView(dramaEpStrip)
     }
     stripRow.addView(dramaEpStripScroll)
+    stripRow.addView(TextView(this).apply {
+        text = "下一集 ›"
+        setTextColor(Color.WHITE); textSize = 14f
+        setTypeface(typeface, android.graphics.Typeface.BOLD)
+        setPadding(dp(10), dp(8), 0, dp(8))
+        setOnClickListener {
+            val f = dramaFolders().firstOrNull { it.msgId == dramaFolderId }
+            val eps = f?.let { dramaEpisodes(it) } ?: emptyList()
+            if (dramaEpIndex + 1 < eps.size) playDramaEpisode(dramaEpIndex + 1, 0)
+            else toast("已经是最后一集了")
+        }
+    })
     bottom.addView(stripRow)
     overlay.addView(bottom)
     dramaBottom = bottom
@@ -5878,6 +6067,8 @@ private fun openDramaPlayer(folder: Folder? = null) {
         setOnClickListener {
             dramaInfoVisible = !dramaInfoVisible
             applyDramaChrome()
+            if (dramaInfoVisible) scheduleDramaChromeHide()
+            else cancelDramaChromeHide()
         }
     }
     overlay.addView(dramaClearBtn)
@@ -5904,6 +6095,54 @@ private fun openDramaPlayer(folder: Folder? = null) {
         }
     }
     overlay.addView(dramaFullscreenBtn)
+    // 中央大按钮：暂停/播完/出错时出现，播放中不挡画面
+    dramaCenterBtn = ImageButton(this).apply {
+        setImageResource(R.drawable.ic_play)
+        contentDescription = "播放"
+        setColorFilter(Color.WHITE)
+        scaleType = ImageView.ScaleType.FIT_CENTER
+        setPadding(dp(20), dp(20), dp(20), dp(20))
+        background = android.graphics.drawable.GradientDrawable().apply {
+            shape = android.graphics.drawable.GradientDrawable.OVAL
+            setColor(Color.argb(120, 0, 0, 0))
+            setStroke(dp(1), Color.argb(140, 255, 255, 255))
+        }
+        visibility = View.GONE
+        layoutParams = FrameLayout.LayoutParams(dp(76), dp(76)).apply {
+            gravity = Gravity.CENTER
+        }
+        setOnClickListener { toggleDramaPlay() }
+    }
+    overlay.addView(dramaCenterBtn)
+    // 缓冲转圈：边下边播/切集/读剧集时明确反馈，不再干等黑屏
+    dramaSpinner = ProgressBar(this).apply {
+        isIndeterminate = true
+        indeterminateTintList = ColorStateList.valueOf(Color.WHITE)
+        isClickable = false
+        visibility = View.GONE
+        layoutParams = FrameLayout.LayoutParams(dp(48), dp(48)).apply {
+            gravity = Gravity.CENTER
+        }
+    }
+    overlay.addView(dramaSpinner)
+    // 手势反馈小胶囊：快进秒数/拖进度时间/倍速
+    dramaGestureTv = TextView(this).apply {
+        setTextColor(Color.WHITE); textSize = 16f
+        gravity = Gravity.CENTER
+        setTypeface(typeface, android.graphics.Typeface.BOLD)
+        setPadding(dp(18), dp(9), dp(18), dp(9))
+        background = android.graphics.drawable.GradientDrawable().apply {
+            cornerRadius = dp(20).toFloat()
+            setColor(Color.argb(150, 0, 0, 0))
+        }
+        isClickable = false
+        visibility = View.GONE
+        layoutParams = FrameLayout.LayoutParams(-2, -2).apply {
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            topMargin = dp(110) + statusBarH
+        }
+    }
+    overlay.addView(dramaGestureTv)
     // 旋转/尺寸变化后全屏按钮跟着画面下沿重新定位
     overlay.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
         layoutDramaFullscreenBtn()
@@ -5920,35 +6159,61 @@ private fun openDramaPlayer(folder: Folder? = null) {
         layoutDramaFullscreenBtn()
         try { mp.playbackParams = mp.playbackParams.setSpeed(dramaSpeed) } catch (_: Throwable) {}
         if (dramaSeekToMs > 0) {
-            mp.seekTo(dramaSeekToMs)
+            // 续播点贴着片尾（上次快播完退出）就从头播，别一进来立刻跳下一集
+            val dur = mp.duration
+            mp.seekTo(if (dur > 0 && dramaSeekToMs > dur - 1500) 0 else dramaSeekToMs)
             dramaSeekToMs = 0
         }
         dramaCoverImg?.visibility = View.GONE
         dramaStatusTv?.text = ""
-        if (dramaWantPlaying && activityResumed) {
+        setDramaBuffering(false)
+        dramaError = false
+        if (dramaWantPlaying && activityResumed && dramaCatalog == null) {
             video.start(); dramaPlaying = true
             dramaPlayBtn?.setImageResource(R.drawable.ic_pause)
         } else {
             dramaPlaying = false
             dramaPlayBtn?.setImageResource(R.drawable.ic_play)
             if (!activityResumed) dramaResumeOnShow = dramaWantPlaying
+            if (dramaCatalog != null) dramaCatalogResume = dramaWantPlaying
         }
+        updateDramaCenter()
+        scheduleDramaChromeHide()
+    }
+    video.setOnInfoListener { _, what, _ ->
+        when (what) {
+            android.media.MediaPlayer.MEDIA_INFO_BUFFERING_START ->
+                setDramaBuffering(true)
+            android.media.MediaPlayer.MEDIA_INFO_BUFFERING_END ->
+                setDramaBuffering(false)
+        }
+        false
     }
     video.setOnCompletionListener {
         // 一集播完自动下一集；最后一集播完停住并清进度
         val f = dramaFolders().firstOrNull { it.msgId == dramaFolderId }
         val eps = f?.let { dramaEpisodes(it) } ?: emptyList()
-        if (dramaEpIndex + 1 < eps.size) playDramaEpisode(dramaEpIndex + 1, 0)
-        else {
+        if (dramaEpIndex + 1 < eps.size) {
+            showDramaGesture("自动播放下一集")
+            playDramaEpisode(dramaEpIndex + 1, 0)
+        } else {
             dramaPlaying = false; dramaFinished = true; dramaWantPlaying = false
             dramaPlayBtn?.setImageResource(R.drawable.ic_play)
             dramaPrefs().edit().putInt("f${dramaFolderId}_pos", 0).apply()
+            dramaStatusTv?.text = "已播完，点中央按钮重播"
+            dramaInfoVisible = true; applyDramaChrome()
+            cancelDramaChromeHide()
+            updateDramaCenter()
         }
     }
     video.setOnErrorListener { _, _, _ ->
-        dramaStatusTv?.text = "播放出错，点画面重试"
-        dramaPlaying = false
+        dramaStatusTv?.text = "播放出错，点中央按钮重试"
+        dramaPlaying = false; dramaError = true
+        setDramaBuffering(false)
         dramaPlayBtn?.setImageResource(R.drawable.ic_play)
+        dramaInfoVisible = true; applyDramaChrome()
+        cancelDramaChromeHide()
+        updateDramaCenter()
         true
     }
     startDramaTick()
@@ -5977,10 +6242,13 @@ private fun playDrama(folder: Folder, resume: Boolean) {
         })
     }
     dramaWantPlaying = true; dramaFinished = false
+    dramaError = false
     if (!folder.filesLoaded) {
         dramaWaitingFolderId = folder.msgId
         try { dramaVideo?.stopPlayback() } catch (_: Throwable) {}
         dramaPlaying = false
+        setDramaBuffering(true)
+        updateDramaCenter()
         dramaEpStrip?.removeAllViews()
         dramaEpTv?.text = "读取剧集…"
         dramaStatusTv?.text = ""
@@ -5991,7 +6259,9 @@ private fun playDrama(folder: Folder, resume: Boolean) {
     val eps = dramaEpisodes(folder)
     if (eps.isEmpty()) {
         try { dramaVideo?.stopPlayback() } catch (_: Throwable) {}
-        dramaPlaying = false
+        dramaPlaying = false; dramaError = true
+        setDramaBuffering(false)
+        updateDramaCenter()
         dramaPlayBtn?.setImageResource(R.drawable.ic_play)
         dramaEpStrip?.removeAllViews()
         // 没拉到和真没视频分开说：失败时封面顶着、点画面强制重拉，
@@ -6024,6 +6294,9 @@ private fun playDramaEpisode(index: Int, posMs: Int) {
     val file = eps[index]
     refreshDramaEpStrip()
     dramaEpTv?.text = "第${index + 1}集 · 共${eps.size}集"
+    dramaError = false
+    setDramaBuffering(true)
+    updateDramaCenter()
     dramaStatusTv?.text = if (file.localPath.isNotEmpty()) "" else "边下边播，缓冲中…"
     dramaCoverImg?.visibility = View.VISIBLE
     dramaSeek?.progress = 0
@@ -6041,8 +6314,10 @@ private fun playDramaEpisode(index: Int, posMs: Int) {
         dramaStreamSizes[file.fileId] = file.size
         ensureDramaServer()
         if (dramaServerPort == 0) {
-            dramaStatusTv?.text = "本地播放服务启动失败"
-            dramaPlaying = false
+            dramaStatusTv?.text = "本地播放服务启动失败，点中央按钮重试"
+            dramaPlaying = false; dramaError = true
+            setDramaBuffering(false)
+            updateDramaCenter()
             return
         }
         video.setVideoURI(Uri.parse(
@@ -6074,7 +6349,10 @@ private fun refreshDramaEpStrip() {
                     else Color.argb(70, 255, 255, 255))
             }
             layoutParams = LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dp(8) }
-            setOnClickListener { if (idx != dramaEpIndex) playDramaEpisode(idx, 0) }
+            setOnClickListener {
+                if (idx != dramaEpIndex) playDramaEpisode(idx, 0)
+                else openDramaEpSheet()
+            }
         }
         if (i == dramaEpIndex) currentChip = chip
         strip.addView(chip)
@@ -6106,14 +6384,19 @@ private fun toggleDramaPlay() {
         v.pause(); dramaPlaying = false
         dramaPlayBtn?.setImageResource(R.drawable.ic_play)
         saveDramaHistory()
+        dramaInfoVisible = true; applyDramaChrome()
+        cancelDramaChromeHide()
+        updateDramaCenter()
     } else {
         dramaWantPlaying = true
         if (dramaFinished) {
             dramaFinished = false
             playDramaEpisode(dramaEpIndex, 0)
-        } else if (v.duration > 0) {
+        } else if (v.duration > 0 && !dramaError) {
             v.start(); dramaPlaying = true
             dramaPlayBtn?.setImageResource(R.drawable.ic_pause)
+            updateDramaCenter()
+            scheduleDramaChromeHide()
         } else if (dramaWaitingFolderId != 0L) {
             dramaPlayBtn?.setImageResource(R.drawable.ic_pause)
         } else if (dramaFolders().firstOrNull { it.msgId == dramaFolderId }
@@ -6150,9 +6433,11 @@ private fun startDramaTick() {
             if (dramaOverlay == null) return
             val v = dramaVideo
             if (v != null && v.duration > 0) {
-                dramaSeek?.progress =
-                    (v.currentPosition.toLong() * 1000 / v.duration).toInt()
-                dramaTimeTv?.text = "${fmtDur(v.currentPosition / 1000)} / ${fmtDur(v.duration / 1000)}"
+                if (!dramaScrubbing) {
+                    dramaSeek?.progress =
+                        (v.currentPosition.toLong() * 1000 / v.duration).toInt()
+                    dramaTimeTv?.text = "${fmtDur(v.currentPosition / 1000)} / ${fmtDur(v.duration / 1000)}"
+                }
                 if (v.isPlaying) {
                     dramaSaveCounter++
                     if (dramaSaveCounter >= 5) { dramaSaveCounter = 0; saveDramaHistory() }
@@ -6170,6 +6455,75 @@ private fun stopDramaTick() {
     dramaTick = null
 }
 
+
+private fun showDramaGesture(text: String, sticky: Boolean = false) {
+    val tv = dramaGestureTv ?: return
+    dramaGestureHide?.let { ui.removeCallbacks(it) }
+    tv.text = text
+    tv.visibility = View.VISIBLE
+    if (!sticky) {
+        val r = Runnable { tv.visibility = View.GONE }
+        dramaGestureHide = r
+        ui.postDelayed(r, 800)
+    }
+}
+
+private fun hideDramaGesture() {
+    dramaGestureHide?.let { ui.removeCallbacks(it) }
+    dramaGestureTv?.visibility = View.GONE
+}
+
+private fun setDramaBuffering(on: Boolean) {
+    dramaBuffering = on
+    dramaSpinner?.visibility = if (on) View.VISIBLE else View.GONE
+    if (on) dramaCenterBtn?.visibility = View.GONE
+}
+
+private fun updateDramaCenter() {
+    val btn = dramaCenterBtn ?: return
+    val show = dramaOverlay != null && !dramaBuffering &&
+        dramaVideo?.isPlaying != true && dramaCatalog == null &&
+        dramaEpSheet == null
+    btn.visibility = if (show) View.VISIBLE else View.GONE
+    btn.setImageResource(if (dramaError) R.drawable.ic_refresh else R.drawable.ic_play)
+    btn.contentDescription = if (dramaError) "重试" else "播放"
+}
+
+private fun seekDramaBy(deltaMs: Int) {
+    val v = dramaVideo ?: return
+    val dur = v.duration
+    if (dur <= 0) { showDramaGesture("缓冲中，稍等"); return }
+    val target = (v.currentPosition + deltaMs).coerceIn(0, dur)
+    v.seekTo(target)
+    saveDramaHistory()
+    showDramaGesture(
+        "${if (deltaMs >= 0) "+" else ""}${deltaMs / 1000}秒 · ${fmtDur(target / 1000)}")
+    scheduleDramaChromeHide()
+}
+
+// 播放中信息栏 3.5 秒自动收起（清屏按钮常驻作出口）；
+// 暂停/出错/抽屉/目录打开时不收，免得找不到操作入口
+private fun scheduleDramaChromeHide() {
+    cancelDramaChromeHide()
+    if (dramaOverlay == null || !dramaInfoVisible) return
+    if (dramaVideo?.isPlaying != true) return
+    if (dramaEpSheet != null || dramaCatalog != null) return
+    val r = Runnable {
+        dramaChromeHide = null
+        if (dramaOverlay != null && dramaVideo?.isPlaying == true &&
+            dramaEpSheet == null && dramaCatalog == null && !dramaScrubbing) {
+            dramaInfoVisible = false
+            applyDramaChrome()
+        }
+    }
+    dramaChromeHide = r
+    ui.postDelayed(r, 3500)
+}
+
+private fun cancelDramaChromeHide() {
+    dramaChromeHide?.let { ui.removeCallbacks(it) }
+    dramaChromeHide = null
+}
 
 // 顶/底信息显隐 + 右下四角图标（展开=清屏，收起=信息）+ 全屏按钮显隐
 private fun applyDramaChrome() {
@@ -6229,12 +6583,16 @@ private fun exitDramaFullscreen() {
     requestedOrientation =
         android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
     applyDramaChrome()
+    scheduleDramaChromeHide()
 }
 
 private fun closeDramaPlayer() {
     val overlay = dramaOverlay ?: return
     saveDramaHistory()
     stopDramaTick()
+    cancelDramaChromeHide()
+    dramaPendingTap?.let { ui.removeCallbacks(it) }; dramaPendingTap = null
+    dramaGestureHide?.let { ui.removeCallbacks(it) }; dramaGestureHide = null
     try { dramaVideo?.stopPlayback() } catch (_: Throwable) {}
     (overlay.parent as? android.view.ViewGroup)?.removeView(overlay)
     dramaOverlay = null; dramaCatalog = null; dramaEpSheet = null
@@ -6244,6 +6602,9 @@ private fun closeDramaPlayer() {
     dramaTopBar = null; dramaBottom = null; dramaEpStrip = null
     dramaEpStripScroll = null; dramaClearBtn = null; dramaInfoVisible = true
     dramaFullscreenBtn = null; dramaFullscreen = false
+    dramaCenterBtn = null; dramaGestureTv = null; dramaSpinner = null
+    dramaScrubbing = false; dramaBuffering = false; dramaError = false
+    dramaCatalogResume = false
     dramaVideoW = 0; dramaVideoH = 0
     requestedOrientation =
         android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
@@ -6254,6 +6615,14 @@ private fun closeDramaPlayer() {
 // 右上三杠：剧集发现页，不要分类/推荐/搜索/加号，平铺剧集，信息带季+题材两标签
 private fun openDramaCatalog() {
     val overlay = dramaOverlay ?: return
+    // 进剧集发现先暂停（别在列表底下继续出声），返回时按原状态续播
+    cancelDramaChromeHide()
+    dramaCatalogResume = dramaVideo?.isPlaying == true
+    if (dramaCatalogResume) {
+        dramaVideo?.pause(); dramaPlaying = false
+        dramaPlayBtn?.setImageResource(R.drawable.ic_play)
+        saveDramaHistory()
+    }
     dramaCatalog?.let { (it.parent as? android.view.ViewGroup)?.removeView(it) }
     val page = FrameLayout(this).apply {
         setBackgroundColor(color(android.R.attr.colorBackground, Color.WHITE))
@@ -6309,6 +6678,7 @@ private fun openDramaCatalog() {
             }
         ).filter { it.isNotEmpty() }.joinToString(" · ")
         list.addView(contactRow(f.title, sub, f.coverPath, R.drawable.ic_play) {
+            dramaCatalogResume = false
             closeDramaCatalog()
             saveDramaHistory()
             playDrama(f, resume = true)
@@ -6334,6 +6704,14 @@ private fun closeDramaCatalog(animated: Boolean = false) {
     val page = dramaCatalog ?: return
     dramaCatalog = null
     catalogSwiping = false
+    if (dramaCatalogResume && dramaWantPlaying && activityResumed &&
+        (dramaVideo?.duration ?: 0) > 0) {
+        dramaVideo?.start(); dramaPlaying = true
+        dramaPlayBtn?.setImageResource(R.drawable.ic_pause)
+    }
+    dramaCatalogResume = false
+    updateDramaCenter()
+    scheduleDramaChromeHide()
     if (animated && page.width > 0) {
         page.setLayerType(View.LAYER_TYPE_HARDWARE, null)
         page.animate().translationX(page.width.toFloat()).setDuration(220)
@@ -6350,6 +6728,7 @@ private fun closeDramaCatalog(animated: Boolean = false) {
 // 选集按 1-30 分段，集数格当前集橙色，底部收藏按钮
 private fun openDramaEpSheet() {
     val overlay = dramaOverlay ?: return
+    cancelDramaChromeHide()
     val folder = dramaFolders().firstOrNull { it.msgId == dramaFolderId } ?: return
     val eps = dramaEpisodes(folder)
     if (eps.isEmpty()) { toast("剧集还没读出来，稍等"); return }
@@ -6372,14 +6751,41 @@ private fun openDramaEpSheet() {
         isClickable = true
         layoutParams = FrameLayout.LayoutParams(-1, -2).apply { gravity = Gravity.BOTTOM }
     }
-    // 拖拽把手
-    panel.addView(View(this).apply {
+    // 拖拽把手：下拉跟手关抽屉（把手区放大好抓，不和选集滚动抢）
+    val handleBar = View(this).apply {
         background = android.graphics.drawable.GradientDrawable().apply {
             cornerRadius = dp(3).toFloat()
             setColor(Color.rgb(220, 220, 220))
         }
-        layoutParams = LinearLayout.LayoutParams(dp(44), dp(5)).apply {
-            gravity = Gravity.CENTER_HORIZONTAL; bottomMargin = dp(16)
+        layoutParams = FrameLayout.LayoutParams(dp(44), dp(5)).apply {
+            gravity = Gravity.CENTER
+        }
+    }
+    panel.addView(FrameLayout(this).apply {
+        layoutParams = LinearLayout.LayoutParams(-1, dp(28)).apply {
+            bottomMargin = dp(6)
+        }
+        addView(handleBar)
+        var dragDownY = 0f
+        setOnTouchListener { _, ev ->
+            when (ev.actionMasked) {
+                android.view.MotionEvent.ACTION_DOWN -> {
+                    dragDownY = ev.rawY; panel.animate().cancel()
+                }
+                android.view.MotionEvent.ACTION_MOVE -> {
+                    panel.translationY =
+                        maxOf(0f, ev.rawY - dragDownY)
+                }
+                android.view.MotionEvent.ACTION_UP,
+                android.view.MotionEvent.ACTION_CANCEL -> {
+                    if (panel.translationY > dp(80)) closeDramaEpSheet()
+                    else panel.animate().translationY(0f).setDuration(180)
+                        .setInterpolator(
+                            android.view.animation.DecelerateInterpolator())
+                        .start()
+                }
+            }
+            true
         }
     })
     // 头部：封面 + 标题 + 全集数/标签 + 关闭
@@ -6633,11 +7039,31 @@ private fun openDramaEpSheet() {
     dim.addView(panel)
     dramaEpSheet = dim
     overlay.addView(dim)
+    updateDramaCenter()
+    // 抽屉从底部滑入
+    panel.post {
+        panel.translationY = panel.height.toFloat()
+        panel.animate().translationY(0f).setDuration(240)
+            .setInterpolator(android.view.animation.DecelerateInterpolator())
+            .start()
+    }
 }
 
 private fun closeDramaEpSheet() {
-    dramaEpSheet?.let { (it.parent as? android.view.ViewGroup)?.removeView(it) }
+    val sheet = dramaEpSheet ?: return
     dramaEpSheet = null
+    val panel = sheet.getChildAt(0)
+    if (panel != null && panel.height > 0) {
+        panel.animate().translationY(panel.height.toFloat()).setDuration(200)
+            .setInterpolator(android.view.animation.DecelerateInterpolator())
+            .withEndAction {
+                (sheet.parent as? android.view.ViewGroup)?.removeView(sheet)
+            }.start()
+    } else {
+        (sheet.parent as? android.view.ViewGroup)?.removeView(sheet)
+    }
+    updateDramaCenter()
+    scheduleDramaChromeHide()
 }
 
 // 本地流媒体服务器：只听 127.0.0.1，播放器 Range 要哪段就让 TDLib 下哪段再喂。
